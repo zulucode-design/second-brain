@@ -24,8 +24,8 @@ node scripts/alpha-harness.mjs sync --candidate <sha>
 
 `--candidate` names the commit both installed packages were built from (default `HEAD`). The
 binaries must embed that commit, and the harness branch must not change app sources (`src`,
-`src-tauri`, `static`, lockfile, Vite and Svelte config) relative to it, so harness-only commits
-reuse the same packages.
+`src-tauri`, `static`, lockfile, and the Vite config, which holds the SvelteKit config) relative
+to it, so harness-only commits reuse the same packages.
 
 The controller uses only Node standard-library process and filesystem APIs. It copies its
 Windows worker and the existing fixture/interruption scripts to

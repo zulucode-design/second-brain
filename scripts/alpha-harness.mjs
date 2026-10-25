@@ -61,7 +61,9 @@ const LINUX_NATIVE_PORT = 4447;
 // The notification AUMID of an installed package, and the name of its desktop entry.
 const APP_IDENTIFIER = 'io.github.zulucodedesign.SecondBrain';
 const LINUX_DESKTOP_ENTRY = `/usr/share/applications/${APP_IDENTIFIER}.desktop`;
-const APP_SOURCES = ['src', 'src-tauri', 'static', 'pnpm-lock.yaml', 'svelte.config.js', 'vite.config.ts'];
+// The paths a harness-only commit must leave unchanged to reuse the candidate's packages.
+// vite.config.ts holds the SvelteKit config too.
+export const APP_SOURCES = ['src', 'src-tauri', 'static', 'pnpm-lock.yaml', 'vite.config.ts'];
 const POLL_MS = 1_000;
 const DEVICE_ID = /^[A-Z2-7]{7}(?:-[A-Z2-7]{7}){7}$/;
 

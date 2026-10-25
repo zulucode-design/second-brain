@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { deflateRawSync } from 'node:zlib';
 
 const {
-  acquireControllerLock, checkProfileRedirects, checkWindowStateRestored, diagnosticLeaks, harnessConfig, journalWindowState, killDue, mutateFixture,
+  APP_SOURCES, acquireControllerLock, checkProfileRedirects, checkWindowStateRestored, diagnosticLeaks, harnessConfig, journalWindowState, killDue, mutateFixture,
   NOTION_PUBLISHED_TITLES, notionAll, pairedSyncthingConfig, parseOptions, publishedProblems, recoveryOutcome, redactTrace, redirectProfileFolders,
   restoreProfileFolders, restoreProgress, restoreWindowState, snapshotVault, treeHash, zipEntries,
   backupSummary, solidPng, vaultSummary,
@@ -304,6 +304,15 @@ test('window state is put back as it was, or removed when the run created it', (
 
   restoreWindowState({});
   assert.equal(checkWindowStateRestored({}), null, 'journals from before #167 have nothing to restore or check');
+});
+
+// `git diff -- <path>` passes over a path that exists in neither commit, so a stale entry would
+// silently drop out of the drift check instead of failing it.
+test('every app source the drift check compares exists in the repository', () => {
+  assert.ok(APP_SOURCES.length > 0);
+  for (const source of APP_SOURCES) {
+    assert.ok(existsSync(fileURLToPath(new URL(`../${source}`, import.meta.url))), `APP_SOURCES lists ${source}, which the repository does not have`);
+  }
 });
 
 test('restore rejects an invalid timeout before touching either machine', () => {
