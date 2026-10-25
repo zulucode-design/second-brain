@@ -3,7 +3,6 @@
 use crate::types::{NoteMeta, SearchResult};
 use crate::vault::para::ParaCategory;
 use rusqlite::{params, Connection, ErrorCode};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1811,10 +1810,11 @@ fn note_paths(vault: &Path) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+/// The revision text stored as each note's `content_hash`. `reconcile_paths` requeues every note
+/// whose stored text differs, so this stays the text earlier builds wrote: the vault's one
+/// SHA-256 revision text, shared with the save and Trash guards.
 fn content_hash(raw: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(raw.as_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::vault::operations::content_sha256(raw.as_bytes())
 }
 
 fn encode(embedding: &[f32]) -> Vec<u8> {
@@ -5635,6 +5635,37 @@ mod tests {
             count("SELECT -1"),
             Err(rusqlite::Error::IntegralValueOutOfRange(0, -1))
         ));
+    }
+
+    #[test]
+    fn content_hashes_keep_the_text_existing_indexes_store() {
+        // sha2 0.10's `{:x}` text for each input, as indexes already hold it. `s` hashes to a
+        // leading `0` digit and `note-577` to a leading `00` byte, where a lost pad would show.
+        for (raw, expected) in [
+            (
+                "",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                "abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                "s",
+                "043a718774c572bd8a25adbeb1bfcd5c0256ae11cecf9f9c3f925d0e52beaf89",
+            ),
+            (
+                "note-577",
+                "00511c426017213585bacdb6ebf70bf85a19a39b992d2b7109cd4f3fb7a97aec",
+            ),
+        ] {
+            let hash = super::content_hash(raw);
+            assert_eq!(hash, expected, "content_hash({raw:?})");
+            assert_eq!(hash.len(), 64);
+            assert!(hash
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+        }
     }
 
     #[test]

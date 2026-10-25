@@ -1047,8 +1047,16 @@ fn trashed_note_manifest_path(trash_note: &Path) -> PathBuf {
     trash_note.with_file_name(format!("{filename}.restore.json"))
 }
 
+/// The SHA-256 of `content` as lowercase hex, two digits per byte: 64 characters.
+///
+/// Saves, the file watcher and Trash compare this text, Trash restore manifests persist it, and
+/// the semantic index stores it for each note. Text an earlier build wrote must keep matching, so
+/// its form never changes.
 pub(crate) fn content_sha256(content: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(content))
+    Sha256::digest(content)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn write_new_file_durable(path: &Path, content: &[u8]) -> std::io::Result<()> {
@@ -4252,6 +4260,37 @@ mod tests {
         assert!(std::path::Path::new(&trash_path).is_file());
         assert!(!vault.join("Projects/Plan.md").exists());
         fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn content_sha256_keeps_the_revision_text_earlier_builds_wrote() {
+        // sha2 0.10's `{:x}` text for each input. `s` hashes to a leading `0` digit and
+        // `note-577` to a leading `00` byte, where a lost pad would show.
+        for (content, expected) in [
+            (
+                "",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                "abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                "s",
+                "043a718774c572bd8a25adbeb1bfcd5c0256ae11cecf9f9c3f925d0e52beaf89",
+            ),
+            (
+                "note-577",
+                "00511c426017213585bacdb6ebf70bf85a19a39b992d2b7109cd4f3fb7a97aec",
+            ),
+        ] {
+            let revision = super::content_sha256(content.as_bytes());
+            assert_eq!(revision, expected, "content_sha256({content:?})");
+            assert_eq!(revision.len(), 64);
+            assert!(revision
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+        }
     }
 
     #[cfg(unix)]
