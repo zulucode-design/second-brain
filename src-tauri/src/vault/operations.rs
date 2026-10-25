@@ -4293,6 +4293,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn restore_accepts_a_manifest_hash_written_by_the_previous_build() {
+        // A note and its restore metadata as the build before sha2 0.11 left them in Trash. The
+        // hash is that build's `content_sha256` of NOTE, kept as text so the test does not take
+        // its expected value from the code under test.
+        const NOTE: &str = "---\nid: \"previous-build-note\"\ntitle: \"Kept\"\ncategory: Projects\n---\nKept across the update.\n";
+        const MANIFEST: &str = r#"{
+  "note_id": "previous-build-note",
+  "original_relative_path": "Projects/Kept.md",
+  "quick_access_index": null,
+  "content_sha256": "8a9cb7eca98b496c828a909e926f0a821906873aafc42bcfcf86941c05d96a10"
+}"#;
+        let vault = scaffolded_vault("restore-previous-build-manifest");
+        let vault_str = vault.to_string_lossy().to_string();
+        let trash = helixnotes_dir(&vault_str).join("trash");
+        let trashed = trash.join("20261001000000000_Kept.md");
+        let manifest = trash.join("20261001000000000_Kept.md.restore.json");
+        fs::write(&trashed, NOTE).unwrap();
+        fs::write(&manifest, MANIFEST).unwrap();
+
+        let restored = super::restore_note(&vault_str, &trashed.to_string_lossy()).unwrap();
+
+        let expected = vault.join("Projects").join("Kept.md");
+        assert_eq!(std::path::Path::new(&restored), expected);
+        assert_eq!(fs::read_to_string(&expected).unwrap(), NOTE);
+        assert!(!trashed.exists());
+        assert!(
+            !manifest.exists(),
+            "a restore that used the metadata removes it"
+        );
+        fs::remove_dir_all(vault).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn note_move_delete_and_restore_accept_a_symlinked_vault_path() {
