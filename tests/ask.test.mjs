@@ -200,7 +200,8 @@ test('a citation written as a link text is a citation, and its URL stays literal
   assert.match(html, /\[<button type="button" class="citation" data-source="1">\[1\]<\/button>\]/);
 });
 
-test('a citation renders nothing unless its source count and numbers check out', () => {
+/** The markdown-it instance createAnswerRenderer sets up. */
+function answerParser() {
   let parser;
   class Capturing extends MarkdownIt {
     constructor(...args) {
@@ -209,6 +210,25 @@ test('a citation renders nothing unless its source count and numbers check out',
     }
   }
   createAnswerRenderer(Capturing);
+  return parser;
+}
+
+test('the answer renderer keeps raw HTML and linkify off and the image, link and HTML rules disabled', () => {
+  // Each guard backs up another, so dropping one alone changes no output; this pins them all.
+  const parser = answerParser();
+  assert.equal(parser.options.html, false);
+  assert.equal(parser.options.linkify, false);
+
+  const enabled = [...parser.block.ruler.__rules__, ...parser.inline.ruler.__rules__]
+    .filter((rule) => rule.enabled)
+    .map((rule) => rule.name);
+  for (const rule of ['image', 'link', 'autolink', 'reference', 'html_inline', 'html_block']) {
+    assert.ok(!enabled.includes(rule), `${rule} is enabled`);
+  }
+});
+
+test('a citation renders nothing unless its source count and numbers check out', () => {
+  const parser = answerParser();
   const cite = (meta, env) =>
     parser.renderer.rules.citation([{ type: 'citation', meta }], 0, parser.options, env, parser.renderer);
 
