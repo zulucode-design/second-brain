@@ -155,10 +155,10 @@ export async function vaultOpened(browser) {
   await browser.waitUntil(async () => complete(categories = await sidebarRoots()), { timeout: 15_000 })
     .catch(() => fail(`PARA roots missing: ${JSON.stringify(categories)}`));
   // The banner loads after the sidebar, so the backend's repair status is asked directly too.
-  const status = await browser.executeAsync((done) => {
-    window.__TAURI_INTERNALS__.invoke('get_repair_status')
-      .then((value) => done({ ok: true, value }), (error) => done({ ok: false, error: String(error) }));
-  });
+  // WebdriverIO 10 has no executeAsync. execute sends an async function as Execute Async Script,
+  // the command executeAsync sent, so the scripts that wait on the backend stay async functions.
+  const status = await browser.execute(async () => window.__TAURI_INTERNALS__.invoke('get_repair_status')
+    .then((value) => ({ ok: true, value }), (error) => ({ ok: false, error: String(error) })));
   if (!status.ok) fail(`repair status failed: ${status.error}`);
   const repair = await browser.execute(() => document.querySelector('.repair-banner')?.innerText ?? null);
   if (status.value.issues.length || repair) fail(`fresh vault shows repair issues: ${JSON.stringify({ issues: status.value.issues, repair })}`);
@@ -347,7 +347,9 @@ export async function noteHistory(browser, type, { category, title }) {
   await openNote(browser, title);
   await press(browser, browser.$('button[title="Version history"]'));
   await press(browser, browser.$('button.history-create-btn'));
-  await browser.$('.history-item').waitForDisplayed({ timeout: 15_000 });
+  // The list also holds the automatic snapshots of earlier saves, so it can show several items.
+  // WebdriverIO 10 refuses a $ that matches more than one element unless told the first will do.
+  await browser.$('.history-item', { strict: false }).waitForDisplayed({ timeout: 15_000 });
   const before = await editorText(browser);
   const edit = ' Edit made after the version.';
   await appendToNote(browser, type, edit);
@@ -462,10 +464,8 @@ export async function exportDiagnostics(browser, path) {
   await openSettingsTab(browser, 'Maintenance');
   const [button] = await byText(browser, 'button', 'Export diagnostics');
   if (!button || !(await button.isEnabled())) fail('Settings > Maintenance has no enabled Export diagnostics button');
-  const result = await browser.executeAsync((target, done) => {
-    window.__TAURI_INTERNALS__.invoke('export_diagnostics', { path: target })
-      .then(() => done({ ok: true }), (error) => done({ ok: false, error: String(error) }));
-  }, path);
+  const result = await browser.execute(async (target) => window.__TAURI_INTERNALS__.invoke('export_diagnostics', { path: target })
+    .then(() => ({ ok: true }), (error) => ({ ok: false, error: String(error) })), path);
   if (!result.ok) fail(`diagnostic export failed: ${result.error}`);
   return { path, button: 'enabled', dialog: 'bypassed: export_diagnostics invoked with the run path' };
 }
@@ -580,10 +580,8 @@ export async function notionPublish(browser, type, { token, page }, whileConnect
 
 // ── Device sync (#28 acceptance gate) ──
 
-const backend = (browser, command, args = {}) => browser.executeAsync((name, values, done) => {
-  window.__TAURI_INTERNALS__.invoke(name, values)
-    .then((value) => done({ ok: true, value }), (error) => done({ ok: false, error: String(error) }));
-}, command, args);
+const backend = (browser, command, args = {}) => browser.execute(async (name, values) => window.__TAURI_INTERNALS__.invoke(name, values)
+  .then((value) => ({ ok: true, value }), (error) => ({ ok: false, error: String(error) })), command, args);
 
 // Read-only: the controller checks what the Settings screen reports against the backend's view.
 export async function syncStatus(browser) {

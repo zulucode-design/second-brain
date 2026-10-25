@@ -80,11 +80,12 @@ export async function waitForPort(port, child, name) {
 
 // Tauri commands straight from the page, for state the UI does not show. A rejection comes back
 // as `{ failed }`: WebdriverIO reads any script result carrying an `error` field as its own
-// protocol error, so no field read back from the page may be named `error`.
+// protocol error, so no field read back from the page may be named `error`. WebdriverIO 10 has
+// no executeAsync. execute sends an async function as Execute Async Script, the command
+// executeAsync sent, so the script stays an async function.
 export function invoke(browser, command, args = {}) {
-  return browser.executeAsync((name, payload, done) => {
-    window.__TAURI_INTERNALS__.invoke(name, payload).then(done, (error) => done({ failed: String(error) }));
-  }, command, args);
+  return browser.execute(async (name, payload) => window.__TAURI_INTERNALS__.invoke(name, payload)
+    .catch((error) => ({ failed: String(error) })), command, args);
 }
 
 export async function waitForIndex(browser, notes) {
