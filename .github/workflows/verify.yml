@@ -41,7 +41,7 @@ jobs:
       - name: Install Node.js
         uses: actions/setup-node@v5
         with:
-          node-version: 22
+          node-version: '^22.19.0'
           cache: pnpm
 
       - name: Install Rust 1.90
@@ -93,7 +93,7 @@ jobs:
       - name: Install Node.js
         uses: actions/setup-node@v5
         with:
-          node-version: 22
+          node-version: '^22.19.0'
 
       - name: Install Rust 1.90
         uses: dtolnay/rust-toolchain@1.90.0
