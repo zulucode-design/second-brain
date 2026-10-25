@@ -1056,4 +1056,343 @@ mod tests {
         assert!(index.search("conflict-only-secret", 10).unwrap().is_empty());
         fs::remove_dir_all(root).unwrap();
     }
+
+    // The tests below open the index the way the app does, on disk in the vault's
+    // machine-local search folder, so they also cover what a restart reads back.
+
+    fn on_disk_vault(label: &str) -> std::path::PathBuf {
+        let vault = std::env::temp_dir().join(format!("search-disk-{label}-{}", Uuid::new_v4()));
+        fs::create_dir_all(vault.join(".helixnotes")).unwrap();
+        vault
+    }
+
+    fn open_on_disk(vault: &Path) -> SearchIndex {
+        SearchIndex::new(vault.to_str().unwrap()).unwrap()
+    }
+
+    fn write_full_note(
+        dir: &Path,
+        name: &str,
+        title: &str,
+        tags: &[&str],
+        body: &str,
+    ) -> std::path::PathBuf {
+        let path = dir.join(name);
+        let note = format!(
+            "---\ntitle: {title}\ntags: [{}]\n---\n{body}\n",
+            tags.join(", ")
+        );
+        fs::write(&path, note).unwrap();
+        path
+    }
+
+    fn hit_paths(index: &SearchIndex, query: &str, limit: usize) -> Vec<String> {
+        index
+            .search(query, limit)
+            .unwrap()
+            .into_iter()
+            .map(|result| result.path)
+            .collect()
+    }
+
+    fn path_text(path: &Path) -> String {
+        path.to_string_lossy().to_string()
+    }
+
+    /// Three notes holding `zylophonic` in one, two and all three of body, title and tags.
+    /// Every note has the same field lengths, so only the number of matching fields tells
+    /// them apart. Returned best match first.
+    fn ranked_vault(label: &str) -> (std::path::PathBuf, [String; 3]) {
+        let vault = on_disk_vault(label);
+        let three = write_full_note(
+            &vault,
+            "Three.md",
+            "Zylophonic notes",
+            &["zylophonic", "notes"],
+            "zylophonic harbor survey notes",
+        );
+        let two = write_full_note(
+            &vault,
+            "Two.md",
+            "Zylophonic notes",
+            &["harbor", "notes"],
+            "zylophonic harbor survey notes",
+        );
+        let one = write_full_note(
+            &vault,
+            "One.md",
+            "Harbor notes",
+            &["harbor", "notes"],
+            "zylophonic harbor survey notes",
+        );
+        (vault, [path_text(&three), path_text(&two), path_text(&one)])
+    }
+
+    #[test]
+    fn keyword_results_come_back_best_match_first() {
+        let (vault, [three, two, one]) = ranked_vault("ranking");
+        let index = open_on_disk(&vault);
+        index.reconcile(vault.to_str().unwrap()).unwrap();
+
+        let results = index.search("zylophonic", 10).unwrap();
+
+        let paths: Vec<&str> = results.iter().map(|result| result.path.as_str()).collect();
+        assert_eq!(paths, vec![three.as_str(), two.as_str(), one.as_str()]);
+        assert!(
+            results
+                .windows(2)
+                .all(|pair| pair[0].score >= pair[1].score),
+            "scores must never increase down the list: {results:?}"
+        );
+        let titles: Vec<&str> = results.iter().map(|result| result.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["Zylophonic notes", "Zylophonic notes", "Harbor notes"]
+        );
+        assert!(results.iter().all(|result| result.snippet.is_empty()));
+        drop(index);
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn keyword_search_returns_at_most_limit_results_best_first() {
+        let (vault, [three, two, one]) = ranked_vault("limit");
+        let index = open_on_disk(&vault);
+        index.reconcile(vault.to_str().unwrap()).unwrap();
+
+        assert_eq!(hit_paths(&index, "zylophonic", 1), vec![three.clone()]);
+        assert_eq!(hit_paths(&index, "zylophonic", 2), vec![three.clone(), two]);
+        for limit in 1..=4 {
+            let results = index.search("zylophonic", limit).unwrap();
+            assert!(
+                results.len() <= limit,
+                "limit {limit} returned {}",
+                results.len()
+            );
+        }
+        assert_eq!(hit_paths(&index, "zylophonic", 3).len(), 3);
+        assert!(hit_paths(&index, "zylophonic", 3).contains(&one));
+        drop(index);
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn a_word_in_any_one_field_finds_its_note() {
+        let vault = on_disk_vault("fields");
+        let in_title = write_full_note(
+            &vault,
+            "Title.md",
+            "Vantorhide plan",
+            &["plain"],
+            "Nothing else here.",
+        );
+        let in_body = write_full_note(
+            &vault,
+            "Body.md",
+            "Body note",
+            &["plain"],
+            "Glimmerfen appears only here.",
+        );
+        let in_tags = write_full_note(
+            &vault,
+            "Tags.md",
+            "Tag note",
+            &["obsidrake"],
+            "Nothing else here.",
+        );
+        let index = open_on_disk(&vault);
+        index.reconcile(vault.to_str().unwrap()).unwrap();
+
+        assert_eq!(
+            hit_paths(&index, "vantorhide", 10),
+            vec![path_text(&in_title)]
+        );
+        assert_eq!(
+            hit_paths(&index, "glimmerfen", 10),
+            vec![path_text(&in_body)]
+        );
+        assert_eq!(
+            hit_paths(&index, "obsidrake", 10),
+            vec![path_text(&in_tags)]
+        );
+        drop(index);
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn a_prefix_or_a_one_letter_typo_finds_the_note() {
+        let vault = on_disk_vault("prefix-typo");
+        let note = write_full_note(&vault, "Melody.md", "Melody", &[], "A zylophonic melody.");
+        write_full_note(&vault, "Other.md", "Other", &[], "Harbor survey notes.");
+        let index = open_on_disk(&vault);
+        index.reconcile(vault.to_str().unwrap()).unwrap();
+
+        // `zylop` is a prefix; `zylophnoic` swaps two neighbouring letters.
+        for query in ["zylop", "zylophnoic"] {
+            assert_eq!(
+                hit_paths(&index, query, 10),
+                vec![path_text(&note)],
+                "query {query:?}"
+            );
+        }
+        drop(index);
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn cjk_runs_are_found_by_a_pair_or_a_single_character() {
+        let vault = on_disk_vault("cjk");
+        let note = write_full_note(&vault, "Reading.md", "Reading", &[], "知识管理的笔记");
+        write_full_note(&vault, "Weather.md", "Weather", &[], "天气预报");
+        let index = open_on_disk(&vault);
+        index.reconcile(vault.to_str().unwrap()).unwrap();
+
+        assert_eq!(hit_paths(&index, "知识", 10), vec![path_text(&note)]);
+        assert_eq!(hit_paths(&index, "管", 10), vec![path_text(&note)]);
+        // Both characters are in the note, but never side by side in this order.
+        assert!(hit_paths(&index, "理知", 10).is_empty());
+        drop(index);
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    // `test-fixtures/deps-tantivy027/search` is a machine-local search folder whose index
+    // tantivy 0.22.1 wrote with this schema and tokenizer (index format 6). Its first
+    // segment holds Harbor, Reading list and the first Recipes; Recipes was then edited
+    // (delete by path, add again), so that segment carries a delete file, and the second
+    // segment holds the edited Recipes and Old trip. Every note is tagged `fixture`.
+    const FIXTURE_HARBOR: &str = "/fixture-vault/Projects/Harbor survey.md";
+    const FIXTURE_READING: &str = "/fixture-vault/Areas/Reading list.md";
+    const FIXTURE_RECIPES: &str = "/fixture-vault/Resources/Recipes.md";
+    const FIXTURE_TRIP: &str = "/fixture-vault/Archives/Old trip.md";
+
+    fn copy_dir(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// Put the tantivy 0.22.1 fixture where `SearchIndex::new` looks for `vault`'s index,
+    /// and return the names of the index files it copied.
+    fn install_tantivy_022_fixture(vault: &Path) -> Vec<std::ffi::OsString> {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test-fixtures")
+            .join("deps-tantivy027")
+            .join("search");
+        copy_dir(&fixture, &crate::machine_local::search_dir(vault).unwrap());
+        fs::read_dir(fixture.join("index"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    }
+
+    fn version_marker(vault: &Path) -> String {
+        let search = crate::machine_local::search_dir(vault).unwrap();
+        fs::read_to_string(search.join("version")).unwrap()
+    }
+
+    fn sorted(mut paths: Vec<String>) -> Vec<String> {
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn an_index_written_by_tantivy_0_22_is_opened_and_kept() {
+        let vault = on_disk_vault("tantivy-022");
+        let fixture_files = install_tantivy_022_fixture(&vault);
+
+        let index = open_on_disk(&vault);
+
+        let index_dir = crate::machine_local::search_dir(&vault)
+            .unwrap()
+            .join("index");
+        for name in &fixture_files {
+            assert!(
+                index_dir.join(name).exists(),
+                "opening must keep the existing index, but {name:?} is gone"
+            );
+        }
+        assert_eq!(
+            version_marker(&vault).trim(),
+            "3-reconciliation-fingerprint"
+        );
+        assert_eq!(
+            sorted(hit_paths(&index, "fixture", 10)),
+            sorted(vec![
+                FIXTURE_HARBOR.to_string(),
+                FIXTURE_READING.to_string(),
+                FIXTURE_RECIPES.to_string(),
+                FIXTURE_TRIP.to_string(),
+            ])
+        );
+        assert_eq!(hit_paths(&index, "ferrolume", 10), vec![FIXTURE_HARBOR]);
+        assert_eq!(hit_paths(&index, "ferolume", 10), vec![FIXTURE_HARBOR]);
+        assert_eq!(hit_paths(&index, "知识", 10), vec![FIXTURE_READING]);
+        assert_eq!(hit_paths(&index, "quenterine", 10), vec![FIXTURE_RECIPES]);
+        assert!(
+            hit_paths(&index, "brindlewood", 10).is_empty(),
+            "the text the 0.22 index recorded as deleted must stay deleted"
+        );
+        drop(index);
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn a_tantivy_0_22_index_follows_the_vault_across_a_restart() {
+        let vault = on_disk_vault("tantivy-022-restart");
+        install_tantivy_022_fixture(&vault);
+        let fresh = path_text(&write_full_note(
+            &vault,
+            "Fresh.md",
+            "Fresh",
+            &["fixture"],
+            "Written after the upgrade.",
+        ));
+        let index = open_on_disk(&vault);
+
+        index.reconcile(vault.to_str().unwrap()).unwrap();
+        assert_eq!(hit_paths(&index, "fixture", 10), vec![fresh.clone()]);
+        drop(index);
+        let index = open_on_disk(&vault);
+
+        assert_eq!(
+            version_marker(&vault).trim(),
+            "3-reconciliation-fingerprint"
+        );
+        assert_eq!(hit_paths(&index, "fixture", 10), vec![fresh.clone()]);
+        assert_eq!(hit_paths(&index, "upgrade", 10), vec![fresh]);
+        for removed in ["ferrolume", "知识", "quenterine"] {
+            assert!(
+                hit_paths(&index, removed, 10).is_empty(),
+                "{removed:?} belonged only to notes the vault no longer has"
+            );
+        }
+        drop(index);
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn an_index_that_cannot_be_opened_is_recreated_and_filled_by_reconcile() {
+        let vault = on_disk_vault("unopenable");
+        let note = write_full_note(&vault, "Kept.md", "Kept", &[], "zylophonic survivor");
+        let search = crate::machine_local::search_dir(&vault).unwrap();
+        fs::create_dir_all(search.join("index")).unwrap();
+        fs::write(search.join("index").join("meta.json"), "this is not JSON").unwrap();
+        fs::write(search.join("version"), INDEX_SCHEMA_VERSION).unwrap();
+
+        let index = SearchIndex::new(vault.to_str().unwrap())
+            .expect("an index that cannot be opened is recreated, not an error");
+        assert!(hit_paths(&index, "zylophonic", 10).is_empty());
+        index.reconcile(vault.to_str().unwrap()).unwrap();
+
+        assert_eq!(hit_paths(&index, "zylophonic", 10), vec![path_text(&note)]);
+        drop(index);
+        fs::remove_dir_all(vault).unwrap();
+    }
 }
