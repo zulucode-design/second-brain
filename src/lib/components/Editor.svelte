@@ -59,7 +59,7 @@
 	import { wrapTextareaSelection } from '$lib/editor/source/selectionPairs';
 	import { convertListNode, type MixedListName } from '$lib/editor/mixedLists';
 	import { clearFormatting } from '$lib/editor/clearFormatting';
-	import { serializeInlineMarkdown } from '$lib/editor/markdown';
+	import { createEditorParser, serializeInlineMarkdown } from '$lib/editor/markdown';
 	import { replaceWithWikiLink } from '$lib/editor/wikiLinks';
 	import { assetSourceToMarkdown, assetUrlToLocalPath, normalizeLocalAssetPath, resolveVaultFilePath, withRenamedFile } from '$lib/utils/paths';
 	import { clampMenuPosition, placeSubmenu } from '$lib/utils/menu-position';
@@ -772,12 +772,7 @@
 	const lowlight = createLowlight(common);
 	lowlight.register('powershell', powershell);
 	const codeLanguages = [...lowlight.listLanguages(), 'mermaid'].sort();
-	const mdit = MarkdownIt({ html: true, linkify: false, breaks: false })
-		.use(markdownItMark)
-		.use(markdownItSup)
-		.use(markdownItSub);
-	// Disable indented code blocks - tab-indented text should stay as text, not become code
-	mdit.disable('code');
+	const mdit = createEditorParser(MarkdownIt, markdownItMark, markdownItSup, markdownItSub);
 
 	function normalizePath(p: string): string {
 		const parts = p.split('/');

@@ -1,4 +1,27 @@
 import type { Mark, Node as ProseMirrorNode } from '@tiptap/pm/model';
+import type MarkdownIt from 'markdown-it';
+
+type MarkdownItParser = InstanceType<typeof MarkdownIt>;
+type MarkdownItPlugin = (md: MarkdownItParser) => void;
+
+/**
+ * The parser the editor turns a note's Markdown into HTML with. It takes the MarkdownIt class
+ * and the `markdown-it-mark`, `-sup` and `-sub` plugins, so a test can build the same parser.
+ */
+export function createEditorParser(
+  MarkdownItClass: typeof MarkdownIt,
+  mark: MarkdownItPlugin,
+  sup: MarkdownItPlugin,
+  sub: MarkdownItPlugin,
+): MarkdownItParser {
+  const md = new MarkdownItClass({ html: true, linkify: false, breaks: false })
+    .use(mark)
+    .use(sup)
+    .use(sub);
+  // Disable indented code blocks - tab-indented text should stay as text, not become code
+  md.disable('code');
+  return md;
+}
 
 type AssetSourceNormalizer = (source: string) => string;
 
