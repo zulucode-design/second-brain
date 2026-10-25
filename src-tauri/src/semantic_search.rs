@@ -5668,6 +5668,94 @@ mod tests {
         }
     }
 
+    // The notes `test-fixtures/deps-semantic040/semantic.sqlite3` was written from, byte for
+    // byte, since it stores each one's hash. Spelled with `\n` escapes so a checkout's line
+    // endings cannot change them.
+    const FIXTURE_COFFEE: &str = "---\nid: fixture-coffee\ntitle: \"Morning coffee\"\ntags: []\npinned: false\ncreated: 2026-10-01T00:00:00Z\nmodified: 2026-10-01T00:00:00Z\ncategory: Areas\n---\n\nI grind the coffee beans before work.\n";
+    const FIXTURE_GARDEN: &str = "---\nid: fixture-garden\ntitle: \"Garden plan\"\ntags: []\npinned: false\ncreated: 2026-10-01T00:00:00Z\nmodified: 2026-10-01T00:00:00Z\ncategory: Projects\n---\n\nTomatoes go in the raised bed this spring.\n";
+    const FIXTURE_WALK: &str = "---\nid: fixture-walk\ntitle: \"Evening walk\"\ntags: []\npinned: false\ncreated: 2026-10-01T00:00:00Z\nmodified: 2026-10-01T00:00:00Z\ncategory: Areas\n---\n\nA slow walk after dinner clears my head.\n";
+
+    #[test]
+    fn an_index_written_before_the_sqlite_update_reopens_with_its_work() {
+        let root = scratch("deps-semantic040");
+        let areas = root.join("Areas");
+        let projects = root.join("Projects");
+        std::fs::create_dir_all(&areas).unwrap();
+        std::fs::create_dir_all(&projects).unwrap();
+        let coffee = areas.join("Coffee.md");
+        let garden = projects.join("Garden.md");
+        let walk = areas.join("Walk.md");
+        std::fs::write(&coffee, FIXTURE_COFFEE).unwrap();
+        std::fs::write(&garden, FIXTURE_GARDEN).unwrap();
+        std::fs::write(&walk, FIXTURE_WALK).unwrap();
+
+        // Written by rusqlite 0.32.1 and SQLite 3.46.0, with the coffee and garden notes indexed
+        // and the walk note queued. Its paths are placeholders, pointed here at this vault.
+        let database = root.join("semantic.sqlite3");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("test-fixtures/deps-semantic040/semantic.sqlite3"),
+            &database,
+        )
+        .unwrap();
+        {
+            let connection = rusqlite::Connection::open(&database).unwrap();
+            for (table, key, path) in [
+                ("notes", "id:fixture-coffee", &coffee),
+                ("notes", "id:fixture-garden", &garden),
+                ("pending_notes", "id:fixture-walk", &walk),
+            ] {
+                let path = path.to_string_lossy().to_string();
+                let updated = connection
+                    .execute(
+                        &format!("UPDATE {table} SET path = ?1 WHERE note_key = ?2"),
+                        rusqlite::params![path, key],
+                    )
+                    .unwrap();
+                assert_eq!(updated, 1, "the fixture's {table} should hold {key}");
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let index = SemanticIndex::open_at(
+            &database,
+            Arc::new(CountingBackend {
+                calls: calls.clone(),
+            }),
+        )
+        .unwrap();
+        let status = index.status().unwrap();
+        assert_eq!(
+            (status.indexed_notes, status.queued_notes),
+            (2, 1),
+            "the index must be reopened, not rebuilt"
+        );
+
+        // Every stored hash still matches its note, so nothing is queued again.
+        index.reconcile_from_notes(&root).unwrap();
+        assert_eq!(index.notes_queued.load(Ordering::SeqCst), 0);
+        let status = index.status().unwrap();
+        assert_eq!((status.indexed_notes, status.queued_notes), (2, 1));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        index.retry_pending().unwrap();
+        // Counted before the search, which embeds its query too: only the queued note was sent.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let status = index.status().unwrap();
+        assert_eq!((status.indexed_notes, status.queued_notes), (3, 0));
+        // The coffee note's vector is the one the fixture stored.
+        let results = index
+            .search("how I structure my mornings", None, 10)
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Morning coffee");
+        assert_eq!(results[0].path, coffee.to_string_lossy());
+        drop(index);
+
+        assert_eq!(recorded_schema_version(&database), 1);
+        cleanup(root);
+    }
+
     #[test]
     #[ignore = "representative-vault latency measurement; run explicitly"]
     fn brute_force_search_latency_for_ten_thousand_notes() {
