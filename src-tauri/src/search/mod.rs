@@ -21,6 +21,10 @@ use walkdir::WalkDir;
 /// Bumped whenever the index schema or tokenizer changes, so the on-disk index is
 /// wiped and rebuilt once on the next vault open (the index is derived from the
 /// notes, so this never loses data).
+///
+/// The move from tantivy 0.22 to 0.27 left it unchanged: 0.27 opens the format-6 index
+/// that 0.22 wrote and keeps it, and an index it cannot open is wiped and recreated
+/// below in `SearchIndex::new`.
 const INDEX_SCHEMA_VERSION: &str = "3-reconciliation-fingerprint";
 
 /// Tantivy publishes a commit by atomically replacing its metadata file. Windows can
@@ -702,8 +706,10 @@ impl SearchIndex {
 
         let query = BooleanQuery::new(term_queries);
 
+        // `TopDocs::with_limit` only holds the top-N settings; `order_by_score` makes it the
+        // collector that keeps the `limit` best-scoring notes, best first.
         let top_docs = searcher
-            .search(&query, &TopDocs::with_limit(limit))
+            .search(&query, &TopDocs::with_limit(limit).order_by_score())
             .map_err(|e| e.to_string())?;
 
         let mut results = Vec::new();
