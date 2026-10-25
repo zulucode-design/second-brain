@@ -506,9 +506,16 @@ fn derived_table_count(connection: &Connection) -> rusqlite::Result<usize> {
         .prepare("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1")?;
     let mut present = 0;
     for table in SEMANTIC_TABLES {
-        present += statement.query_row([table], |row| row.get::<_, usize>(0))?;
+        present += statement.query_row([table], read_count)?;
     }
     Ok(present)
+}
+
+/// Reads the `COUNT(*)` in a row's first column. SQLite returns it as an `i64`, and one that does
+/// not fit a `usize` is an error rather than a wrapped or zeroed count.
+fn read_count(row: &rusqlite::Row<'_>) -> rusqlite::Result<usize> {
+    let count: i64 = row.get(0)?;
+    usize::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))
 }
 
 fn create_schema(connection: &Connection) -> rusqlite::Result<()> {
@@ -1294,14 +1301,10 @@ impl SemanticIndex {
             .clone();
         let database = self.database.lock().map_err(|error| error.to_string())?;
         let indexed_notes = database
-            .query_row("SELECT COUNT(*) FROM notes", [], |row| {
-                row.get::<_, usize>(0)
-            })
+            .query_row("SELECT COUNT(*) FROM notes", [], read_count)
             .map_err(|error| error.to_string())?;
         let queued_notes = database
-            .query_row("SELECT COUNT(*) FROM pending_notes", [], |row| {
-                row.get::<_, usize>(0)
-            })
+            .query_row("SELECT COUNT(*) FROM pending_notes", [], read_count)
             .map_err(|error| error.to_string())?;
         Ok(SemanticStatus {
             indexed_notes,
@@ -5618,6 +5621,20 @@ mod tests {
         };
         assert_eq!(profiles, vec![super::EMBEDDING_PROFILE.to_string()]);
         cleanup(root);
+    }
+
+    #[test]
+    fn a_count_reads_as_a_usize_only_when_it_fits() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        let count = |sql: &str| connection.query_row(sql, [], super::read_count);
+
+        assert_eq!(count("SELECT 0").unwrap(), 0);
+        assert_eq!(count("SELECT 3").unwrap(), 3);
+        // A negative count is an error carrying the value read, never a wrapped huge count.
+        assert!(matches!(
+            count("SELECT -1"),
+            Err(rusqlite::Error::IntegralValueOutOfRange(0, -1))
+        ));
     }
 
     #[test]
