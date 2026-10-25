@@ -3,6 +3,8 @@
 Issue #137 tracks the unattended installed-package harness required by #88. Gates are built
 and run in matrix order. Gates 1, 2, and 3 are implemented.
 
+The controller and the Windows worker both need Node 22.19.0 or newer, the project's minimum.
+
 ## Installing the Fedora candidate
 
 Agents install and remove the candidate RPM without Nicolas, through a root-owned helper that
