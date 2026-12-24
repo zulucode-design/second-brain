@@ -90,12 +90,19 @@ sudo rm /etc/sudoers.d/second-brain-test-package /usr/local/libexec/second-brain
    - `/usr/share/applications/Second Brain.desktop` and
      `/usr/share/applications/io.github.zulucodedesign.SecondBrain.desktop`
    - `/usr/share/icons/hicolor/<N>x<N>[@2]/apps/second-brain.png`
-7. It installs with `rpm -U --replacepkgs --oldpackage --nosysusers`.
+7. It installs with `rpm -U --replacepkgs --oldpackage --nosysusers --nosignature`. Test builds
+   are unsigned and Fedora 45 refuses unsigned packages, so rpm does not check the signature.
+   It still checks the package's digests, which catch a damaged or truncated file but not a
+   deliberate change, since whoever builds a package can make its digests match. Checks 1 to 6
+   above are the boundary.
 
 `remove-test-install` runs `rpm -e second-brain` and nothing else.
 
 `tests/linux-test-package.test.mjs` builds small packages that each break one of rules 3 to 6 and
-checks that the helper refuses every one. CI runs the same check on every RPM it builds, so a packaging
+checks that the helper refuses every one. It also sends the helper's own rule 7 command to the
+installed `rpm` in test mode, against a scratch database and with `%_pkgverify_level` set to `all`
+as on Fedora 45: an unsigned build must pass, and a copy with a damaged payload must fail its
+digest check. CI runs the same check on every RPM it builds, so a packaging
 change that adds a path, a scriptlet, or a dependency on account creation fails in CI before
 any gate reaches the helper. When that happens on purpose, update the allowlist in
 `scripts/linux-test-package.sh`, then run the setup again.
@@ -140,9 +147,10 @@ What it cannot do through the helper:
 - **Who calls it.** Every process running as `nicolaszuloaga` can use the rule, not just agents:
   a browser exploit or a malicious npm install script could too. They would get the reach
   described above, and nothing more.
-- **Unknown RPM features.** The checks cover everything RPM 6.0 (Fedora 44) writes during an
-  install. A future RPM feature that writes outside the payload would need a new check. Rerun the
-  tests when Fedora moves to a new RPM major version.
+- **Unknown RPM features.** The checks cover everything RPM 6.0 (Fedora 44) and RPM 6.1
+  (Fedora 45) write during an install; the RPM 6.1.0 release notes list no new way for a package
+  to write outside its payload. A future RPM feature that writes outside the payload would need a
+  new check. Rerun the tests when Fedora moves to a new RPM major version.
 
 ## Why this design
 
