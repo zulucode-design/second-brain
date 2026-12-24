@@ -51,22 +51,12 @@ try {
 
   const unpacked = join(scratch, 'unpacked');
   await mkdir(unpacked);
-  let extraction;
-  if (process.platform === 'win32') {
-    const extractor = join(scratch, 'extract.ps1');
-    await writeFile(
-      extractor,
-      'param([string]$Archive, [string]$Destination)\nExpand-Archive -LiteralPath $Archive -DestinationPath $Destination\n',
-    );
-    extraction = spawnSync(
-      'powershell.exe',
-      ['-NoProfile', '-File', extractor, archivePath, unpacked],
-      { stdio: 'inherit' },
-    );
-  } else {
-    extraction = spawnSync('tar', ['-xzf', archivePath, '-C', unpacked], { stdio: 'inherit' });
+  // Windows' own tar reads zip files. The one Git puts on PATH does not.
+  const tar = process.platform === 'win32' ? join(process.env.SystemRoot, 'System32', 'tar.exe') : 'tar';
+  const extraction = spawnSync(tar, ['-xf', archivePath, '-C', unpacked], { stdio: 'inherit' });
+  if (extraction.status !== 0) {
+    throw new Error(`could not extract ${target.archive}`, { cause: extraction.error });
   }
-  if (extraction.status !== 0) throw new Error(`could not extract ${target.archive}`);
 
   const root = join(unpacked, `syncthing-${process.platform === 'win32' ? 'windows' : 'linux'}-amd64-v${VERSION}`);
   await mkdir(outputDir, { recursive: true });
