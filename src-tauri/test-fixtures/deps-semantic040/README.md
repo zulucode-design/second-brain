@@ -31,7 +31,8 @@ written by the program below, a scratch binary crate outside the repository with
 `rusqlite = { version = "=0.32.1", features = ["bundled"] }`, `sha2 = "=0.10.9"` and
 `gray_matter = "=0.2.9"`, built with Rust 1.90 and run as `cargo run -- semantic.sqlite3`. It
 replays the SQL of `prepare_database`, `create_schema`, `refresh_pending_text` and
-`commit_embeddings` at the base commit, and two runs wrote identical bytes.
+`commit_embeddings` at the base commit, and two runs wrote identical bytes. It parses the notes with
+gray_matter 0.2.9, the version the app used when the file was written; the app has since moved to 0.3.
 
 ```rust
 use rusqlite::{params, Connection};
