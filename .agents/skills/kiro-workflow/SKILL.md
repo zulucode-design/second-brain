@@ -19,7 +19,7 @@ which fixes go to Kiro and which stay with Claude. This skill adds only what is 
   attempt. It commits its own work and pushes only its own working branch. It never merges anything.
 - **Claude** grills Nicolas before a first-pass brief, triages each round of findings, writes and
   commits every brief, starts and resumes every Kiro session, runs the watcher, imports and reads
-  Kiro's work, and makes the fixes `AGENTS.md` Roles keeps with Claude. Claude never pushes.
+  Kiro's work, and makes only the fixes `AGENTS.md` Roles keeps with Claude. Claude never pushes.
 - **Sol** makes every push from this machine, the exchange branch included, keeps the mirror in step,
   and runs every check, test and review, at `xhigh` reasoning effort. Sol commits the report, opens
   the pull request, watches CI and merges after Nicolas's go-ahead.
@@ -112,9 +112,10 @@ with a follow-up issue as `AGENTS.md` **Pull requests** allows. A finding that n
 scope, security, data loss or the product contract goes to Nicolas before the brief. One fix attempt
 then carries every finding of the round that Roles gives to Kiro, from every review pass.
 
-Triage includes the sweep in `docs/agents/defect-checklist.md`, as its own read. The brief lists the
-sites it found beside the finding, so that one attempt closes the class. A site in code the branch did
-not write is included when it sits on the same path; one elsewhere goes into a follow-up issue.
+Triage confirms each finding against the code and names its defect class in one line. The brief carries
+both, and allows every file the class's path runs through, on both platforms. Kiro does the sweep. A
+site in code the branch did not write is fixed when it sits on the same path; one elsewhere goes into a
+follow-up issue.
 
 A fix attempt follows the steps above, except:
 
@@ -143,10 +144,12 @@ Kiro, this section is yours.
 - Write no closing keyword next to an issue reference, in commit messages or pull request text.
 - Put new tests where `pnpm test` and `pnpm test:rust` find them. A Rust test marked `#[ignore]`
   runs only when asked, so name it in the handoff.
-- Before the handoff commit, answer every item of `docs/agents/defect-checklist.md` against your diff
-  and fix what turns up. In a fix attempt, fix each finding's whole defect class: the sites the brief
-  lists, and any other you find in the allowed files. Record the classes, the searches you ran and the
-  sites under "Defect sweep", with any site outside the allowed files left as it is and named there.
+- Start a fix attempt with the sweep in `docs/agents/defect-checklist.md`, for each finding, and finish
+  it before you edit anything. Then fix every site on the finding's path in the allowed files. Record
+  each class, the functions you read to the end and every site under "Defect sweep". Name there, and
+  leave as it is, a site outside the allowed files or off that path.
+- Before the handoff commit, answer every item of the same checklist against your diff and fix what
+  turns up.
 - Run what you like in your sandbox and record the commands and results in the handoff. Anything that
   needs the Fedora or Windows machine goes under "What I could not check"; never imitate it.
 - Take the conservative reading of a reversible choice within scope, and record it under
@@ -258,11 +261,12 @@ brief:
    Kiro's rules; `git check-ignore --no-index` on every added file, since a tracked file can match an
    ignore rule; new tests sit where the runners find them; no secrets, hostnames, private paths or
    personal data.
-2. A read of the diff, commit by commit, then the author pass of the `code-review` skill, or
-   `docs/agents/defect-checklist.md` alone where that skill is missing. This is the cheapest place to
-   catch a defect: one that reaches review costs a brief, a Kiro attempt, a test run and a review.
-3. Fixes, committed by Claude. Claude reverts an out-of-scope or forbidden change in its own commit
-   rather than arguing it.
+2. A read of the diff, commit by commit, for scope: it does what the brief asks and nothing else, and
+   the handoff's "Defect sweep" covers every finding. A missing sweep goes back to Kiro as the next
+   attempt. The hunt for defects belongs to Kiro before the handoff and to Sol in review. A defect Claude
+   notices joins the next round's brief.
+3. Reverts and privacy fixes, committed by Claude. Claude reverts an out-of-scope or forbidden change
+   in its own commit rather than arguing it.
 
 A revert does not remove a secret from history. A leaked secret stops the task. Claude tells Nicolas,
 who revokes or rotates it, and any deletion or history rewrite waits for his approval.
@@ -271,15 +275,15 @@ who revokes or rotates it, and any deletion or history rewrite waits for his app
 
 `AGENTS.md` **Pull requests** governs this part. The order:
 
-1. Claude's intake fixes, committed locally.
+1. Claude's intake commits, local only.
 2. Sol's build gate: `pnpm check`, the Linux compile, and `pnpm test:rust` on Windows early. It runs at
    the same time as the review in step 3.
 3. Sol's review loop on the exact head, at the scope `AGENTS.md` **Pull requests** sets. Claude triages
    each round, with the build gate's failures, and routes its fixes as `AGENTS.md` Roles says: by
    default a fix attempt to Kiro (section 1), frozen, imported and read like a first pass (sections 5
    and 6). When a defect class comes back, or three rounds pass without a clean result, the sweeps
-   were too narrow. Claude writes a diagnosis, reads the whole path the class runs through, and
-   carries every site into one next brief. The loop then goes on without waiting for Nicolas, unless
+   were too narrow. Claude writes a diagnosis that names the whole path the class runs through, and the
+   next brief asks Kiro to sweep all of it. The loop then goes on without waiting for Nicolas, unless
    the diagnosis needs a decision section 1 reserves for him.
 4. Sol merges `origin/main` once. Conflicts go to Claude.
 5. Sol's full verification on that head, on both machines: `pnpm verify` and the machine and package
@@ -290,7 +294,7 @@ who revokes or rotates it, and any deletion or history rewrite waits for his app
 6. Sol commits the report, recording the candidate commit, the review rounds, and for each round
    who made its fixes (Kiro's attempt, Claude, or agents Claude directed) and the fix commits. Sol
    checks every commit, path, version and count in it against the logs first.
-7. The final review of that exact head, which is the closing pass when one is owed.
+7. The final review of that exact head, with the closing pass when one is owed.
 8. Sol pushes and opens the pull request with its `Final review: <sha>` line, and adds the closing
    reference when the attempt completes the issue. Before merge, Sol checks the pull request's
    `closingIssuesReferences`, since a sentence like "does not close #N" still closes it.

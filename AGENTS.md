@@ -31,12 +31,14 @@ of an issue, and by default writes the fixes after it (see Kiro workflow below).
 
 - **Claude** writes the code and its tests when Kiro has not written the first pass, and triages
   every finding that review, a test run, or CI raises. Claude does not run the tests.
-- **Kiro** fixes those findings by default, on every issue, whoever wrote the first pass. Claude
-  makes the intake fixes after importing Kiro's work, resolves merge conflicts, and fixes a finding
-  itself when Nicolas says so, or when Kiro is unavailable or the fix needs the Fedora or Windows
-  machine. When Kiro's fix for a finding has failed intake or review twice, Claude either briefs Kiro
-  once more or fixes it itself. When Nicolas asks, agents Claude directs fix them instead; Sol is
-  never one of them. A finding in Sol's report goes to Sol, who wrote it.
+- **Kiro** fixes those findings by default, on every issue, whoever wrote the first pass and however
+  small the fix. While Kiro is available, Kiro does all the code work of an issue, including the search
+  for other sites of a defect, because that spares Claude's usage. Claude reverts out-of-scope changes
+  when importing Kiro's work, resolves merge conflicts, and does the code work itself when Nicolas says
+  so, or when Kiro is unavailable or the fix needs the Fedora or Windows machine. When Kiro's fix for a
+  finding has failed intake or review twice, Claude briefs Kiro again with a diagnosis. When Nicolas
+  asks, agents Claude directs fix them instead; Sol is never one of them. A finding in Sol's report
+  goes to Sol, who wrote it.
 - **Sol** runs the tests and checks (`pnpm verify`, manual runs, verification matrices) and reports
   failures back to Claude. Sol also runs the final review below, opens the pull request once that
   review is clean, watches CI and reports failures back to Claude, and merges.
@@ -59,8 +61,8 @@ reports separately:
 - **Adversarial** assumes a bug is there and hunts it with
   [docs/agents/defect-checklist.md](docs/agents/defect-checklist.md).
 
-Before asking for any review, whoever wrote or imported the change answers that checklist against the
-diff and fixes what turns up.
+Before a change goes to any review, whoever wrote it answers that checklist against the diff and fixes
+what turns up.
 
 Every new head commit is reviewed, at the smallest scope that covers what is new in it. "Code" here is
 any file the branch changes outside `docs/`.
@@ -71,8 +73,10 @@ any file the branch changes outside `docs/`.
 | Delta | Code changed since the last review, by a fix or by a merge from main | What changed, what it calls, and every user of a symbol it changed |
 | Light | Only `docs/` changed, or main came in without touching the branch's files | The documents' claims, and what main changed that the branch uses |
 
-A delta round leaves a closing pass owed: one whole review once the rounds are clean. Nothing is
-published while it is owed. After it, a head with no new code needs only the light review.
+Publishing needs a clean closing pass since the last code change: whole reviews by two independent
+sessions, neither given the other's findings, since one session alone misses defects the other finds. A
+branch whose first review is clean needs only the second session. After the closing pass, a head with
+no new code needs only the light review.
 `python3 ~/sb-sol/review.py <worktree> --issue <N>` picks the scope, runs Sol and keeps the record.
 Where that script is missing, apply the table by hand.
 
@@ -83,7 +87,7 @@ covered, and the line moves with every new head.
 
 Hard rule, no exceptions: no pull request is opened, by any means and including drafts, and nothing
 is pushed to a pull request branch or to main, until the final review of that exact commit is done, its
-findings are settled as above, and no closing pass is owed.
+findings are settled as above, and no closing session is owed.
 
 Why: PR #140 was opened on 2026-09-21 without one; the review that followed found a
 silent-failure path and an unverified Windows build.
