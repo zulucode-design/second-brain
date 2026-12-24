@@ -42,29 +42,48 @@ of an issue, and by default writes the fixes after it (see Kiro workflow below).
   review is clean, watches CI and reports failures back to Claude, and merges.
 - **Merging waits for Nicolas.** When review and CI pass on the PR's head, Claude tells Nicolas the
   PR can merge, and Sol merges after his go-ahead.
-- **Check Sol's usage before each review or test run.** Run
-  `codex exec -m gpt-6.1-sol -c model_reasoning_effort=low -s read-only --skip-git-repo-check "Reply with exactly: OK" < /dev/null`
-  (without `< /dev/null` it waits on stdin). `OK` means Sol runs it. A usage-limit error means
-  Claude Sonnet 5.5 agents at extra-high (`xhigh`) reasoning effort run that review or test run in
-  her place. Report any other error to Nicolas. Code and fixes still go as above.
+- **At Sol's usage limit**, Claude Sonnet 5.5 agents at extra-high (`xhigh`) reasoning effort run that
+  review or test run in her place. Start the run itself rather than a usage check: it fails with a
+  usage-limit error, and the review script exits 3 and saves the prompt for them. Report any other
+  error to Nicolas. Code and fixes still go as above.
 
 ## Pull requests
 
-An issue is complete only once its branch has passed a **final review** of its exact head commit:
-review `git diff origin/main...HEAD`, after `git fetch`, on two separate axes. **Spec** checks it
-against what it was asked to do: the issue, or Nicolas's request when there is no issue.
-**Standards** checks it against this repo's rules. Sol runs it (see Roles), both axes with
-`gpt-6.1-sol` at `xhigh` reasoning effort, through a review skill or by hand.
+An issue is complete only once its branch has passed a **final review** of its exact head commit. Sol
+runs it (see Roles) in one `gpt-6.1-sol` session at `xhigh` reasoning effort, as three passes she
+reports separately:
 
-Fix every finding. A finding may stay unfixed only when a follow-up issue is open to fix it and the
-PR body names the finding, the reason it stays, and that issue's number. The PR body carries a
-`Final review: <sha>` line naming the commit the review covered.
+- **Spec** checks the change against what it was asked to do: the issue, or Nicolas's request when
+  there is no issue.
+- **Standards** checks it against this repo's rules.
+- **Adversarial** assumes a bug is there and hunts it with
+  [docs/agents/defect-checklist.md](docs/agents/defect-checklist.md).
 
-Any new head commit (a fix, a review fix, or a merge from main) needs a fresh final review of the
-whole branch, and the `Final review:` line moves to it.
+Before asking for any review, whoever wrote or imported the change answers that checklist against the
+diff and fixes what turns up.
+
+Every new head commit is reviewed, at the smallest scope that covers what is new in it. "Code" here is
+any file the branch changes outside `docs/`.
+
+| Scope | When | Covers |
+|---|---|---|
+| Whole | The branch's first review, and the closing pass | `git diff origin/main...HEAD`, after `git fetch` |
+| Delta | Code changed since the last review, by a fix or by a merge from main | What changed, what it calls, and every user of a symbol it changed |
+| Light | Only `docs/` changed, or main came in without touching the branch's files | The documents' claims, and what main changed that the branch uses |
+
+A delta round leaves a closing pass owed: one whole review once the rounds are clean. Nothing is
+published while it is owed. After it, a head with no new code needs only the light review.
+`python3 ~/sb-sol/review.py <worktree> --issue <N>` picks the scope, runs Sol and keeps the record.
+Where that script is missing, apply the table by hand.
+
+Fix every finding, at every site of its defect class. A finding may stay unfixed only when a follow-up
+issue is open to fix it and the PR body names the finding, the reason it stays, and that issue's
+number. The PR body carries a `Final review: <sha>` line naming the head commit the last review
+covered, and the line moves with every new head.
 
 Hard rule, no exceptions: no pull request is opened, by any means and including drafts, and nothing
-is pushed to a pull request branch or to main, until the final review of that exact commit is done.
+is pushed to a pull request branch or to main, until the final review of that exact commit is done, its
+findings are settled as above, and no closing pass is owed.
 
 Why: PR #140 was opened on 2026-09-21 without one; the review that followed found a
 silent-failure path and an unverified Windows build.
@@ -114,7 +133,8 @@ and sizes, then wait for his answer.
 
 When a task involves Kiro (a Kiro brief or handoff, a `kiro/*` branch, a pull request opened by
 Kiro, an issue given to Kiro, or a review, test or CI finding to fix), invoke the `kiro-workflow`
-skill before acting. If native invocation is unavailable, read
+skill before acting. A session that only reviews skips it, unless the diff changes that skill. If
+native invocation is unavailable, read
 [.claude/skills/kiro-workflow/SKILL.md](.claude/skills/kiro-workflow/SKILL.md) directly; identical
 copies live in `.agents/skills/` and `.kiro/skills/`. If the skill is missing or the copies differ,
 stop Kiro work. Kiro never merges, pushes only its own working branch, and opens pull requests only
