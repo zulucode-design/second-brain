@@ -54,7 +54,9 @@ try {
   // Windows' own tar reads zip files. The one Git puts on PATH does not.
   const tar = process.platform === 'win32' ? join(process.env.SystemRoot, 'System32', 'tar.exe') : 'tar';
   const extraction = spawnSync(tar, ['-xf', archivePath, '-C', unpacked], { stdio: 'inherit' });
-  if (extraction.status !== 0) throw new Error(`could not extract ${target.archive}`);
+  if (extraction.status !== 0) {
+    throw new Error(`could not extract ${target.archive}`, { cause: extraction.error });
+  }
 
   const root = join(unpacked, `syncthing-${process.platform === 'win32' ? 'windows' : 'linux'}-amd64-v${VERSION}`);
   await mkdir(outputDir, { recursive: true });
