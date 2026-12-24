@@ -117,9 +117,9 @@ test('the test package helper installs an unsigned build that verifies, and refu
   const topdir = mkdtempSync(join(tmpdir(), 'sb-test-package-'));
   try {
     const db = join(topdir, 'rpmdb');
+    // rpm creates the database in here itself. `rpmdb --initdb` cannot: SELinux on a Fedora desktop
+    // keeps rpmdb out of ordinary directories.
     mkdirSync(db);
-    const initdb = spawnSync('rpmdb', ['--initdb', '--dbpath', db], { encoding: 'utf8' });
-    assert.equal(initdb.status, 0, initdb.stderr);
     const unsigned = buildRpm(topdir, 'unsigned');
     // The payload runs to the end of the file, so the last byte is a payload byte. check_candidate
     // reads only the headers, so this copy passes it, and only a payload digest can catch it.
