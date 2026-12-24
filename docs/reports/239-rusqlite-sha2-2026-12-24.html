@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Issue 239: rusqlite 0.40 and sha2 0.11 verification</title>
+<style>
+body { max-width: 68rem; margin: 2rem auto; padding: 0 1rem; font: 16px/1.55 system-ui, sans-serif; color: #20252b; }
+table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
+th, td { border: 1px solid #cbd2d9; padding: .55rem; text-align: left; vertical-align: top; }
+th { background: #edf1f5; }
+code { overflow-wrap: anywhere; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<main>
+<h1>Issue 239: rusqlite 0.40 and sha2 0.11 verification</h1>
+<p>2026-12-24. The branch upgrades rusqlite from 0.32.1 to 0.40.2 (bundled SQLite 3.46.0 to
+3.53.2) and sha2 from 0.10.9 to 0.11.1. An existing semantic index is reopened with its rows and
+queued work, and SHA-256 revision text is the same as before.</p>
+<p><strong>Publication is pending.</strong> Installed-app checks passed on candidate
+<code>5bcdd82</code> on Fedora and Windows, with the limits listed under Disclosures. Windows
+<code>pnpm verify</code> retains the one test failure owned by #244. Final review and the checks after the
+last merge of main are recorded in their sections below. Then come push, CI and separate merge
+approval.</p>
+
+<h2>Candidate and provenance</h2>
+<ul>
+<li>Wave baseline: <code>17d98d007bea1422f1fb43a333263a7008862114</code>.</li>
+<li>Branch: <code>fix/239-rusqlite-sha2</code>.</li>
+<li>Reviewed head: <code>f5c9b251f0253f3763299d19017796d860104396</code>.</li>
+<li>Verified and packaged candidate: <code>5bcdd8263791e741018c5f4067902351e2240dd5</code>.</li>
+<li>Head after the last merge of main: <code>791fa0c731e4e04f1a4ee4d622591a1a102d91a5</code>.</li>
+<li>Head before this report: <code>1fb544f40dd046a9be1f9b93ee5f2ba555194469</code>. It adds one sentence to the fixture README after the
+review below.</li>
+<li>Kiro attempt 1 wrote the code in four commits, imported with <code>cherry-pick -x</code>:
+<code>37672d1</code> (checked count conversion; source <code>2a33cbf</code>),
+<code>926d4a2</code> (hash text; source <code>3406c23</code>),
+<code>4f7b108</code> (index fixture and reopen test; source <code>d53ea63</code>) and
+<code>3d45fe5</code> (restore manifest test; source <code>39d6582</code>).</li>
+<li>Intake applied the prescribed manifest change in <code>c87694d</code> and regenerated only
+<code>src-tauri/Cargo.lock</code> in <code>f5c9b25</code>. Sol did both, while orchestrating the
+wave in Claude's place.</li>
+<li>Claude merged main <code>dc41d702019c50c0e4072f1971aad47256eaff45</code>, producing
+<code>5bcdd82</code>. The conflicts were in the tests of
+<code>src-tauri/src/vault/operations.rs</code> (both sides' tests kept) and in
+<code>Cargo.lock</code> (main's file plus the versions this branch had locked, with hashlink held
+at 0.12.2).</li>
+<li>Claude then merged main <code>280bcbcd9f9bc2d1ec3b765e22b29f8d70c83e2d</code>, producing
+<code>791fa0c</code>. See Evidence carried past the last merge of main.</li>
+</ul>
+
+<h3>Who did what</h3>
+<table>
+<thead><tr><th>Work</th><th>By</th></tr></thead>
+<tbody>
+<tr><td>Code and added tests</td><td>Kiro</td></tr>
+<tr><td>Intake and lockfile</td><td>Sol</td></tr>
+<tr><td>Merges of main</td><td>Claude</td></tr>
+<tr><td>Build gates, round-1 review runs, merge verification and packages</td><td>Sol (reviews in separate reviewer sessions)</td></tr>
+<tr><td>Fedora behaviour checks on binaries extracted from the packages</td><td>A Claude Sonnet agent</td></tr>
+<tr><td>Fedora real-install check</td><td>Sol</td></tr>
+<tr><td>Windows installed checks</td><td>Sol for checks 1 to 4. After Sol reached a usage limit, a
+Claude Sonnet agent finished the repeat of checks 1 and 2, ran check 5 and the machine
+restoration, and wrote the report.</td></tr>
+</tbody>
+</table>
+
+<h2>What changed and why</h2>
+<ul>
+<li><strong><code>read_count</code></strong> (<code>src-tauri/src/semantic_search.rs</code>).
+rusqlite 0.40 reads <code>usize</code> only behind its <code>fallible_uint</code> feature, which
+stays off. One helper reads each <code>COUNT(*)</code> as <code>i64</code> and converts it with
+<code>usize::try_from</code>. A value that does not fit is
+<code>rusqlite::Error::IntegralValueOutOfRange</code>. The derived-table count and both
+<code>status()</code> counts use it.</li>
+<li><strong><code>content_sha256</code></strong> (<code>src-tauri/src/vault/operations.rs</code>).
+The sha2 0.11 digest has no <code>LowerHex</code>, so each byte is now written with
+<code>{byte:02x}</code>: 64 lowercase hex characters, as <code>{:x}</code> wrote before. Saves,
+the file watcher, Trash restore manifests and the semantic index compare this text. A different
+spelling would requeue every indexed note and reject old restore manifests.
+<code>content_hash</code> now calls this function, so there is one implementation.</li>
+<li><strong>No migration.</strong> <code>SEMANTIC_SCHEMA_VERSION</code> stays 1 and
+<code>EMBEDDING_PROFILE</code> stays <code>ollama:embeddinggemma:chunks-v2</code>.
+<code>create_schema</code>, chunking, prompts and vector encoding are not in the diff.</li>
+<li><strong>Committed index fixture</strong>
+(<code>src-tauri/test-fixtures/deps-semantic040/</code>). <code>semantic.sqlite3</code> was written
+with rusqlite 0.32.1, SQLite 3.46.0 and sha2 0.10.9, with two indexed synthetic notes and one
+queued. It was written by a scratch program that replays the baseline's SQL, not by the app; the
+directory's README carries the program. SHA-256
+<code>c40a95e047b795f6d175e853dac96bf895a04a95087acab2c3a4223878381daa</code>.</li>
+<li><strong>Manifest and lockfile.</strong> rusqlite <code>0.32</code> to <code>0.40</code> (still
+<code>bundled</code>) and sha2 <code>0.10</code> to <code>0.11</code>. Removed from the lock: ahash
+0.8.12, hashbrown 0.14.5, hashlink 0.9.1, libsqlite3-sys 0.30.1, rusqlite 0.32.1. Added:
+hashbrown 0.16.1, hashlink 0.12.2, libsqlite3-sys 0.38.2, rsqlite-vfs 0.1.1, rusqlite 0.40.2,
+sqlite-wasm-rs 0.5.5. The app's sha2 edge moves from 0.10.9 to 0.11.1; other dependencies still
+use 0.10.9. Resolved rusqlite features: <code>bundled</code>, <code>cache</code>,
+<code>default</code>, <code>ffi-sqlite-wasm-rs</code>, <code>hashlink</code>,
+<code>modern_sqlite</code>. No new package declares a minimum Rust above 1.90
+(<code>239-lock-audit.json</code>).</li>
+</ul>
+<p>At <code>5bcdd82</code>, the added and removed lines of <code>git diff origin/main HEAD --
+src-tauri/src src-tauri/Cargo.toml src-tauri/test-fixtures</code> (main then
+<code>dc41d70</code>) equal those of <code>git diff 17d98d0 f5c9b25</code> for the same paths. The
+merge therefore carried the reviewed source change unaltered
+(<code>239-mv-20261224T045331Z-merge-proof.log</code>).</p>
+
+<h2>Acceptance criteria</h2>
+<p>Candidate for every row: <code>5bcdd82</code>. "Tests" means the named Rust tests in the full and
+focused runs on both machines.</p>
+<table>
+<thead><tr><th>Criterion</th><th>Evidence</th><th>Strength of proof</th></tr></thead>
+<tbody>
+<tr><td>1. Counts use a checked conversion</td>
+<td><code>a_count_reads_as_a_usize_only_when_it_fits</code> (0 and 3 convert, -1 is an error). The
+diff shows one helper at all three sites, no <code>as</code> cast and no
+<code>unwrap_or(0)</code>. <code>fallible_uint</code> is absent from the resolved features.
+<code>status()</code> counts are asserted by the reopen test.</td>
+<td>Run, plus source reading for the absence of casts. The error path is exercised on the helper,
+not through <code>status()</code>.</td></tr>
+<tr><td>2. SHA-256 text is unchanged</td>
+<td>The four required vectors, with length and lowercase checks, in
+<code>content_hashes_keep_the_text_existing_indexes_store</code> and
+<code>content_sha256_keeps_the_revision_text_earlier_builds_wrote</code>. On both machines, an
+index and a trashed note written by v0.1.0-alpha.1 still matched.</td>
+<td>Run: unit tests and installed app (extracted binary on Fedora).</td></tr>
+<tr><td>3. Current index reopens with its work, no re-embedding</td>
+<td><code>an_index_written_before_the_sqlite_update_reopens_with_its_work</code>. Both machines:
+an index made by v0.1.0-alpha.1 with six indexed and two queued notes was opened by the candidate,
+restarted and drained. The six rows and vectors were unchanged, only the two queued notes were
+embedded, and <code>user_version</code> stayed 1.</td>
+<td>Run. Fedora used extracted binaries and a stand-in embedding model; Windows used installed
+packages and embeddinggemma.</td></tr>
+<tr><td>4. Rebuild only when the file is unreadable</td>
+<td>The seven named tests pass with unchanged bodies. The diff does not touch
+<code>open_derived_database</code>, <code>prepare_database</code> or
+<code>is_corrupt_database</code>.</td>
+<td>Tests only for the rebuild cases; no damaged database was opened in an installed app. The
+installed checks show that a current index was not rebuilt.</td></tr>
+<tr><td>5. Revision guards and restore manifests keep matching</td>
+<td>The three named tests pass with unchanged bodies, as does
+<code>restore_accepts_a_manifest_hash_written_by_the_previous_build</code>. Both machines: a note
+trashed by v0.1.0-alpha.1 was restored by the candidate with identical bytes, and a save conflict
+was raised without overwriting the external text.</td>
+<td>Run: unit tests and installed app (extracted binary on Fedora).</td></tr>
+<tr><td>6. Other hash callers are read-only</td>
+<td><code>notion/publish.rs</code>, <code>vault/relocation.rs</code> and
+<code>search/mod.rs</code> are not in <code>git diff origin/main...HEAD</code>. The full Rust runs
+and the focused publish and relocation runs pass. Publishing to Notion twice sent nothing the
+second time.</td>
+<td>Run. <code>search/mod.rs</code> was covered by the full runs only.</td></tr>
+<tr><td>7. Nothing else changes</td>
+<td><code>git diff --stat origin/main...HEAD</code> lists six files: manifest, lockfile,
+<code>semantic_search.rs</code>, <code>vault/operations.rs</code> and the two fixture files. No
+direct dependency or crate feature is added, and no added test carries <code>#[ignore]</code>.</td>
+<td>Source reading of the diff. The lockfile does gain the transitive packages listed above.</td></tr>
+</tbody>
+</table>
+
+<h3>The issue's verification steps</h3>
+<table>
+<thead><tr><th>Step</th><th>Outcome and limit</th></tr></thead>
+<tbody>
+<tr><td>Build gate after intake</td><td>Passed on <code>f5c9b25</code>: Fedora <code>pnpm check</code>
+and locked all-target <code>cargo check</code> on Rust 1.90; Windows <code>pnpm test:rust</code>.</td></tr>
+<tr><td><code>pnpm verify</code> on Fedora 44</td><td>Ran on Fedora 45, not 44, with three helper
+tests excluded; the complete JavaScript suite then ran separately and passed. No single unrestricted
+<code>pnpm verify</code> run exists for Fedora.</td></tr>
+<tr><td><code>pnpm verify</code> on Windows 11</td><td>Stopped at the #244 JavaScript failure. Its
+later stages ran as separate commands and passed.</td></tr>
+<tr><td>Four focused Rust runs, added tests matched</td><td>Passed on both.</td></tr>
+<tr><td>Old-release index under the new build, and back</td><td>Done on both. v0.1.0-alpha.1
+reopened the candidate's database with no rebuild, identical rows and no note embedded again.</td></tr>
+<tr><td>Installed-package behaviour checks</td><td>Done on installed packages on Windows. On Fedora
+they ran on extracted binaries; the later real install covered less (see Installed checks).</td></tr>
+</tbody>
+</table>
+
+<h2>Review</h2>
+<p>Round 1 reviewed <code>f5c9b251f0253f3763299d19017796d860104396</code> against main
+<code>1374b82</code>, with independent Spec and Standards sessions of <code>gpt-6.1-sol</code> at
+<code>xhigh</code>. Both returned CLEAN, with no findings
+(<code>239-r1-spec-last.md</code>, <code>239-r1-standards-last.md</code>).</p>
+
+<h3>Final review</h3>
+<p>The repository's review rule changed while this branch was open: a branch that changes code now needs
+two independent whole reviews. Round 1 predates that rule and does not count towards the two.</p>
+<ol>
+<li>Whole review of <code>791fa0c</code>, by a Claude Sonnet reviewer at <code>xhigh</code>, because Sol had
+reached a usage limit. Spec and Adversarial: no findings. Standards: one P3, that the fixture README
+did not say its program parses with gray_matter 0.2.9 while the app has moved to 0.3. Verdict: CLEAN.
+Claude added the sentence in <code>1fb544f</code>.</li>
+<li>The second whole review covers the head that carries this report. It is recorded in the
+<code>Final review</code> line of the pull request, since a report cannot name its own commit.</li>
+</ol>
+
+<h2>Verification by Sol</h2>
+<p>Fedora 45 x86_64 with Node 26.15.1, and Windows x86_64 MSVC with Node 24.19.0. Both used Rust
+1.90.0 and pnpm 11.22.0; packages used Tauri CLI 2.12.2. Each command ran with
+<code>RUSTUP_TOOLCHAIN=1.90.0</code> at <code>5bcdd82</code>.</p>
+<table>
+<thead><tr><th>Command and population</th><th>Fedora</th><th>Windows</th></tr></thead>
+<tbody>
+<tr><td><code>pnpm check</code></td><td>829 files, 0 errors, 0 warnings</td><td>0 errors, 0 warnings</td></tr>
+<tr><td><code>pnpm test</code> (<code>node --test tests/*.test.mjs</code>)</td>
+<td>333 tests: 332 passed, 0 failed, 1 skipped</td>
+<td>333 tests: 327 passed, 1 failed (#244), 5 skipped (from <code>pnpm verify</code>)</td></tr>
+<tr><td><code>pnpm test:rust</code>, whole crate</td><td>791 passed, 0 failed, 10 ignored</td><td>760 passed, 0 failed, 9 ignored</td></tr>
+<tr><td><code>pnpm test:rust semantic_search::</code></td><td>93 passed, 2 ignored, 706 filtered out</td><td>89 passed, 2 ignored, 678 filtered out</td></tr>
+<tr><td><code>pnpm test:rust vault::operations::</code></td><td>77 passed, 724 filtered out</td><td>73 passed, 696 filtered out</td></tr>
+<tr><td><code>pnpm test:rust vault::relocation::</code></td><td>26 passed, 775 filtered out</td><td>22 passed, 747 filtered out</td></tr>
+<tr><td><code>pnpm test:rust notion::publish::</code></td><td>27 passed, 774 filtered out</td><td>27 passed, 742 filtered out</td></tr>
+<tr><td><code>pnpm lint:rust</code>, <code>pnpm build</code></td><td>Passed</td><td>Passed</td></tr>
+</tbody>
+</table>
+<p>Platform guards account for the different Rust totals. The one Windows failure is
+<code>pnpm install fails when the prepare svelte-kit sync fails</code> (#244). The restricted Fedora
+<code>pnpm verify</code> reported 331 JavaScript tests, 330 passed and 1 skipped; that count treats
+the emptied helper test file as one passing entry, so 333 and 332 are the figures to use. The
+skipped Fedora test needs PowerShell. Logs: <code>239-mv-20261224T045331Z-report.md</code>,
+<code>239-mv-20261224T045331Z-fedora-js-full.log</code> and the per-command
+<code>239-mv-20261224T045331Z-*.log</code> files.</p>
+<p>The earlier build gate on <code>f5c9b25</code> passed: Fedora frozen install, typecheck and
+locked all-target compile; Windows frozen install and Rust tests with 721 passed, 9 ignored
+(<code>239-rust-windows-build-gate.log</code>).</p>
+
+<h2>Added tests matched to execution</h2>
+<p>The branch adds five tests, none ignored
+(<code>git diff origin/main...HEAD -- src-tauri/src | grep -c '^+    #\[test\]'</code>). Each
+passed in the full and the focused run on both machines at <code>5bcdd82</code>.</p>
+<table>
+<thead><tr><th>Test</th><th>Fedora full / focused</th><th>Windows full / focused</th></tr></thead>
+<tbody>
+<tr><td><code>semantic_search::tests::a_count_reads_as_a_usize_only_when_it_fits</code></td><td>Pass / pass</td><td>Pass / pass</td></tr>
+<tr><td><code>semantic_search::tests::an_index_written_before_the_sqlite_update_reopens_with_its_work</code></td><td>Pass / pass</td><td>Pass / pass</td></tr>
+<tr><td><code>semantic_search::tests::content_hashes_keep_the_text_existing_indexes_store</code></td><td>Pass / pass</td><td>Pass / pass</td></tr>
+<tr><td><code>vault::operations::tests::content_sha256_keeps_the_revision_text_earlier_builds_wrote</code></td><td>Pass / pass</td><td>Pass / pass</td></tr>
+<tr><td><code>vault::operations::tests::restore_accepts_a_manifest_hash_written_by_the_previous_build</code></td><td>Pass / pass</td><td>Pass / pass</td></tr>
+</tbody>
+</table>
+<p>The ten existing tests named by criteria 4 and 5 also passed in the same four runs, with bodies
+identical at <code>17d98d0</code>, main <code>dc41d70</code> and <code>5bcdd82</code>: 60 of 60
+required matches for the fifteen tests (<code>239-mv-20261224T045331Z-test-matrix.json</code>).</p>
+
+<h2>Packages</h2>
+<table>
+<thead><tr><th>Package</th><th>Bytes</th><th>SHA-256</th><th>Embedded commit</th></tr></thead>
+<tbody>
+<tr><td>Candidate RPM</td><td>31,484,336</td><td><code>897b854347a86acd59e8a578da701030351f88a67c8ad372d149a58869f8c342</code></td><td><code>5bcdd82</code></td></tr>
+<tr><td>Candidate NSIS</td><td>20,685,544</td><td><code>59dfc4bba3273f363dea774654c85950fc48f85a35c4f6fff0c10e26e1caef50</code></td><td><code>5bcdd82</code></td></tr>
+<tr><td>v0.1.0-alpha.1 RPM</td><td>30,027,694</td><td><code>7a4913a50b4b0b209e6c462281c88e50a2dcd1a57c04fb9be843e16a807f8726</code></td><td><code>a5c3670</code></td></tr>
+<tr><td>v0.1.0-alpha.1 NSIS</td><td>20,266,191</td><td><code>51d58292b38aaa967bae39f35ef780a5fd0eb1bd1df1d1af6b59487d42b47163</code></td><td><code>a5c3670</code></td></tr>
+</tbody>
+</table>
+<p>Candidate application binaries: Fedora
+<code>f4aaa2398b74cadc30e5e38e5e33e61a56362fe82e5d1454749dc97e68cad6cf</code>, Windows
+<code>6651bd13b6d825137eef3bc66b63012caa8408fe852cfad85c3b14c8ac4a91fa</code>. The packages are
+unsigned local builds, kept outside the repository.</p>
+
+<h2>Installed checks</h2>
+<p>All at <code>5bcdd82</code>, with synthetic notes.</p>
+
+<h3>Fedora 45: behaviour, on extracted binaries</h3>
+<p>46 assertions, 0 failed (<code>239-installed-report.md</code>, <code>trace.jsonl</code>). The
+binaries were extracted from the exact packages and run with isolated data directories. Embeddings
+came from a stand-in server with deterministic 768-dimension bag-of-words vectors.</p>
+<ul>
+<li>Old index: six indexed and two queued notes reopened and drained to eight. The six rows kept
+their content, chunk-text and vector hashes. Semantic search found old and drained notes.</li>
+<li>v0.1.0-alpha.1 on the candidate's database: no rebuild, eight identical rows, nothing queued.</li>
+<li>Embedding server off: two new notes and one edit were saved, then indexed when it returned.</li>
+<li>Trash restore of a note trashed by the old release, and a candidate round trip: identical bytes.
+Save conflict: raised, external bytes kept, "Take disk version" exercised. "Keep my edits" was not
+exercised on Fedora.</li>
+<li>Notion: first publish 4 created; second 4 unchanged with no requests; after one edit 1 updated,
+3 unchanged.</li>
+</ul>
+
+<h3>Fedora 45: real install of the same RPM</h3>
+<p>Passed (<code>239-fi-report.md</code>, <code>239-fi-results-6.json</code>). The RPM was installed
+through the updated test-package helper tracked in #258, then verified with <code>rpm -V</code> and
+<code>scripts/verify-linux-package.sh</code>. The installed binary hash equals the one used for the
+46 assertions. Launched from its desktop entry, the app saved a note, closed cleanly with its sync
+sidecar and watchdog, and opened a copy of the old index with the database bytes unchanged. That
+index was not drained in this run. The package was then removed, and a fresh build of the commit
+previously installed there (<code>dc41d70</code>) was installed in its place. The behaviour checks above were not repeated on the installed
+package.</p>
+
+<h3>Windows: installed packages</h3>
+<p>All six checks passed (<code>239-installed-windows-report.md</code>). The old release and then
+the candidate were installed with their NSIS installers. Embeddings came from the real
+embeddinggemma model, behind a counting proxy. The trace holds 78 check events: 76 passed and 2
+failed because of a counter-reading bug in the script, described below; the repeated assertion
+passed.</p>
+<ul>
+<li>Old index: six rows and vectors unchanged, two queued notes embedded, no rebuild,
+<code>user_version</code> 1.</li>
+<li>v0.1.0-alpha.1 on the candidate's database: no rebuild, identical rows, no document embedded,
+searches passed.</li>
+<li>Embedding server off: two new notes and one edit saved, keyword search worked, the queue
+drained and semantic search found all three.</li>
+<li>Conflict raised with no silent overwrite, and both choices exercised. With "Keep my edits" the
+editor's text was written to the note and the external version went to Trash. Trash restores were
+byte-identical.</li>
+<li>Notion: same three results as on Fedora; reading back found each synthetic note once.</li>
+<li>The machine's profile files had the same hashes before and after, no process or task from the
+run remained, and the candidate was left installed.</li>
+</ul>
+
+<h2>Disclosures</h2>
+<ul>
+<li><strong>Stand-in model on Fedora.</strong> The Fedora behaviour results show storage, hashing,
+queueing and reading of stored vectors. They say nothing about embedding quality. Windows used the
+real model.</li>
+<li><strong>The Fedora install was refused at first.</strong> Fedora 45's rpm 6.1.0 rejects
+unsigned packages through the test-package helper. That led to #258, with the helper change that
+lets it install unsigned test builds. The install check used that helper script
+(SHA-256 <code>c4bb8310fa980ad7e60ddabdca747e67873ab7e20cc23df8ef0147882dd38c97</code>), which is
+not part of this branch and was not merged to main when this report was written.</li>
+<li><strong>Script failures, none an app failure.</strong> Fedora install check: five attempts
+failed on the scripts (a WebDriver capability, launching through <code>gio</code>, counting the
+watchdog as a second app process, and a private mount without <code>/dev</code>, under which WebKit
+crashed and left a core dump); the sixth passed. Windows: the first attempt stopped before any app
+launch when its guard saw a foreground terminal that was the check's own console. Later failures
+were a wait timeout, a leftover proxy holding a port, a failed desktop-observer read, a driver that
+saw no sidebar (likely attached to the hidden quick-capture window; inferred, not observed), a
+controller ended by a signal, and the counter reader that returned an empty list and produced the
+two failed check events. A newer Microsoft Edge driver was added to match the installed
+WebView2.</li>
+<li><strong>49-second gap in the keep-awake hold.</strong> On Windows the first hold was released
+at 15:50:43 UTC and retaken at 15:51:32. A run of check 1 had started in the gap, so checks 1 and 2
+were repeated. The results above are from the repeat, which ran wholly under the second hold, as
+did checks 3 to 5.</li>
+<li><strong>Each new note is embedded twice when the queue drains.</strong> In the Windows outage
+check the candidate sent each new note twice, byte-identical, and the edited note once; the old
+release sent each once. Fedora showed the same for new notes. The second request is the
+similar-notes check already on main: indexing embeds the note
+(<code>src-tauri/src/semantic_search.rs:649</code>), and <code>check</code>
+(<code>src-tauri/src/similar_notes.rs:72</code>) calls <code>similar</code>
+(<code>semantic_search.rs:880</code>), which embeds the title and first chunk again
+(<code>:890</code>). A check made while the backend is away is rerun after the queue drains
+(<code>src-tauri/src/commands.rs:517</code>, the #216 work). This branch does not change that code.
+By reading the code the same happens with the server up; that case was not measured.</li>
+</ul>
+
+<h2>Evidence carried past the last merge of main</h2>
+<p>Tests, packages and installed checks above ran on <code>5bcdd82</code>. The merge
+<code>791fa0c</code> adds main <code>280bcbc</code>. <code>git diff --stat 5bcdd82 791fa0c</code>
+lists six files: <code>AGENTS.md</code>, three copies of the Kiro workflow skill,
+<code>docs/agents/defect-checklist.md</code> and <code>scripts/prepare-syncthing.mjs</code>.
+<code>git diff --quiet 5bcdd82 791fa0c -- src src-tauri static tests package.json pnpm-lock.yaml</code>
+succeeds, so no app source, test, manifest or lockfile changed, and the results for the code still
+apply.</p>
+<p>One limit: <code>prepare-syncthing.mjs</code> runs during <code>pnpm sidecar:prepare</code>,
+before packaging. The merge changes how it extracts the pinned Syncthing archive, not which archive
+it downloads. The tested packages were prepared with the earlier script. That their contents would
+be the same after the merge is an inference from the script's diff; a package build at
+<code>791fa0c</code> would settle it.</p>
+
+<h2>Checks after the last merge of main</h2>
+<p>Run at <code>791fa0c</code> by a Claude Sonnet agent, with the same Node, pnpm and Rust versions as above.
+Main brought in a script and documents only, so the Rust suite was not repeated.</p>
+<table>
+<tr><th>Command</th><th>Fedora</th><th>Windows</th></tr>
+<tr><td><code>pnpm check</code></td><td>0 errors, 0 warnings</td><td>0 errors, 0 warnings</td></tr>
+<tr><td><code>pnpm test</code> (<code>node --test tests/*.test.mjs</code>)</td>
+<td>333 tests: 332 passed, 0 failed, 1 skipped</td>
+<td>333 tests: 327 passed, 1 failed (#244), 5 skipped</td></tr>
+<tr><td><code>pnpm sidecar:prepare</code></td><td>Passed, Syncthing 2.1.5</td><td>Passed, Syncthing 2.1.5</td></tr>
+</table>
+<p>Logs: <code>239-post-*.log</code>. <code>1fb544f</code> then changed only the fixture README, which no test reads.</p>
+</main>
+</html>
