@@ -73,10 +73,11 @@ any file the branch changes outside `docs/`.
 | Delta | Code changed since the last review, by a fix or by a merge from main | What changed, what it calls, and every user of a symbol it changed |
 | Light | Only `docs/` changed, or main came in without touching the branch's files | The documents' claims, and what main changed that the branch uses |
 
-Publishing needs a clean closing pass since the last code change: whole reviews by two independent
-sessions, neither given the other's findings, since one session alone misses defects the other finds. A
-branch whose first review is clean needs only the second session. After the closing pass, a head with
-no new code needs only the light review.
+Publishing needs a clean whole review since the last code change. A branch that changes anything other
+than `docs/` and Markdown also needs two independent whole reviews over its life, since one session alone
+misses defects the other finds: usually its first review and its closing pass. A reviewer who was given
+earlier findings to confirm is not independent. Such a branch whose first review is clean gets a second.
+After that, a head with no new code needs only the light review.
 `python3 ~/sb-sol/review.py <worktree> --issue <N>` picks the scope, runs Sol and keeps the record.
 Where that script is missing, apply the table by hand.
 
@@ -87,7 +88,7 @@ covered, and the line moves with every new head.
 
 Hard rule, no exceptions: no pull request is opened, by any means and including drafts, and nothing
 is pushed to a pull request branch or to main, until the final review of that exact commit is done, its
-findings are settled as above, and no closing session is owed.
+findings are settled as above, and no whole review is owed.
 
 Why: PR #140 was opened on 2026-09-21 without one; the review that followed found a
 silent-failure path and an unverified Windows build.
