@@ -1,17 +1,17 @@
 ---
 name: kiro-workflow
-description: "Kiro workflow for first passes and fix attempts: the brief, exchange branch, Kiro session, handoff, import, intake, review and publication. Use whenever a task involves Kiro: a Kiro brief or handoff, a `kiro/*` branch, a pull request Kiro opened, the Kiro mirror, an issue given to Kiro, or a review, test or CI finding to fix."
+description: "Kiro workflow for first passes and fix attempts: the brief, exchange branch, Kiro session, handoff, import, intake, review and publication. Use whenever a task involves Kiro: a Kiro brief or handoff, a `kiro/*` branch, a pull request Kiro opened, the Kiro mirror, an issue to implement, or a review, test or CI finding to fix."
 ---
 
 # Kiro workflow
 
-Kiro, Amazon's coding agent, writes the first pass of an issue and, by default, the fixes after it,
-in a cloud sandbox. That sandbox sees only the GitHub repository Kiro is connected to. It has no
+Kiro, Amazon's coding agent, writes the first pass of every issue and the fixes after it while
+available, in a cloud sandbox. That sandbox sees only the GitHub repository Kiro is connected to. It has no
 access to Nicolas's Fedora machine, his Windows machine, or anything else on them.
 
 Everything else belongs to Claude and Sol, as `AGENTS.md` assigns it. Read its **Roles** and
 **Pull requests** sections rather than working from memory of them; they still bind. Roles says
-which fixes go to Kiro and which stay with Claude. This skill adds only what is specific to Kiro.
+which work goes to Kiro and which stays with Claude. This skill adds only what is specific to Kiro.
 
 ## Who does what
 
@@ -19,11 +19,11 @@ which fixes go to Kiro and which stay with Claude. This skill adds only what is 
   attempt. It commits its own work and pushes only its own working branch. It never merges anything.
 - **Claude** grills Nicolas before a first-pass brief, triages each round of findings, writes and
   commits every brief, starts and resumes every Kiro session, runs the watcher, imports and reads
-  Kiro's work, and makes only the fixes `AGENTS.md` Roles keeps with Claude. Claude never pushes.
+  Kiro's work, and does only the code work `AGENTS.md` Roles keeps with Claude. Claude never pushes.
 - **Sol** makes every push from this machine, the exchange branch included, keeps the mirror in step,
   and runs every check, test and review, at `xhigh` reasoning effort. Sol commits the report, opens
   the pull request, watches CI and merges after Nicolas's go-ahead.
-- **Nicolas** settles scope in the grilling, may send any fix to Claude or to agents Claude directs,
+- **Nicolas** settles scope in the grilling, may send any work to Claude or to agents Claude directs,
   starts a Kiro session by hand only when the CLI cannot (section 3), and gives the go-ahead to
   merge.
 

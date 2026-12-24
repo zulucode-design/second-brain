@@ -25,20 +25,18 @@ also hits the app binary, where a second manifest is a hard linker error (`CVT11
 
 ## Roles
 
-Claude orchestrates each change and owns its code; Sol (Codex `gpt-6.1-sol`, reasoning effort
-xhigh) does the administrative work around it. Kiro, Amazon's coding agent, may write the first pass
-of an issue, and by default writes the fixes after it (see Kiro workflow below).
+Claude orchestrates each change; Kiro, Amazon's coding agent, writes its code while available (see Kiro
+workflow below); Sol (Codex `gpt-6.1-sol`, reasoning effort xhigh) does the administrative work around it.
 
-- **Claude** writes the code and its tests when Kiro has not written the first pass, and triages
-  every finding that review, a test run, or CI raises. Claude does not run the tests.
-- **Kiro** fixes those findings by default, on every issue, whoever wrote the first pass and however
-  small the fix. While Kiro is available, Kiro does all the code work of an issue, including the search
-  for other sites of a defect, because that spares Claude's usage. Claude reverts out-of-scope changes
-  when importing Kiro's work, resolves merge conflicts, and does the code work itself when Nicolas says
-  so, or when Kiro is unavailable or the fix needs the Fedora or Windows machine. When Kiro's fix for a
-  finding has failed intake or review twice, Claude briefs Kiro again with a diagnosis. When Nicolas
-  asks, agents Claude directs fix them instead; Sol is never one of them. A finding in Sol's report
-  goes to Sol, who wrote it.
+- **Claude** briefs Kiro, reads and imports Kiro's work, and triages every finding that review, a test
+  run, or CI raises. Claude reverts out-of-scope changes when importing, resolves merge conflicts, and
+  writes the code and its tests only when Nicolas says so, when Kiro is unavailable, or when the work
+  needs the Fedora or Windows machine. Claude does not run the tests.
+- **Kiro** does all the code work of every issue while available, because that spares Claude's usage:
+  the first pass with its tests, the search for other sites of a defect, and every fix, whoever wrote
+  the first pass and however small the fix. When Kiro's fix for a finding has failed intake or review
+  twice, Claude briefs Kiro again with a diagnosis. When Nicolas asks, agents Claude directs do the
+  work instead; Sol is never one of them. A finding in Sol's report goes to Sol, who wrote it.
 - **Sol** runs the tests and checks (`pnpm verify`, manual runs, verification matrices) and reports
   failures back to Claude. Sol also runs the final review below, opens the pull request once that
   review is clean, watches CI and reports failures back to Claude, and merges.
@@ -137,7 +135,7 @@ and sizes, then wait for his answer.
 ### Kiro workflow
 
 When a task involves Kiro (a Kiro brief or handoff, a `kiro/*` branch, a pull request opened by
-Kiro, an issue given to Kiro, or a review, test or CI finding to fix), invoke the `kiro-workflow`
+Kiro, an issue to implement, or a review, test or CI finding to fix), invoke the `kiro-workflow`
 skill before acting. A session that only reviews skips it, unless the diff changes that skill. If
 native invocation is unavailable, read
 [.claude/skills/kiro-workflow/SKILL.md](.claude/skills/kiro-workflow/SKILL.md) directly; identical
