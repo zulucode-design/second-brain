@@ -108,10 +108,11 @@ test('the test package helper exits 0 after an install and removes its staging c
   }
 });
 
-// The helper's own install command runs through the installed rpm, which verifies the package as
-// Fedora 45 does, with %_pkgverify_level set to all. The stub adds only --test, --nodeps and a
-// scratch database, so nothing is installed, no root is needed, and the system's package database
-// is never opened. check_candidate runs unstubbed; runuser and the final query are stubbed.
+// The helper's own install command runs through the installed rpm. The stub adds --test, --nodeps,
+// a scratch database, and %_pkgverify_level set to all as on Fedora 45, so rpm verifies the package
+// as Fedora 45 does but installs nothing and needs no root, and no rpm call the helper makes opens
+// the system's package database. check_candidate runs unstubbed; runuser and the final query are
+// stubbed.
 test('the test package helper installs an unsigned build that verifies, and refuses one whose payload changed', { skip: helperSkip || (!rpmbuild && 'rpmbuild not installed') }, () => {
   const topdir = mkdtempSync(join(tmpdir(), 'sb-test-package-'));
   try {
