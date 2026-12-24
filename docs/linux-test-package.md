@@ -102,9 +102,9 @@ sudo rm /etc/sudoers.d/second-brain-test-package /usr/local/libexec/second-brain
 checks that the helper refuses every one. It also sends the helper's own rule 7 command to the
 installed `rpm` in test mode, against a scratch database and with `%_pkgverify_level` set to `all`
 as on Fedora 45: an unsigned build must pass, and a copy with a damaged payload must fail its
-digest check. CI runs the same check on every RPM it builds, so a packaging
-change that adds a path, a scriptlet, or a dependency on account creation fails in CI before
-any gate reaches the helper. When that happens on purpose, update the allowlist in
+digest check. CI runs the checks of rules 3 to 6 on every RPM it builds, so a packaging change
+that adds a path, a scriptlet, or a dependency on account creation fails in CI before any gate
+reaches the helper. When that happens on purpose, update the allowlist in
 `scripts/linux-test-package.sh`, then run the setup again.
 
 The package keeps the modes of the files it copies from the checkout, such as the desktop entry.
