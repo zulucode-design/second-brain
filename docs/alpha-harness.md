@@ -16,7 +16,7 @@ the helper before running them.
 
 ## Gate 1: interrupted sync recovery
 
-Run from the Fedora 44 desktop session while `sb-windows` is reachable:
+Run from the Fedora 44 or 45 desktop session while `sb-windows` is reachable:
 
 ```sh
 node scripts/alpha-harness.mjs sync --candidate <sha>
@@ -32,7 +32,7 @@ Windows worker and the existing fixture/interruption scripts to
 `D:\SecondBrainTest\sb88\tools`, then:
 
 1. refuses to start if either installed app is already running or either test disk has less
-   than 5 GiB free, if the targets are not Fedora 44 x86-64 and Windows 11 x86-64, or if
+   than 5 GiB free, if the targets are not Fedora 44 or 45 x86-64 and Windows 11 x86-64, or if
    either installed binary does not embed the controller repository's exact commit;
 2. creates one fresh vault identity and disposable replicas under `~/sb88/runs/` and
    `D:\SecondBrainTest\sb88\runs\`;
@@ -55,7 +55,7 @@ not record Syncthing device IDs, API keys, or Tailscale addresses.
 
 ## Gate 2: interrupted restore recovery
 
-Run from the Fedora 44 desktop session while `sb-windows` is reachable:
+Run from the Fedora 44 or 45 desktop session while `sb-windows` is reachable:
 
 ```sh
 node scripts/alpha-harness.mjs restore --candidate <sha>
@@ -95,7 +95,7 @@ run's, so a second controller would restore the real Windows config under the fi
 
 ## Gate 3: installed-package walkthrough
 
-Run from the Fedora 44 desktop session while `sb-windows` is reachable, with Ollama serving
+Run from the Fedora 44 or 45 desktop session while `sb-windows` is reachable, with Ollama serving
 `embeddinggemma` on the Windows desktop and a disposable Notion page shared with an integration:
 
 ```sh
