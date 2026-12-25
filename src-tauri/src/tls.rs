@@ -2,8 +2,8 @@
 //!
 //! reqwest is built with `rustls-no-provider`: rustls runs on `ring`, the crypto library the app
 //! already uses, and checks a server's certificate against the operating system's certificate
-//! list through `rustls-platform-verifier`. Two things follow from that, and this module owns
-//! both of them:
+//! list through `rustls-platform-verifier`. Three things follow from that, and this module owns
+//! each of them:
 //!
 //! - reqwest panics when it builds any client before a crypto provider is installed, for plain
 //!   HTTP too. [`install_crypto_provider`] installs one, and each entry point calls it first:
@@ -11,6 +11,9 @@
 //! - A client that checks certificates reads the system's list when it is built, and on Linux the
 //!   build fails when it finds none. Clients that only talk plain HTTP to this machine come from
 //!   [`local_client_builder`] and [`local_blocking_client_builder`], which never read it.
+//! - A refused certificate is buried in the error's chain, where it reads as a failure to connect.
+//!   [`untrusted_certificate`] finds it, so a feature can say that the certificate was not trusted
+//!   rather than that the server could not be reached.
 
 use std::error::Error;
 
@@ -53,12 +56,118 @@ pub fn build_failure(error: &reqwest::Error) -> String {
     }
 }
 
+/// rustls's reason, when `error` comes from a server certificate this app refused to trust.
+///
+/// reqwest reports such a failure as a failure to connect, since it happens in the TLS handshake
+/// before any request is sent. rustls's error sits inside the handshake's I/O errors, and an I/O
+/// error's `source()` skips the error it wraps, so each one is opened here by hand.
+pub fn untrusted_certificate<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a rustls::Error> {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if let Some(tls @ rustls::Error::InvalidCertificate(_)) =
+            error.downcast_ref::<rustls::Error>()
+        {
+            return Some(tls);
+        }
+        current = match error.downcast_ref::<std::io::Error>() {
+            Some(io) => io.get_ref().map(|inner| inner as &(dyn Error + 'static)),
+            None => error.source(),
+        };
+    }
+    None
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
-    //! A way to run a test in a process of its own.
+    //! A local HTTPS server no system trusts, and a way to run a test in a process of its own.
+
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::mpsc::{self, Receiver};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// A self-signed certificate for `localhost`, made for these tests and trusted by no system.
+    const CERTIFICATE: &str = include_str!("../test-fixtures/deps-reqwest013/localhost-cert.pem");
+    /// Test key for `CERTIFICATE`, made for these tests only. It protects nothing.
+    const TEST_KEY: &str = include_str!("../test-fixtures/deps-reqwest013/localhost-key.pem");
 
     /// Set in a process `run_in_fresh_process` starts, to the name of the test it runs.
     const FRESH_PROCESS: &str = "SECOND_BRAIN_FRESH_PROCESS_TEST";
+
+    /// An HTTPS server on loopback that presents the self-signed certificate.
+    ///
+    /// It answers every connection until the test ends. For each one it reports whether a
+    /// request arrived, which only happens when the client accepted the certificate.
+    pub(crate) fn self_signed_server() -> (SocketAddr, Receiver<bool>) {
+        let certificates = CertificateDer::pem_slice_iter(CERTIFICATE.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .expect("read the test certificate");
+        let key = PrivateKeyDer::from_pem_slice(TEST_KEY.as_bytes()).expect("read the test key");
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .with_no_client_auth()
+            .with_single_cert(certificates, key)
+            .expect("server certificate"),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let address = listener.local_addr().expect("read test server address");
+        let (sender, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let config = config.clone();
+                let sender = sender.clone();
+                std::thread::spawn(move || {
+                    let _ = sender.send(answer(stream, config));
+                });
+            }
+        });
+        (address, received)
+    }
+
+    fn answer(stream: TcpStream, config: Arc<rustls::ServerConfig>) -> bool {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let Ok(connection) = rustls::ServerConnection::new(config) else {
+            return false;
+        };
+        let mut tls = rustls::StreamOwned::new(connection, stream);
+        let mut buffer = [0_u8; 2048];
+        // The first read runs the handshake. A client that refuses the certificate ends it
+        // there, and no request ever arrives.
+        match tls.read(&mut buffer) {
+            Ok(read) if read > 0 => {
+                let _ = tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The `https://localhost` address of `server`, as a client would be given it.
+    pub(crate) fn localhost_url(server: SocketAddr) -> String {
+        format!("https://localhost:{}", server.port())
+    }
+
+    /// The error a blocking client pinned like `safe_fetch`'s gets from the self-signed server.
+    pub(crate) fn refused_certificate_error() -> reqwest::Error {
+        super::install_crypto_provider();
+        let (server, _received) = self_signed_server();
+        crate::safe_fetch::pinned_client("localhost", &[server], Duration::from_secs(10))
+            .build()
+            .expect("build a client that checks certificates")
+            .get(localhost_url(server))
+            .send()
+            .expect_err("a self-signed certificate must be refused")
+    }
 
     /// Whether this process was started by `run_in_fresh_process` to run `test`.
     pub(crate) fn in_fresh_process(test: &str) -> bool {
@@ -91,8 +200,12 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{in_fresh_process, run_in_fresh_process};
+    use super::test_support::{
+        in_fresh_process, localhost_url, refused_certificate_error, run_in_fresh_process,
+        self_signed_server,
+    };
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn installing_the_provider_twice_and_from_two_threads_at_once_does_not_panic() {
@@ -124,6 +237,73 @@ mod tests {
         reqwest::blocking::Client::builder()
             .build()
             .expect("a client builds once the provider is installed");
+    }
+
+    #[tokio::test]
+    async fn a_server_with_a_self_signed_certificate_is_refused() {
+        install_crypto_provider();
+        let (server, received) = self_signed_server();
+        // The builder every HTTPS client in the app starts from: the operating system's list.
+        let error = reqwest::Client::builder()
+            .resolve("localhost", server)
+            .build()
+            .expect("build a client that checks certificates")
+            .get(localhost_url(server))
+            .send()
+            .await
+            .expect_err("a self-signed certificate must be refused");
+
+        assert!(untrusted_certificate(&error).is_some(), "{error:?}");
+        // Refused in the handshake, so callers treat it as a request that was never sent.
+        assert!(error.is_connect(), "{error:?}");
+        assert!(!error.is_timeout(), "{error:?}");
+        let answered = received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the server saw the connection");
+        assert!(
+            !answered,
+            "no request may reach a server whose certificate was refused"
+        );
+    }
+
+    #[test]
+    fn a_pinned_client_refuses_a_self_signed_certificate_too() {
+        // The blocking client clipping and the image proxy build through `safe_fetch`.
+        let error = refused_certificate_error();
+        assert!(untrusted_certificate(&error).is_some(), "{error:?}");
+        assert!(error.is_connect(), "{error:?}");
+    }
+
+    #[test]
+    fn a_closed_port_is_not_mistaken_for_a_refused_certificate() {
+        install_crypto_provider();
+        let address = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let error = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+            .get(format!("https://{address}/"))
+            .send()
+            .expect_err("nothing listens there");
+        assert!(untrusted_certificate(&error).is_none(), "{error:?}");
+    }
+
+    #[test]
+    fn a_local_client_cannot_be_used_for_https() {
+        // It trusts no certificate, so it can never stand in for a client that checks them.
+        install_crypto_provider();
+        let (server, _received) = self_signed_server();
+        let error = local_blocking_client_builder()
+            .resolve("localhost", server)
+            .build()
+            .expect("build a local client")
+            .get(localhost_url(server))
+            .send()
+            .expect_err("a local client must refuse every certificate");
+        assert!(untrusted_certificate(&error).is_some(), "{error:?}");
     }
 
     /// The platform verifier reads `SSL_CERT_FILE` and `SSL_CERT_DIR` instead of the system's
