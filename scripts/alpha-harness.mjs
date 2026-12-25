@@ -765,16 +765,26 @@ async function waitForDriver(port, timeoutMs = 30_000) {
   fail(`WebDriver on port ${port} did not answer: ${lastError?.message}`);
 }
 
-async function openApp(port, application, readySelector = 'button=New Note') {
-  // Only the controller needs webdriverio; the Windows worker copy runs without node_modules.
+// Only the controller needs webdriverio; the Windows worker copy runs without node_modules.
+async function connectDriver(options) {
   const { remote } = await import('webdriverio');
-  const browser = await remote({
+  return remote(options);
+}
+
+// Every gate's session opens here. `connect` is replaced only in tests.
+export async function openApp(port, application, readySelector = 'button=New Note', connect = connectDriver) {
+  // Loaded before the session exists, so a missing module cannot strand one. The Windows worker
+  // copy never opens a session, so it needs neither module.
+  const { switchToMainWindow } = await import('./alpha-walkthrough.mjs');
+  const browser = await connect({
     hostname: '127.0.0.1',
     port,
     logLevel: 'warn',
     connectionRetryCount: 0,
     capabilities: { 'tauri:options': { application } },
   });
+  // A Windows session can start on the hidden quick-capture window (#265).
+  await switchToMainWindow(browser);
   // Resize before waiting: WebDriver's default window, or a persisted compact one, hides the
   // wide-layout ready selector and folds the editor toolbar away.
   await browser.setWindowSize(1280, 860);

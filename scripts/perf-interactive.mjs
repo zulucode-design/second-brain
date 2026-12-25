@@ -8,27 +8,49 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { switchToMainWindow } from './alpha-walkthrough.mjs';
 
-const [application, portText, platform, mode = 'all'] = process.argv.slice(2);
-if (!application || !portText || !['fedora', 'windows'].includes(platform) || !['all', 'editor-only', 'graph-only', 'search-only'].includes(mode)) {
-  console.error('usage: perf-interactive.mjs <installed-executable> <driver-port> <fedora|windows> [all|editor-only|graph-only|search-only]');
-  process.exit(2);
+/**
+ * Opens a session on the app and leaves it on the main window, ready for the probes. A session
+ * whose opening fails is deleted, as before. `connect` is replaced only in tests.
+ */
+export async function openApp(application, port, connect = remote) {
+  const browser = await connect({
+    hostname: '127.0.0.1', port, logLevel: 'warn', connectionRetryCount: 0,
+    capabilities: { 'tauri:options': { application } },
+  });
+  try {
+    // A Windows session can start on the hidden quick-capture window (#265).
+    await switchToMainWindow(browser);
+    await browser.$('button[title^="Search"]').waitForDisplayed({ timeout: 60_000 });
+    await browser.setWindowSize(1280, 860);
+  } catch (error) {
+    await browser.deleteSession();
+    throw error;
+  }
+  return browser;
 }
 
-const browser = await remote({
-  hostname: '127.0.0.1', port: Number(portText), logLevel: 'warn', connectionRetryCount: 0,
-  capabilities: { 'tauri:options': { application } },
-});
-
-async function click(selector) {
-  const element = await browser.$(selector);
-  await element.waitForDisplayed({ timeout: 60_000 });
-  await browser.execute((target) => target.click(), element);
+async function main() {
+  const [application, portText, platform, mode = 'all'] = process.argv.slice(2);
+  if (!application || !portText || !['fedora', 'windows'].includes(platform) || !['all', 'editor-only', 'graph-only', 'search-only'].includes(mode)) {
+    console.error('usage: perf-interactive.mjs <installed-executable> <driver-port> <fedora|windows> [all|editor-only|graph-only|search-only]');
+    process.exit(2);
+  }
+  const browser = await openApp(application, Number(portText));
+  try {
+    await probe(browser, platform, mode);
+  } finally {
+    await browser.deleteSession();
+  }
 }
 
-try {
-  await browser.$('button[title^="Search"]').waitForDisplayed({ timeout: 60_000 });
-  await browser.setWindowSize(1280, 860);
+async function probe(browser, platform, mode) {
+  async function click(selector) {
+    const element = await browser.$(selector);
+    await element.waitForDisplayed({ timeout: 60_000 });
+    await browser.execute((target) => target.click(), element);
+  }
 
   if (mode === 'all' || mode === 'editor-only') {
     await click('button[title^="Search"]');
@@ -103,6 +125,6 @@ try {
       console.log(`semantic ${run}: results painted`);
     }
   }
-} finally {
-  await browser.deleteSession();
 }
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) await main();

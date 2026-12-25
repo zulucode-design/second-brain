@@ -5,6 +5,9 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 const { MAIN_WINDOW, switchToMainWindow } = await import(new URL('../scripts/alpha-walkthrough.mjs', import.meta.url));
+const harness = await import(new URL('../scripts/alpha-harness.mjs', import.meta.url));
+const perf = await import(new URL('../scripts/perf-interactive.mjs', import.meta.url));
+const askRun = await import(new URL('../scripts/ask-run.mjs', import.meta.url));
 
 const APP_URL = 'http://tauri.localhost/';
 const CAPTURE_URL = 'http://tauri.localhost/capture';
@@ -182,4 +185,85 @@ test('a handle listing that fails is the session failing, thrown at once', async
   const started = Date.now();
   await assert.rejects(switchToMainWindow(onlyWindowCommands(browser)), { message: 'invalid session id' });
   assert.ok(Date.now() - started < 2_000, 'not waited out for 60 s');
+});
+
+// The call sites: each opens its session through a fake that starts on the capture window before
+// either page has loaded, as in the issue's launches, and must resize and look for its first
+// element only once the session is on main.
+const launchPasses = () => [
+  [blank('capture-1'), blank('main-1')],
+  [loaded('capture-1', 'capture', CAPTURE_URL), loaded('main-1', 'main', APP_URL)],
+];
+
+function connectTo(browser) {
+  const opened = [];
+  const connect = async (options) => {
+    opened.push(options);
+    return browser;
+  };
+  return { opened, connect };
+}
+
+const sessionOptions = (port, application) => ({
+  hostname: '127.0.0.1', port, logLevel: 'warn', connectionRetryCount: 0,
+  capabilities: { 'tauri:options': { application } },
+});
+
+// Every resize and element lookup happened on main, and the first came after the switch to it.
+function assertOnMainBeforeUse(browser, uses) {
+  const used = browser.calls.filter(([command]) => ['setWindowSize', '$', 'waitForDisplayed'].includes(command));
+  assert.deepEqual(used.map(([command]) => command), uses);
+  for (const call of used) assert.equal(call[1], 'main-1', `${call[0]} ran on ${call[1]}`);
+  const firstUse = browser.calls.findIndex(([command]) => ['setWindowSize', '$'].includes(command));
+  const lastSwitch = browser.calls.slice(0, firstUse).findLast(([command]) => command === 'switchToWindow');
+  assert.deepEqual(lastSwitch, ['switchToWindow', 'main-1'], 'the session moved to main before it was resized or searched');
+}
+
+test('alpha-harness openApp moves every gate session to main before it resizes or waits', async () => {
+  for (const readySelector of [undefined, '.error']) {
+    const browser = fakeBrowser(launchPasses(), { start: 'capture-1' });
+    const { opened, connect } = connectTo(browser);
+    const application = 'D:\\app\\second-brain.exe';
+    const result = await harness.openApp(4444, application, readySelector, connect);
+    assert.equal(result, browser);
+    assert.deepEqual(opened, [sessionOptions(4444, application)], 'session options stay');
+    assertOnMainBeforeUse(browser, ['setWindowSize', '$', 'waitForDisplayed']);
+    const selector = readySelector ?? 'button=New Note';
+    assert.deepEqual(browser.calls.find(([command]) => command === 'setWindowSize'), ['setWindowSize', 'main-1', 1280, 860]);
+    assert.deepEqual(browser.calls.find(([command]) => command === 'waitForDisplayed'), ['waitForDisplayed', 'main-1', selector, { timeout: 60_000 }]);
+  }
+});
+
+test('perf-interactive moves its session to main before it waits or resizes', async () => {
+  const browser = fakeBrowser(launchPasses(), { start: 'capture-1' });
+  const { opened, connect } = connectTo(browser);
+  const result = await perf.openApp('/usr/bin/second-brain', 4444, connect);
+  assert.equal(result, browser);
+  assert.deepEqual(opened, [sessionOptions(4444, '/usr/bin/second-brain')], 'session options stay');
+  // The script waits for its ready element first and resizes after, as it always has.
+  assertOnMainBeforeUse(browser, ['$', 'waitForDisplayed', 'setWindowSize']);
+  assert.deepEqual(browser.calls.find(([command]) => command === 'waitForDisplayed'), ['waitForDisplayed', 'main-1', 'button[title^="Search"]', { timeout: 60_000 }]);
+  assert.ok(!browser.calls.some(([command]) => command === 'deleteSession'));
+});
+
+test('ask-run moves its session to main before it resizes or waits', async () => {
+  const browser = fakeBrowser(launchPasses(), { start: 'capture-1' });
+  const { opened, connect } = connectTo(browser);
+  const result = await askRun.openApp('/usr/bin/second-brain', connect);
+  assert.equal(result, browser);
+  assert.deepEqual(opened, [sessionOptions(4444, '/usr/bin/second-brain')], 'session options stay');
+  assertOnMainBeforeUse(browser, ['setWindowSize', '$', 'waitForDisplayed']);
+  assert.deepEqual(browser.calls.find(([command]) => command === 'waitForDisplayed'), ['waitForDisplayed', 'main-1', 'button=New Note', { timeout: 60_000 }]);
+  assert.ok(!browser.calls.some(([command]) => command === 'deleteSession'));
+});
+
+test('perf-interactive and ask-run still delete a session whose opening fails', async () => {
+  for (const open of [
+    (connect) => perf.openApp('/usr/bin/second-brain', 4444, connect),
+    (connect) => askRun.openApp('/usr/bin/second-brain', connect),
+  ]) {
+    const browser = fakeBrowser([[]], { handlesError: new Error('invalid session id') });
+    await assert.rejects(open(connectTo(browser).connect), { message: 'invalid session id' });
+    assert.deepEqual(browser.calls, [['getWindowHandles'], ['deleteSession']]);
+  }
 });
