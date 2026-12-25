@@ -131,6 +131,9 @@ test('Editor.svelte loads Mermaid only on demand, in strict mode', () => {
   // loadMermaid's dynamic import is the only one, and no static import loads Mermaid with the editor.
   assert.equal(editorSource.match(/import\(\s*['"]mermaid/g)?.length, 1);
   assert.doesNotMatch(editorSource, /^\s*import\s+(?:[^'"();]*\sfrom\s+)?['"]mermaid(?:\/[^'"]*)?['"]/m);
+  // markdown.ts, which Editor.svelte imports statically, takes only Mermaid's types.
+  assert.doesNotMatch(source, /^\s*import\s+(?!type\s)(?:[^'"();]*\sfrom\s+)?['"]mermaid(?:\/[^'"]*)?['"]/m);
+  assert.doesNotMatch(source, /import\(\s*['"]mermaid/);
 });
 
 test('the Mermaid options pin the Mermaid 11 look, layouts and label widths', () => {
@@ -203,8 +206,10 @@ test('Mermaid resolves the Mermaid 11 look, layout and theme for each diagram ty
       assert.equal(diagramType, type);
       assert.equal(config.look, 'classic', `${type} look`);
       assert.equal(config.theme, theme, `${type} theme`);
+      // Where Mermaid 12 gives the section a look or theme of its own, the scope step replaces it.
+      assert.ok(config[section], `${type} has a ${section} config section`);
       for (const key of ['look', 'theme']) {
-        if (config[section]?.[key] !== undefined) {
+        if (config[section][key] !== undefined) {
           assert.equal(config[section][key], config[key], `${type} ${section}.${key}`);
         }
       }
