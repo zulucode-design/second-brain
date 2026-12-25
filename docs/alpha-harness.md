@@ -69,6 +69,16 @@ and a `msedgedriver.exe` matching the installed WebView2, both under
 scheduled task so the app lands on the interactive desktop, and the controller reaches it over an
 `ssh -L` tunnel.
 
+On Windows the app has a second, hidden window, the quick-capture window `capture`
+(`src-tauri/tauri.windows.conf.json`), and a WebDriver session can start on it (#265). So every
+session is moved to the window labelled `main` first, before the harness resizes the window or
+looks for an element: `switchToMainWindow` in `scripts/alpha-walkthrough.mjs` reads the Tauri label
+of each window's page, pass after pass, for up to 60 s. Titles and `document.visibilityState` cannot
+tell the windows apart, and a page can still be `about:blank`, with no label, when the session
+starts. If no `main` window turns up, the error lists the label and URL of each window the last pass
+read. Fedora declares only `main`, so there the session's only window is `main`.
+`scripts/perf-interactive.mjs` and `scripts/ask-run.mjs` open their sessions the same way.
+
 Each machine runs in turn, with sync off:
 
 1. generate the 5,000-note fixture, make a backup through the UI, then edit, delete, and add notes
