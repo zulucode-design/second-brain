@@ -58,10 +58,10 @@ notes flow out, nothing flows back.
 
 Requires Rust (MSRV 1.90), Node 22.19 or newer, and pnpm.
 
-`@tauri-apps/cli` is pinned to exactly 2.12.2 until
+`@tauri-apps/cli` stays pinned to exactly 2.12.2 until
 [#235](https://github.com/zulucode-design/second-brain/issues/235) is done, so that nobody bumps it
-by accident; #235 waits on upstream Tauri issue
-[tauri-apps/tauri#16336](https://github.com/tauri-apps/tauri/issues/16336).
+by accident; #235 waited for a CLI release with the fix from the pull request
+[tauri-apps/tauri#16336](https://github.com/tauri-apps/tauri/pull/16336).
 
 ```bash
 pnpm install
