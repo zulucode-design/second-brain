@@ -17,24 +17,32 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 written by the released alpha opens and is kept, the same queries find the same notes, and speed stays
 within budget on both machines. If someone goes back to v0.1.0-alpha.1, that release cannot read the
 new index and rebuilds it from the notes on its own.</p>
-<p>Tests, packages, installed checks and Gate 3 all ran on the merged candidate
-<code>f6cf91f</code>. Gate 3 failed twice on a harness fault (#265) and passed once that was fixed. The only
-failing test is the Windows one owned by #244.</p>
+<p>Tests, packages and Gate 3 passed on the candidate <code>7bb3f88</code>. The installed upgrade and speed checks
+ran on <code>f6cf91f</code>, which has the same source and the same tantivy packages; a lockfile correction
+separates the two (see Provenance). Gate 3 failed twice on a harness fault (#265) and has passed twice since that
+was fixed. The only failing test is the Windows one owned by #244.</p>
 
 <h2>Candidate and provenance</h2>
 <ul>
-<li>Candidate: <code>f6cf91f2d7964c1ae6b468d916da20edbc3d4909</code> on <code>fix/240-tantivy</code>. This report and two Gate 3 traces are
-the only later changes.</li>
+<li>Candidate: <code>7bb3f8850916aa79b7aaf797e6f971d10e2b1e62</code> on <code>fix/240-tantivy</code>. Later commits
+add only this report, two Gate 3 traces and a merge of main, which brought #265's harness fix and an
+<code>AGENTS.md</code> edit and no app source.</li>
 <li>Kiro wrote the code in three commits, imported with <code>cherry-pick -x</code>: <code>8abd4af</code>
 (collector), <code>df96847</code> (index fixture) and <code>7eb1e9f</code> (tests).</li>
 <li>Sol applied the prescribed manifest change (<code>d0519e2</code>) and regenerated the lockfile
 (<code>d3576b2</code>) at intake, while orchestrating in Claude's place.</li>
 <li>Claude merged main <code>43fb638</code>. The conflicts were in <code>Cargo.toml</code> and
-<code>Cargo.lock</code> only. The lockfile is main's, plus tantivy 0.27.0 with its new dependencies held
-at the versions already locked on this branch. <code>src-tauri/src/search/mod.rs</code> and the fixture
-are identical to <code>d3576b2</code>.</li>
-<li>Sol ran the tests, package builds, installed checks and the first Gate 3 run. Claude Sonnet agents at
-<code>xhigh</code> ran the other two, because Sol was at or near a usage limit.</li>
+<code>Cargo.lock</code> only. <code>src-tauri/src/search/mod.rs</code> and the fixture are identical to
+<code>d3576b2</code>.</li>
+<li>That merge (<code>f6cf91f</code>) had a lockfile mistake: pinning tantivy's new crates made cargo resolve the
+graph again, and 15 unrelated packages moved to older <code>windows-sys</code>, <code>getrandom</code> and
+<code>syn</code> versions. The first review found it, and Claude gave them main's versions back in
+<code>7bb3f88</code>. The lockfile is now main's plus tantivy 0.27.0 and its new dependencies, held at the
+versions already locked on this branch. The packages added and removed did not change, and no other package
+resolves to a different version than on main.</li>
+<li>For <code>f6cf91f</code>, Sol ran the tests, package builds, installed checks and the first Gate 3 run, and
+Claude Sonnet agents at <code>xhigh</code> ran the next two. For <code>7bb3f88</code>, those agents ran the tests
+and package builds, and Sol ran Gate 3. The agents stood in while Sol was at or near a usage limit.</li>
 </ul>
 
 <h2>What changed</h2>
@@ -78,7 +86,7 @@ machines.</td></tr>
 </table>
 
 <h2>Automated verification</h2>
-<p>Fedora 45 with Node 26.15.1, Windows 11 with Node 24.19.0; Rust 1.90.0 and pnpm 11.22.0 on both. The
+<p>At <code>7bb3f88</code>; every count equals the run at <code>f6cf91f</code>. Fedora 45 with Node 26.15.1, Windows 11 with Node 24.19.0; Rust 1.90.0 and pnpm 11.22.0 on both. The
 issue names Fedora 44; that machine now runs Fedora 45.</p>
 <table>
 <thead><tr><th>Check</th><th>Fedora</th><th>Windows</th></tr></thead>
@@ -111,14 +119,20 @@ tests were ignored before this branch. The <code>search::</code> filter also sel
 <table>
 <thead><tr><th>Package</th><th>Bytes</th><th>SHA-256</th><th>Embedded commit</th></tr></thead>
 <tbody>
-<tr><td>Candidate RPM</td><td>31,796,638</td><td><code>6aac36ae4beeab70b7f1193f83f6221682b21b6f7994907c561f57317de6cd15</code></td><td><code>f6cf91f</code></td></tr>
-<tr><td>Candidate NSIS</td><td>20,843,643</td><td><code>221f366651ea5f52ab536544d2998b4d61f25de1e9185237d466ad464c084537</code></td><td><code>f6cf91f</code></td></tr>
+<tr><td>Candidate RPM</td><td>31,793,543</td><td><code>308b49bac24a584beb631877e106b006d5632cd0fc74eafce9e4e95698fc32bc</code></td><td><code>7bb3f88</code></td></tr>
+<tr><td>Candidate NSIS</td><td>20,846,280</td><td><code>5c94464954150af06450035a7c34500b9e8e9e20e7e08f1af35313100dab21f2</code></td><td><code>7bb3f88</code></td></tr>
+<tr><td>Earlier RPM</td><td>31,796,638</td><td><code>6aac36ae4beeab70b7f1193f83f6221682b21b6f7994907c561f57317de6cd15</code></td><td><code>f6cf91f</code></td></tr>
+<tr><td>Earlier NSIS</td><td>20,843,643</td><td><code>221f366651ea5f52ab536544d2998b4d61f25de1e9185237d466ad464c084537</code></td><td><code>f6cf91f</code></td></tr>
 <tr><td>v0.1.0-alpha.1 RPM</td><td>30,027,694</td><td><code>7a4913a50b4b0b209e6c462281c88e50a2dcd1a57c04fb9be843e16a807f8726</code></td><td><code>a5c3670</code></td></tr>
 <tr><td>v0.1.0-alpha.1 NSIS</td><td>20,266,191</td><td><code>51d58292b38aaa967bae39f35ef780a5fd0eb1bd1df1d1af6b59487d42b47163</code></td><td><code>a5c3670</code></td></tr>
 </tbody>
 </table>
 
 <h2>Installed checks</h2>
+<p>These ran on the <code>f6cf91f</code> packages and were not repeated on <code>7bb3f88</code>. The app source,
+tantivy and every crate version tantivy uses are the same in both; what differs is which <code>windows-sys</code>,
+<code>getrandom</code> and <code>syn</code> versions 15 other packages use, and those are now main's again. Gate 3 on
+<code>7bb3f88</code> covers indexing, editing, restarting and keyword search on both machines.</p>
 <p>Real installs on both machines, first v0.1.0-alpha.1 and then the candidate, on a vault of 10,000
 generated notes plus a few with rare words (10,005 notes on Fedora, 10,006 on Windows). Queries covered whole words,
 prefixes, one-letter typos, two words, a title, a tag, CJK, no match, and results past the limit of 20.</p>
@@ -153,26 +167,35 @@ startup runs per build are too few to call the small differences real.</p>
 
 <h2>Gate 3</h2>
 <table>
-<thead><tr><th>Run</th><th>Harness</th><th>Fedora</th><th>Windows</th></tr></thead>
+<thead><tr><th>Run</th><th>Packages</th><th>Harness</th><th>Fedora</th><th>Windows</th></tr></thead>
 <tbody>
-<tr><td><code>20261225T044424Z</code></td><td>This branch's</td><td>23 of 23</td><td>Stopped after 17 of 24: "New Note" not displayed after a relaunch</td></tr>
-<tr><td><code>20261225T045559Z</code></td><td>This branch's</td><td>23 of 23</td><td>Stopped after 21 of 24: <code>.error</code> not displayed after the config was damaged</td></tr>
-<tr><td><code>20261225T054459Z</code></td><td>With the #265 fix</td><td>23 of 23</td><td>24 of 24</td></tr>
+<tr><td><code>20261225T044424Z</code></td><td><code>f6cf91f</code></td><td>This branch's</td><td>23 of 23</td><td>Stopped after 17 of 24: "New Note" not displayed after a relaunch</td></tr>
+<tr><td><code>20261225T045559Z</code></td><td><code>f6cf91f</code></td><td>This branch's</td><td>23 of 23</td><td>Stopped after 21 of 24: <code>.error</code> not displayed after the config was damaged</td></tr>
+<tr><td><code>20261225T054459Z</code></td><td><code>f6cf91f</code></td><td>With the first #265 fix</td><td>23 of 23</td><td>24 of 24</td></tr>
+<tr><td><code>20261225T153829Z</code></td><td><code>7bb3f88</code></td><td>With the final #265 fix</td><td>23 of 23</td><td>24 of 24</td></tr>
 </tbody>
 </table>
-<p>All three ran the packages above. The failures came from the harness: on Windows a WebDriver session can
-start on the app's hidden quick-capture window, where main-window elements never show. In 20 launches of this
-candidate 7 started there, and all 7 showed "New Note" once switched to the main window. The same message stopped run
+<p>The failures came from the harness: on Windows a WebDriver session can
+start on the app's hidden quick-capture window, where main-window elements never show. In 20 launches of
+<code>f6cf91f</code> 7 started there, and all 7 showed "New Note" once switched to the main window. The same message stopped run
 <code>20260929T030248Z</code> on an older build. Neither failed run recorded its window, so for those two runs
-the cause is an inference. #265 fixes the harness and carries its measurements and the passing trace.</p>
-<p>The passing run used a temporary, unpublished merge (<code>4bd7819</code>) of this candidate and the #265 code
-head <code>6a877cc</code>. Its app sources equal the candidate's. It covers keyword search with the embedding
-server running and with it unreachable. The traces of the two failed runs are in <code>evidence/</code>.</p>
+the cause is an inference. #265 fixed the harness and holds its measurements.</p>
+<p>The last run used a temporary, unpublished merge (<code>d4014a5</code>) of <code>7bb3f88</code> and the #265 code
+head <code>c890e5f</code>. Its app sources equal the candidate's, and its scripts equal those on this branch now
+that main is merged in. It covers keyword search with the embedding server running and with it unreachable. The
+traces of all four runs are in <code>evidence/</code>.</p>
 
 <h2>Review</h2>
-<p>Round 1 of the older process reviewed <code>d3576b2</code> with separate Spec and Standards sessions; both
-were clean. It does not count towards the two whole reviews the current rule asks for. Those cover the head
-that carries this report and are recorded in the pull request.</p>
+<table>
+<thead><tr><th>Round</th><th>Head and scope</th><th>Reviewer</th><th>Result</th><th>Fixes</th></tr></thead>
+<tbody>
+<tr><td>Older process</td><td><code>d3576b2</code>, separate Spec and Standards sessions</td><td>Sol</td><td>Clean</td><td>None</td></tr>
+<tr><td>1</td><td><code>d428633</code>, whole branch</td><td>Claude Sonnet, <code>xhigh</code></td><td>Two P2: the lockfile moved 15
+unrelated packages, and this report said it had not.</td><td>Claude: <code>7bb3f88</code> and this report</td></tr>
+</tbody>
+</table>
+<p>The older round does not count towards the two whole reviews the current rule asks for. The final review covers
+the head that carries this report and is recorded in the pull request.</p>
 
 <h2>Deviations</h2>
 <ul>
