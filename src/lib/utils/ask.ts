@@ -106,6 +106,21 @@ const CITATION = /^\[(\d+(?:\s*,\s*\d+)*)\]/;
 // ponytail: also rewrites `【2】` inside code, which only changes the brackets shown there.
 const WIDE_CITATION = /【(\d+(?:\s*,\s*\d+)*)】/g;
 
+/** How many sources the answer may cite: `env.sourceCount` when it is a number, else none. */
+function citableSources(env: unknown): number {
+  if (typeof env !== 'object' || env === null || !('sourceCount' in env)) return 0;
+  return typeof env.sourceCount === 'number' ? env.sourceCount : 0;
+}
+
+/** The numbers a citation token carries, or none when `meta.numbers` is not an array of numbers. */
+function citedNumbers(meta: unknown): number[] {
+  if (typeof meta !== 'object' || meta === null || !('numbers' in meta)) return [];
+  const numbers: unknown = meta.numbers;
+  if (!Array.isArray(numbers)) return [];
+  const values: unknown[] = numbers;
+  return values.every((value): value is number => typeof value === 'number') ? values : [];
+}
+
 /**
  * Renders an answer as Markdown that can only show text and citations.
  *
@@ -129,11 +144,11 @@ export function createAnswerRenderer(MarkdownItClass: typeof MarkdownIt) {
     state.pos += match[0].length;
     return true;
   });
-  md.renderer.rules.citation = (tokens, index, _options, env: { sourceCount: number }) => {
-    const valid = (tokens[index].meta.numbers as number[]).filter(
-      (number) => number >= 1 && number <= env.sourceCount,
-    );
-    return valid
+  // A marker that cannot be checked against the sources renders nothing.
+  md.renderer.rules.citation = (tokens, index, _options, env) => {
+    const sources = citableSources(env);
+    return citedNumbers(tokens[index].meta)
+      .filter((number) => Number.isInteger(number) && number >= 1 && number <= sources)
       .map((number) => `<button type="button" class="citation" data-source="${number}">[${number}]</button>`)
       .join('');
   };

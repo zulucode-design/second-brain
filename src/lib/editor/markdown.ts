@@ -1,4 +1,57 @@
 import type { Mark, Node as ProseMirrorNode } from '@tiptap/pm/model';
+import type MarkdownIt from 'markdown-it';
+import type { MermaidConfig } from 'mermaid';
+
+type MarkdownItParser = InstanceType<typeof MarkdownIt>;
+type MarkdownItPlugin = (md: MarkdownItParser) => void;
+
+/**
+ * The parser the editor turns a note's Markdown into HTML with. It takes the MarkdownIt class
+ * and the `markdown-it-mark`, `-sup` and `-sub` plugins, so a test can build the same parser.
+ */
+export function createEditorParser(
+  MarkdownItClass: typeof MarkdownIt,
+  mark: MarkdownItPlugin,
+  sup: MarkdownItPlugin,
+  sub: MarkdownItPlugin,
+): MarkdownItParser {
+  const md = new MarkdownItClass({ html: true, linkify: false, breaks: false })
+    .use(mark)
+    .use(sup)
+    .use(sub);
+  // Disable indented code blocks - tab-indented text should stay as text, not become code
+  md.disable('code');
+  return md;
+}
+
+/**
+ * The options the editor initialises Mermaid with: strict security, no rendering on load, and the
+ * app's light or dark theme. The rest restores, for the diagram types Mermaid 11.17.2 already drew,
+ * its values for the look, layout and label-width defaults that Mermaid 12 changed.
+ * - `look` and `theme` sit at the top level, where they win over the per-diagram `neo` look and
+ *   `redux-color` theme Mermaid 12 added.
+ * - `layout` is set per diagram type, for the types whose default moved to ELK. A top-level value
+ *   would count as the user's own choice and take mindmaps off cose-bilkent and swimlanes off
+ *   their own layout.
+ * - State labels wrap at the flowchart width again, and `minNodeWidth: 0` turns off the new
+ *   minimum node width.
+ *
+ * A diagram's own front matter or `%%{init}%%` directive still wins over all of these.
+ */
+export function mermaidOptions(isDark: boolean): MermaidConfig {
+  return {
+    startOnLoad: false,
+    theme: isDark ? 'dark' : 'default',
+    securityLevel: 'strict',
+    fontFamily: 'inherit',
+    look: 'classic',
+    flowchart: { layout: 'dagre', wrappingWidth: 200, minNodeWidth: 0 },
+    class: { layout: 'dagre' },
+    state: { layout: 'dagre', wrappingWidth: 200, minNodeWidth: 0 },
+    er: { layout: 'dagre' },
+    requirement: { layout: 'dagre' },
+  };
+}
 
 type AssetSourceNormalizer = (source: string) => string;
 

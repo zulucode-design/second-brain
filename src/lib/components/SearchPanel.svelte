@@ -320,8 +320,9 @@
 		position: fixed;
 		inset: 0;
 		background: rgba(0, 0, 0, 0.4);
+		/* No -webkit- line: the build adds it, and one written after this line makes the minifier
+		   drop this one, which WebView2 needs (tests/css-minify-prefixes.test.mjs). */
 		backdrop-filter: blur(4px);
-		-webkit-backdrop-filter: blur(4px);
 		display: flex;
 		align-items: flex-start;
 		justify-content: center;
