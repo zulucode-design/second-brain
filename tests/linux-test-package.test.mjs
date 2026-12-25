@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -8,6 +8,12 @@ import { fileURLToPath } from 'node:url';
 
 const helper = fileURLToPath(new URL('../scripts/linux-test-package.sh', import.meta.url));
 const rpmbuild = spawnSync('rpmbuild', ['--version']).status === 0;
+// The helper is a Linux script, and the tests that run it directly assume Linux: the
+// /var/tmp staging path, runuser, and a script path bash must read. So a Windows machine
+// with Git Bash on its PATH skips them too, and bash is probed only on Linux.
+const linux = process.platform === 'linux';
+const bash = linux && spawnSync('bash', ['--version']).status === 0;
+const helperSkip = !linux ? `the test package helper is Linux-only, and this platform is ${process.platform}` : !bash && 'bash not available';
 
 // Builds a one-file package shaped like a Second Brain build, changed by the options.
 function buildRpm(topdir, label, { name = 'second-brain', arch = 'x86_64', preamble = '', files = '/usr/bin/second-brain', install = '', sections = '' } = {}) {
@@ -84,7 +90,7 @@ test('the test package helper installs only a plain Second Brain package', { ski
 });
 
 // The privileged commands are stubbed: this checks the staging and exit status around them.
-test('the test package helper exits 0 after an install and removes its staging copy', () => {
+test('the test package helper exits 0 after an install and removes its staging copy', { skip: helperSkip }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'sb-test-package-'));
   try {
     const candidate = join(dir, 'candidate.rpm');
@@ -102,7 +108,58 @@ test('the test package helper exits 0 after an install and removes its staging c
   }
 });
 
-test('the test package helper refuses to run without sudo', () => {
+// The helper's own install command runs through the installed rpm. The stub adds --test, --nodeps,
+// a scratch database, and %_pkgverify_level set to all as on Fedora 45, so rpm verifies the package
+// as Fedora 45 does but installs nothing and needs no root, and no rpm call the helper makes opens
+// the system's package database. check_candidate runs unstubbed; runuser and the final query are
+// stubbed.
+test('the test package helper installs an unsigned build that verifies, and refuses one whose payload changed', { skip: helperSkip || (!rpmbuild && 'rpmbuild not installed') }, () => {
+  const topdir = mkdtempSync(join(tmpdir(), 'sb-test-package-'));
+  try {
+    const db = join(topdir, 'rpmdb');
+    // rpm creates the database in here itself. `rpmdb --initdb` cannot: SELinux on a Fedora desktop
+    // keeps rpmdb out of ordinary directories.
+    mkdirSync(db);
+    const unsigned = buildRpm(topdir, 'unsigned');
+    // The payload runs to the end of the file, so the last byte is a payload byte. check_candidate
+    // reads only the headers, so this copy passes it, and only a payload digest can catch it.
+    const bytes = readFileSync(unsigned);
+    bytes[bytes.length - 1] ^= 0xff;
+    const damaged = join(topdir, 'damaged.rpm');
+    writeFileSync(damaged, bytes);
+
+    const stubs = `runuser() { shift 3; "$@"; }
+rpm() {
+  if [[ $1 == -U ]]; then
+    shift
+    echo 'rpm -U reached'
+    command rpm -U --test --nodeps --dbpath "$scratch_db" --define '_pkgverify_level all' "$@"
+  elif [[ $* == '-q second-brain' ]]; then
+    echo 'second-brain (test transaction, nothing installed)'
+  else
+    command rpm --dbpath "$scratch_db" "$@"
+  fi
+}`;
+    const install = (rpm) => spawnSync('bash', ['-c', `source "$1"; scratch_db=$3; ${stubs}; install_candidate "$2"`, 'install', helper, rpm, db], {
+      encoding: 'utf8', env: { ...process.env, SUDO_USER: 'unused' },
+    });
+
+    const accepted = install(unsigned);
+    assert.equal(accepted.status, 0, accepted.stderr);
+    assert.match(accepted.stdout, /^rpm -U reached$/m);
+
+    const refused = install(damaged);
+    const output = `${refused.stdout}${refused.stderr}`;
+    assert.notEqual(refused.status, 0, 'a package with a damaged payload was accepted');
+    assert.match(refused.stdout, /^rpm -U reached$/m, `refused before rpm -U: ${output}`);
+    assert.match(output, /does not verify: [^\n]*digest: BAD/);
+    assert.doesNotMatch(output, /no signature/);
+  } finally {
+    rmSync(topdir, { recursive: true, force: true });
+  }
+});
+
+test('the test package helper refuses to run without sudo', { skip: helperSkip }, () => {
   const result = spawnSync('bash', [helper, 'remove-test-install'], { encoding: 'utf8', env: { ...process.env, SUDO_USER: '' } });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /run through sudo/);
