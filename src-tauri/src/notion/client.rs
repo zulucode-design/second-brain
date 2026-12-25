@@ -89,6 +89,9 @@ pub enum NotionError {
     Api { status: u16, message: String },
     /// The request never completed — offline, DNS, TLS.
     Network(String),
+    /// This computer refused Notion's certificate, so the request was never sent. Like a
+    /// network error, it is the next poll's to retry rather than one note's problem.
+    UntrustedCertificate(String),
 }
 
 impl NotionError {
@@ -116,6 +119,9 @@ impl NotionError {
             NotionError::NotFound(detail) => format!("Not found in Notion: {detail}"),
             NotionError::Api { status, message } => format!("Notion returned {status}: {message}"),
             NotionError::Network(detail) => format!("Could not reach Notion: {detail}"),
+            NotionError::UntrustedCertificate(detail) => {
+                format!("Notion's certificate is not trusted by this computer: {detail}")
+            }
         }
     }
 }
@@ -176,7 +182,11 @@ pub struct NotionClient {
 }
 
 impl NotionClient {
-    pub fn new(token: impl Into<String>) -> Self {
+    /// A client for Notion's API, or why one cannot be built.
+    ///
+    /// Building it reads the system's certificates, which can fail, on Linux when there are
+    /// none. That is reported as a Notion error rather than a panic.
+    pub fn new(token: impl Into<String>) -> Result<Self, String> {
         Self::with_base(token, API_BASE, MIN_INTERVAL)
     }
 
@@ -188,22 +198,28 @@ impl NotionClient {
         token: impl Into<String>,
         base: impl Into<String>,
         interval: Duration,
-    ) -> Self {
-        Self {
-            http: reqwest::Client::builder()
-                // Notion's API does not redirect. Following one would let a failure to
-                // connect to the redirect target pass for the original request never
-                // having been sent, and a landed `POST` would be retried.
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(CONNECT_TIMEOUT)
-                .timeout(Duration::from_secs(30))
-                .build()
-                .unwrap_or_default(),
+    ) -> Result<Self, String> {
+        let http = reqwest::Client::builder()
+            // Notion's API does not redirect. Following one would let a failure to
+            // connect to the redirect target pass for the original request never
+            // having been sent, and a landed `POST` would be retried.
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|error| {
+                format!(
+                    "Could not prepare the connection to Notion: {}",
+                    crate::tls::build_failure(&error)
+                )
+            })?;
+        Ok(Self {
+            http,
             token: token.into(),
             base: base.into().trim_end_matches('/').to_string(),
             pacer: Arc::new(Pacer::new(interval)),
             requests: AtomicU64::new(0),
-        }
+        })
     }
 
     /// How many requests this client has attempted, retries included.
@@ -242,7 +258,8 @@ impl NotionClient {
                 // Only a failure to connect (DNS, TCP, TLS, or the connect timeout) is
                 // retried: Notion never saw that request, so trying again cannot create a
                 // second database or page. Anything later may have landed, and a `POST`
-                // must not be repeated on a guess.
+                // must not be repeated on a guess. A refused certificate is one of these: it
+                // ends the TLS handshake, before any of the request is sent.
                 Err(error) if error.is_connect() && connect_failures < CONNECT_RETRIES => {
                     let wait = Duration::from_millis(500 * 2_u64.pow(connect_failures));
                     connect_failures += 1;
@@ -253,7 +270,12 @@ impl NotionClient {
                     tokio::time::sleep(wait).await;
                     continue;
                 }
-                Err(error) => return Err(NotionError::Network(cause_chain(&error))),
+                Err(error) => {
+                    return Err(match crate::tls::untrusted_certificate(&error) {
+                        Some(reason) => NotionError::UntrustedCertificate(reason.to_string()),
+                        None => NotionError::Network(cause_chain(&error)),
+                    })
+                }
             };
 
             let status = response.status();
@@ -825,9 +847,11 @@ mod tests {
     }
 
     fn client(base: &str) -> NotionClient {
+        crate::tls::install_crypto_provider();
         // A near-zero interval: pacing is exercised by its own test, and every other test
         // would otherwise pay a third of a second per request.
         NotionClient::with_base("ntn_test", base, Duration::from_millis(1))
+            .expect("build the test client")
     }
 
     #[tokio::test]
@@ -977,6 +1001,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_certificate_is_named_and_never_reaches_notion() {
+        let (server, received) = crate::tls::test_support::self_signed_server();
+        let client = client(&crate::tls::test_support::localhost_url(server));
+
+        let error = client
+            .request(reqwest::Method::POST, "/pages", None)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(error, NotionError::UntrustedCertificate(_)),
+            "{error:?}"
+        );
+        assert!(!error.is_fatal(), "the next poll should simply try again");
+        assert!(
+            error
+                .message()
+                .starts_with("Notion's certificate is not trusted by this computer"),
+            "{}",
+            error.message()
+        );
+        // Refused in the handshake, so it is retried like any failure to connect, and the
+        // `POST` itself never arrives, so nothing can land twice.
+        assert_eq!(client.requests_sent(), 1 + u64::from(CONNECT_RETRIES));
+        assert!(
+            !received.try_iter().any(|answered| answered),
+            "no request may reach a server whose certificate was refused"
+        );
+    }
+
+    #[tokio::test]
     async fn a_redirect_is_not_followed_so_a_landed_post_is_never_repeated() {
         // The POST lands and is answered with a redirect to a port nothing listens on.
         // Following it would fail to connect, and that must not read as the POST unsent.
@@ -1052,7 +1107,9 @@ mod tests {
             ("200 OK", r#"{"name":"b"}"#),
             ("200 OK", r#"{"name":"c"}"#),
         ]);
-        let client = NotionClient::with_base("t", &base, Duration::from_millis(120));
+        crate::tls::install_crypto_provider();
+        let client = NotionClient::with_base("t", &base, Duration::from_millis(120))
+            .expect("build the test client");
 
         let started = std::time::Instant::now();
         client.whoami().await.unwrap();

@@ -43,6 +43,8 @@ struct Live {
 }
 
 fn live() -> Live {
+    // Every live test starts here, before it builds a client, as `run()` would.
+    crate::tls::install_crypto_provider();
     let token_file = std::env::var("NOTION_TEST_TOKEN_FILE").unwrap_or_else(|_| {
         format!(
             "{}/.config/second-brain-notion-test-token",
@@ -198,7 +200,7 @@ fn data_source_id(registry: &DatabaseRegistry, category: ParaCategory) -> String
 #[ignore = "needs a Notion workspace; see the module docs"]
 async fn this_process_can_reach_notion() {
     let live = live();
-    let client = NotionClient::new(live.token);
+    let client = NotionClient::new(live.token).expect("build the Notion client");
     let started = Instant::now();
     let outcome = client.whoami().await;
     println!(
@@ -227,7 +229,7 @@ async fn the_publisher_against_a_real_notion_workspace() {
     // Setup runs inside the guard, not before it: a setup that fails part-way has still
     // created real databases, and they must be cleaned up like any other.
     let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async {
-        let client = NotionClient::new(live.token.clone());
+        let client = NotionClient::new(live.token.clone()).expect("build the Notion client");
         let registry = setup_databases(&client, &vault, &live.parent)
             .await
             .expect("setup");
@@ -258,7 +260,7 @@ async fn the_publisher_against_a_real_notion_workspace() {
 
 async fn verify(vault: &Path, registry: &DatabaseRegistry, probe: &Probe) {
     // ── a large first sync, paced ──────────────────────────────────────────────────────
-    let first = NotionClient::new(probe.token.clone());
+    let first = NotionClient::new(probe.token.clone()).expect("build the Notion client");
     let started = Instant::now();
     let summary = publish_once(vault, &first, registry).await;
     let elapsed = started.elapsed().as_secs_f64();
@@ -279,7 +281,7 @@ async fn verify(vault: &Path, registry: &DatabaseRegistry, probe: &Probe) {
     );
 
     // ── an unchanged vault costs nothing ───────────────────────────────────────────────
-    let idle = NotionClient::new(probe.token.clone());
+    let idle = NotionClient::new(probe.token.clone()).expect("build the Notion client");
     let summary = publish_once(vault, &idle, registry).await;
     println!(
         "unchanged rerun: {} up to date, {} requests",
@@ -301,7 +303,7 @@ async fn verify(vault: &Path, registry: &DatabaseRegistry, probe: &Probe) {
         edited,
         "Rewritten body carrying marker-7f3a.",
     );
-    let client = NotionClient::new(probe.token.clone());
+    let client = NotionClient::new(probe.token.clone()).expect("build the Notion client");
     let summary = publish_once(vault, &client, registry).await;
     assert_eq!(summary.updated, 1);
     let page_id = map::load(vault, "live-0001").unwrap().page_id.unwrap();
@@ -321,7 +323,12 @@ async fn verify(vault: &Path, registry: &DatabaseRegistry, probe: &Probe) {
     let before = map::load(vault, "live-0002").unwrap().page_id.unwrap();
     std::fs::remove_file(note_path(vault, category_of(moved), moved)).unwrap();
     write_note(vault, ParaCategory::Archives, moved, &body_of(moved));
-    let summary = publish_once(vault, &NotionClient::new(probe.token.clone()), registry).await;
+    let summary = publish_once(
+        vault,
+        &NotionClient::new(probe.token.clone()).expect("build the Notion client"),
+        registry,
+    )
+    .await;
     assert_eq!(summary.moved, 1);
     let page = probe.page(&before).await;
     let tags: Vec<&str> = page["properties"]["Tags"]["multi_select"]
@@ -355,7 +362,12 @@ async fn verify(vault: &Path, registry: &DatabaseRegistry, probe: &Probe) {
     let path = note_path(vault, category_of(deleted), deleted);
     note_deleted(vault, path.to_str().unwrap()).unwrap();
     std::fs::remove_file(&path).unwrap();
-    let summary = publish_once(vault, &NotionClient::new(probe.token.clone()), registry).await;
+    let summary = publish_once(
+        vault,
+        &NotionClient::new(probe.token.clone()).expect("build the Notion client"),
+        registry,
+    )
+    .await;
     assert_eq!(summary.trashed, 1);
     let page = probe.page(&doomed).await;
     println!("delete: page in_trash = {}", page["in_trash"]);
@@ -365,7 +377,12 @@ async fn verify(vault: &Path, registry: &DatabaseRegistry, probe: &Probe) {
     let interrupted = 4;
     let original = map::load(vault, "live-0004").unwrap().page_id.unwrap();
     map::save(vault, "live-0004", &MapEntry::creating()).unwrap();
-    let summary = publish_once(vault, &NotionClient::new(probe.token.clone()), registry).await;
+    let summary = publish_once(
+        vault,
+        &NotionClient::new(probe.token.clone()).expect("build the Notion client"),
+        registry,
+    )
+    .await;
     assert_eq!(summary.failed, 0);
     let copies = probe
         .pages_carrying(
@@ -387,7 +404,7 @@ async fn verify(vault: &Path, registry: &DatabaseRegistry, probe: &Probe) {
     for (note_id, _) in map::all(vault) {
         map::remove(vault, &note_id).unwrap();
     }
-    let rebuild = NotionClient::new(probe.token.clone());
+    let rebuild = NotionClient::new(probe.token.clone()).expect("build the Notion client");
     let summary = publish_once(vault, &rebuild, registry).await;
     println!(
         "map lost: {} created, {} updated, {} moved, {} failed, {} requests",
