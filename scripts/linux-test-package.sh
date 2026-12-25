@@ -90,7 +90,10 @@ install_candidate() {
   fi
   check_candidate "$stage/candidate.rpm" || exit 1
   # --nosysusers as well as the check above: nothing in the package may change accounts.
-  rpm -U --replacepkgs --oldpackage --nosysusers -- "$stage/candidate.rpm"
+  # --nosignature because Fedora 45 refuses unsigned packages and our test builds are unsigned.
+  # It skips only the signature: rpm still checks the package's digests, and check_candidate
+  # above stays the boundary.
+  rpm -U --replacepkgs --oldpackage --nosysusers --nosignature -- "$stage/candidate.rpm"
   rpm -q second-brain
 }
 

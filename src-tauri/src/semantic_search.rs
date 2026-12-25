@@ -3,7 +3,6 @@
 use crate::types::{NoteMeta, SearchResult};
 use crate::vault::para::ParaCategory;
 use rusqlite::{params, Connection, ErrorCode};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -506,9 +505,16 @@ fn derived_table_count(connection: &Connection) -> rusqlite::Result<usize> {
         .prepare("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1")?;
     let mut present = 0;
     for table in SEMANTIC_TABLES {
-        present += statement.query_row([table], |row| row.get::<_, usize>(0))?;
+        present += statement.query_row([table], read_count)?;
     }
     Ok(present)
+}
+
+/// Reads the `COUNT(*)` in a row's first column. SQLite returns it as an `i64`, and one that does
+/// not fit a `usize` is an error rather than a wrapped or zeroed count.
+fn read_count(row: &rusqlite::Row<'_>) -> rusqlite::Result<usize> {
+    let count: i64 = row.get(0)?;
+    usize::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))
 }
 
 fn create_schema(connection: &Connection) -> rusqlite::Result<()> {
@@ -1294,14 +1300,10 @@ impl SemanticIndex {
             .clone();
         let database = self.database.lock().map_err(|error| error.to_string())?;
         let indexed_notes = database
-            .query_row("SELECT COUNT(*) FROM notes", [], |row| {
-                row.get::<_, usize>(0)
-            })
+            .query_row("SELECT COUNT(*) FROM notes", [], read_count)
             .map_err(|error| error.to_string())?;
         let queued_notes = database
-            .query_row("SELECT COUNT(*) FROM pending_notes", [], |row| {
-                row.get::<_, usize>(0)
-            })
+            .query_row("SELECT COUNT(*) FROM pending_notes", [], read_count)
             .map_err(|error| error.to_string())?;
         Ok(SemanticStatus {
             indexed_notes,
@@ -1808,10 +1810,11 @@ fn note_paths(vault: &Path) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+/// The revision text stored as each note's `content_hash`. `reconcile_paths` requeues every note
+/// whose stored text differs, so this stays the text earlier builds wrote: the vault's one
+/// SHA-256 revision text, shared with the save and Trash guards.
 fn content_hash(raw: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(raw.as_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::vault::operations::content_sha256(raw.as_bytes())
 }
 
 fn encode(embedding: &[f32]) -> Vec<u8> {
@@ -5617,6 +5620,139 @@ mod tests {
             profiles
         };
         assert_eq!(profiles, vec![super::EMBEDDING_PROFILE.to_string()]);
+        cleanup(root);
+    }
+
+    #[test]
+    fn a_count_reads_as_a_usize_only_when_it_fits() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        let count = |sql: &str| connection.query_row(sql, [], super::read_count);
+
+        assert_eq!(count("SELECT 0").unwrap(), 0);
+        assert_eq!(count("SELECT 3").unwrap(), 3);
+        // A negative count is an error carrying the value read, never a wrapped huge count.
+        assert!(matches!(
+            count("SELECT -1"),
+            Err(rusqlite::Error::IntegralValueOutOfRange(0, -1))
+        ));
+    }
+
+    #[test]
+    fn content_hashes_keep_the_text_existing_indexes_store() {
+        // sha2 0.10's `{:x}` text for each input, as indexes already hold it. `s` hashes to a
+        // leading `0` digit and `note-577` to a leading `00` byte, where a lost pad would show.
+        for (raw, expected) in [
+            (
+                "",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                "abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                "s",
+                "043a718774c572bd8a25adbeb1bfcd5c0256ae11cecf9f9c3f925d0e52beaf89",
+            ),
+            (
+                "note-577",
+                "00511c426017213585bacdb6ebf70bf85a19a39b992d2b7109cd4f3fb7a97aec",
+            ),
+        ] {
+            let hash = super::content_hash(raw);
+            assert_eq!(hash, expected, "content_hash({raw:?})");
+            assert_eq!(hash.len(), 64);
+            assert!(hash
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+        }
+    }
+
+    // The notes `test-fixtures/deps-semantic040/semantic.sqlite3` was written from, byte for
+    // byte, since it stores each one's hash. Spelled with `\n` escapes so a checkout's line
+    // endings cannot change them.
+    const FIXTURE_COFFEE: &str = "---\nid: fixture-coffee\ntitle: \"Morning coffee\"\ntags: []\npinned: false\ncreated: 2026-10-01T00:00:00Z\nmodified: 2026-10-01T00:00:00Z\ncategory: Areas\n---\n\nI grind the coffee beans before work.\n";
+    const FIXTURE_GARDEN: &str = "---\nid: fixture-garden\ntitle: \"Garden plan\"\ntags: []\npinned: false\ncreated: 2026-10-01T00:00:00Z\nmodified: 2026-10-01T00:00:00Z\ncategory: Projects\n---\n\nTomatoes go in the raised bed this spring.\n";
+    const FIXTURE_WALK: &str = "---\nid: fixture-walk\ntitle: \"Evening walk\"\ntags: []\npinned: false\ncreated: 2026-10-01T00:00:00Z\nmodified: 2026-10-01T00:00:00Z\ncategory: Areas\n---\n\nA slow walk after dinner clears my head.\n";
+
+    #[test]
+    fn an_index_written_before_the_sqlite_update_reopens_with_its_work() {
+        let root = scratch("deps-semantic040");
+        let areas = root.join("Areas");
+        let projects = root.join("Projects");
+        std::fs::create_dir_all(&areas).unwrap();
+        std::fs::create_dir_all(&projects).unwrap();
+        let coffee = areas.join("Coffee.md");
+        let garden = projects.join("Garden.md");
+        let walk = areas.join("Walk.md");
+        std::fs::write(&coffee, FIXTURE_COFFEE).unwrap();
+        std::fs::write(&garden, FIXTURE_GARDEN).unwrap();
+        std::fs::write(&walk, FIXTURE_WALK).unwrap();
+
+        // Written by rusqlite 0.32.1 and SQLite 3.46.0, with the coffee and garden notes indexed
+        // and the walk note queued. Its paths are placeholders, pointed here at this vault.
+        let database = root.join("semantic.sqlite3");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("test-fixtures/deps-semantic040/semantic.sqlite3"),
+            &database,
+        )
+        .unwrap();
+        {
+            let connection = rusqlite::Connection::open(&database).unwrap();
+            for (table, key, path) in [
+                ("notes", "id:fixture-coffee", &coffee),
+                ("notes", "id:fixture-garden", &garden),
+                ("pending_notes", "id:fixture-walk", &walk),
+            ] {
+                let path = path.to_string_lossy().to_string();
+                let updated = connection
+                    .execute(
+                        &format!("UPDATE {table} SET path = ?1 WHERE note_key = ?2"),
+                        rusqlite::params![path, key],
+                    )
+                    .unwrap();
+                assert_eq!(updated, 1, "the fixture's {table} should hold {key}");
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let index = SemanticIndex::open_at(
+            &database,
+            Arc::new(CountingBackend {
+                calls: calls.clone(),
+            }),
+        )
+        .unwrap();
+        let status = index.status().unwrap();
+        assert_eq!(
+            (status.indexed_notes, status.queued_notes),
+            (2, 1),
+            "the index must be reopened, not rebuilt"
+        );
+
+        // Every stored hash still matches its note, so nothing is queued again.
+        index.reconcile_from_notes(&root).unwrap();
+        assert_eq!(index.notes_queued.load(Ordering::SeqCst), 0);
+        let status = index.status().unwrap();
+        assert_eq!((status.indexed_notes, status.queued_notes), (2, 1));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        index.retry_pending().unwrap();
+        // Counted before the search, which embeds its query too: only the queued note was sent.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let status = index.status().unwrap();
+        assert_eq!((status.indexed_notes, status.queued_notes), (3, 0));
+        // The coffee note's vector is the one the fixture stored.
+        let results = index
+            .search("how I structure my mornings", None, 10)
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Morning coffee");
+        assert_eq!(results[0].path, coffee.to_string_lossy());
+        drop(index);
+
+        assert_eq!(recorded_schema_version(&database), 1);
         cleanup(root);
     }
 

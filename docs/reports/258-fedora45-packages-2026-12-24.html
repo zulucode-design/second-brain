@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Issue 258: installed-package gates on Fedora 45</title>
+<style>
+body { max-width: 68rem; margin: 2rem auto; padding: 0 1rem; font: 16px/1.55 system-ui, sans-serif; color: #20252b; }
+table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
+th, td { border: 1px solid #cbd2d9; padding: .55rem; text-align: left; vertical-align: top; }
+th { background: #edf1f5; }
+code { overflow-wrap: anywhere; }
+</style>
+<main>
+<h1>Issue 258: installed-package gates on Fedora 45</h1>
+<p>2026-12-24. The test-package helper can install our unsigned test builds on Fedora 45 again, and the
+alpha harness accepts Fedora 45 beside Fedora 44. A full two-machine Gate 3 walkthrough passed on
+Fedora 45 and Windows 11 with packages built from this branch.</p>
+<p>This covers the test helper and the harness only. Fedora 45 is not a supported platform for
+users: it joins the support contract separately, once its package and verification matrix pass
+(ADR 0012).</p>
+
+<h2>Candidate and provenance</h2>
+<ul>
+<li>Branch: <code>fix/258-fedora45-packages</code>, from main <code>280bcbcd9f9bc2d1ec3b765e22b29f8d70c83e2d</code>.</li>
+<li>Kiro wrote the change in seven commits, imported with <code>cherry-pick -x</code>:
+<code>2e4e038</code>, <code>ac3bd95</code>, <code>04f20d6</code>, <code>dffc29c</code>,
+<code>d743139</code>, <code>3c5b1f8</code> and <code>01a2463</code>.</li>
+<li>Claude changed the new test in <code>8f0a2900325991b68151e6c2f36f012e9625bb28</code>, because its
+failure could only be seen on a Fedora desktop (see What went wrong).</li>
+<li>Claude merged main <code>65e53f662238c2b90b572f087462c05b896ddec9</code> (rusqlite 0.40 and sha2 0.11),
+producing <code>3ef874da2182d0a63e7279f6d074e1edd59700e0</code>. There were no conflicts, and the merge
+changed none of this branch's files.</li>
+<li><strong>Tested and packaged candidate: <code>3ef874da2182d0a63e7279f6d074e1edd59700e0</code>.</strong>
+The commit after it adds this report and the run's trace only.</li>
+</ul>
+
+<h2>What changed and why</h2>
+<ul>
+<li><strong>Helper.</strong> Fedora 45 ships rpm 6.1.0 with <code>%_pkgverify_level</code> set to
+<code>all</code>, so rpm refused every unsigned package. <code>scripts/linux-test-package.sh</code> now
+adds <code>--nosignature</code> to its <code>rpm -U</code>, as Nicolas decided on the issue. It skips the
+signature only; rpm still checks the package's digests. <code>check_candidate</code> is unchanged and
+stays the boundary.</li>
+<li><strong>Harness.</strong> <code>scripts/alpha-harness.mjs</code> accepts Fedora 44 and 45 on x86-64
+and refuses anything else, as before. The acceptance gate's criterion 11 names the release the run
+recorded instead of a fixed "Fedora 44".</li>
+<li><strong>Test.</strong> A new test sends the helper's own install command to the machine's real
+<code>rpm</code> in test mode, against a scratch database and with the Fedora 45 verify level. An unsigned
+build must pass, and a copy with one changed payload byte must fail its digest check.</li>
+<li><strong>Docs.</strong> <code>docs/alpha-harness.md</code> names Fedora 44 or 45 for the gates.
+<code>docs/linux-test-package.md</code> says what the helper no longer checks and what it still does.</li>
+</ul>
+
+<h2>Acceptance criteria</h2>
+<table>
+<thead><tr><th>Criterion</th><th>Evidence</th><th>Strength of proof</th></tr></thead>
+<tbody>
+<tr><td>The helper installs and removes a candidate on Fedora 45</td>
+<td>The installed root helper, byte-identical to this branch's script (SHA-256
+<code>c4bb8310fa980ad7e60ddabdca747e67873ab7e20cc23df8ef0147882dd38c97</code>), installed the candidate in
+Gate 3 and removed it at the end; package, executable and desktop entry were gone. It then installed a
+second unsigned build. The same was done earlier the same day for the #239 candidate.</td>
+<td>Run, through the real <code>sudo</code> rule.</td></tr>
+<tr><td><code>check_candidate</code> still rejects everything the test file lists</td>
+<td>All four helper tests pass on Fedora 45 with rpm 6.1.0, and passed at <code>8f0a290</code> in a Fedora 44
+container with rpm 6.0.2, as an ordinary user and as root.</td>
+<td>Run. The container run was not repeated after the merge, which changed neither the script nor the test.</td></tr>
+<tr><td>The harness accepts Fedora 45, and the docs name the supported versions</td>
+<td>The Gate 3 trace records <code>Fedora Linux 45</code> in its <code>package-evidence</code> line.</td>
+<td>Run on 45. Acceptance of 44 is by reading the code; no Fedora 44 machine is left to run it on.</td></tr>
+<tr><td>One Gate 3 run passes on Fedora 45</td>
+<td>Run <code>20261225T005403Z</code>, <code>gate: true</code>.</td>
+<td>Run, both machines, unmodified harness, first attempt.</td></tr>
+<tr><td>How a user installs the published unsigned RPM on Fedora 45</td>
+<td><code>sudo dnf install ./second-brain-0.1.0-alpha.1-1.x86_64.rpm</code> works with Fedora 45's
+defaults. dnf 5.4.10 warns that it skipped the OpenPGP check for the local file and installs it;
+<code>rpm -V</code> is clean. Plain <code>rpm -U</code> refuses it with "no signature" and needs
+<code>--nosignature</code>. Users need no extra option with dnf.</td>
+<td>Run in throwaway Fedora 45 containers with the published file (SHA-256
+<code>7a4913a50b4b0b209e6c462281c88e50a2dcd1a57c04fb9be843e16a807f8726</code>), whose rpm and dnf versions and
+signature settings equal the laptop's. GNOME Software was not tested, and the app was not started.</td></tr>
+</tbody>
+</table>
+
+<h2>Gate 3 run</h2>
+<p>Run <code>20261225T005403Z</code>, 2026-12-25 00:54:03 to 00:57:19 UTC, by Sol. Trace:
+<a href="evidence/alpha-harness-walkthrough-20261225T005403Z.jsonl"><code>evidence/alpha-harness-walkthrough-20261225T005403Z.jsonl</code></a>.
+All 23 Fedora steps and all 24 Windows steps passed, with no retries. Windows has the extra
+renamed-vault hotkey step.</p>
+<table>
+<thead><tr><th>Package</th><th>SHA-256</th></tr></thead>
+<tbody>
+<tr><td>Fedora RPM</td><td><code>96c2e305df2a45d6064259c738b4d45b4f3f55e7daf4f0324912658409026dcb</code></td></tr>
+<tr><td>Windows installer</td><td><code>c9560798449549656166b186c2fdfeb27a7c965b3b6091408d94014b745d9313</code></td></tr>
+</tbody>
+</table>
+<p>Both embed the full candidate commit. They are unsigned local builds, kept outside the repository.</p>
+<p>Afterwards the build previously installed on the Fedora laptop (<code>dc41d70</code>) was put back and
+<code>rpm -V</code> was clean. The candidate stayed installed on Windows. The real settings files had the
+same hashes before and after on both machines. No AI key entry, app, driver, task, lock or gate-owned
+Ollama process was left.</p>
+
+<h2>Automated verification</h2>
+<p>At <code>3ef874d</code>, by Sol, with Rust 1.90.0 and pnpm 11.22.0.</p>
+<table>
+<thead><tr><th>Command</th><th>Fedora 45</th><th>Windows 11</th></tr></thead>
+<tbody>
+<tr><td><code>pnpm check</code></td><td>0 errors, 0 warnings</td><td>0 errors, 0 warnings</td></tr>
+<tr><td><code>pnpm test</code></td><td>334 tests: 333 passed, 0 failed, 1 skipped</td>
+<td>334 tests: 327 passed, 1 failed (#244), 6 skipped</td></tr>
+<tr><td><code>pnpm test:rust</code></td><td>791 passed, 0 failed, 10 ignored</td>
+<td>Not run: this branch changes no Rust. The same Rust source passed there for #239 (760 passed, 9 ignored).</td></tr>
+<tr><td><code>pnpm lint:rust</code>, <code>pnpm build</code></td><td>Passed, as part of a complete <code>pnpm verify</code></td><td>Not run</td></tr>
+<tr><td>Package build</td><td>Passed; <code>check_candidate</code> accepts the RPM</td><td>Passed</td></tr>
+</tbody>
+</table>
+<p>The Windows failure is <code>pnpm install fails when the prepare svelte-kit sync fails</code>, which open
+#244 owns. The skipped Fedora test needs PowerShell. On Windows the helper tests are skipped, since they
+need Linux or <code>rpmbuild</code>.</p>
+<p>The new test was checked against two deliberate mistakes at <code>8f0a290</code>. Without
+<code>--nosignature</code> it failed with "no signature". With <code>--nodigest</code> added it failed because
+the damaged package was accepted.</p>
+
+<h2>Review</h2>
+<table>
+<thead><tr><th>Head</th><th>Scope</th><th>Result</th></tr></thead>
+<tbody>
+<tr><td><code>01a2463</code></td><td>Whole branch, by Sol</td><td>CLEAN</td></tr>
+<tr><td><code>8f0a290</code></td><td>Delta, by Sol</td><td>CLEAN</td></tr>
+<tr><td><code>8f0a290</code></td><td>Whole branch, by Sol</td><td>One P2, no code defect: the real helper install,
+the Gate 3 run and the check of the published RPM were still open. This report records all three.</td></tr>
+<tr><td><code>3ef874d</code></td><td>Timing and failure passes, by Claude Sonnet</td><td>CLEAN</td></tr>
+</tbody>
+</table>
+<p>The review of the head that carries this report is recorded in the pull request's
+<code>Final review</code> line, since a report cannot name its own commit.</p>
+
+<h2>What went wrong</h2>
+<ul>
+<li><strong>The new test first failed on the Fedora laptop.</strong> It created its scratch database with
+<code>rpmdb --initdb</code>, which SELinux on a Fedora desktop denies in ordinary directories. Kiro's sandbox
+could not show that. rpm creates the database itself on first use, in 6.0.2 and 6.1.0, so
+<code>8f0a290</code> removed the step.</li>
+<li><strong>The Edge test driver was out of date.</strong> The harness's driver on Windows was version 156
+and the installed WebView2 is 159. The matching driver was put at the harness path before the run, and the
+old one was kept beside it. No repository file changed.</li>
+</ul>
+
+<h2>Limits</h2>
+<ul>
+<li><strong>A package's digests are no protection against a deliberate change.</strong> Whoever builds a
+package can make its digests match. The helper relies on <code>check_candidate</code> for that, as it did on
+Fedora 44.</li>
+<li><strong>The installed helper is a copy.</strong> Any later change to the script needs the setup command
+run again on the test laptop.</li>
+<li><strong>Gates 1 and 2 were not run on Fedora 45.</strong> They share the release check that passed here.</li>
+<li><strong>The harness's usual substitutions apply.</strong> It bypasses the native save dialog for the
+diagnostics export and attaches files through the editor's file input.</li>
+</ul>
+</main>
+</html>

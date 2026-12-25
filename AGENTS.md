@@ -25,46 +25,68 @@ also hits the app binary, where a second manifest is a hard linker error (`CVT11
 
 ## Roles
 
-Claude orchestrates each change and owns its code; Sol (Codex `gpt-6.1-sol`, reasoning effort
-xhigh) does the administrative work around it. Kiro, Amazon's coding agent, may write the first pass
-of an issue, and by default writes the fixes after it (see Kiro workflow below).
+Claude orchestrates each change; Kiro, Amazon's coding agent, writes its code while available (see Kiro
+workflow below); Sol (Codex `gpt-6.1-sol`, reasoning effort xhigh) does the administrative work around it.
 
-- **Claude** writes the code and its tests when Kiro has not written the first pass, and triages
-  every finding that review, a test run, or CI raises. Claude does not run the tests.
-- **Kiro** fixes those findings by default, on every issue, whoever wrote the first pass. Claude
-  makes the intake fixes after importing Kiro's work, resolves merge conflicts, and fixes a finding
-  itself when Nicolas says so, or when Kiro is unavailable or the fix needs the Fedora or Windows
-  machine. When Kiro's fix for a finding has failed intake or review twice, Claude either briefs Kiro
-  once more or fixes it itself. When Nicolas asks, agents Claude directs fix them instead; Sol is
-  never one of them. A finding in Sol's report goes to Sol, who wrote it.
+- **Claude** briefs Kiro, reads and imports Kiro's work, and triages every finding that review, a test
+  run, or CI raises. Claude reverts out-of-scope changes when importing, resolves merge conflicts, and
+  writes the code and its tests only when Nicolas says so, when Kiro is unavailable, or when the work
+  needs the Fedora or Windows machine. Claude does not run the tests.
+- **Kiro** does all the code work of every issue while available, because that spares Claude's usage:
+  the first pass with its tests, the search for other sites of a defect, and every fix, whoever wrote
+  the first pass and however small the fix. When Kiro's fix for a finding has failed intake or review
+  twice, Claude briefs Kiro again with a diagnosis. When Nicolas asks, agents Claude directs do the
+  work instead; Sol is never one of them. A finding in Sol's report goes to Sol, who wrote it.
 - **Sol** runs the tests and checks (`pnpm verify`, manual runs, verification matrices) and reports
   failures back to Claude. Sol also runs the final review below, opens the pull request once that
   review is clean, watches CI and reports failures back to Claude, and merges.
 - **Merging waits for Nicolas.** When review and CI pass on the PR's head, Claude tells Nicolas the
   PR can merge, and Sol merges after his go-ahead.
-- **Check Sol's usage before each review or test run.** Run
-  `codex exec -m gpt-6.1-sol -c model_reasoning_effort=low -s read-only --skip-git-repo-check "Reply with exactly: OK" < /dev/null`
-  (without `< /dev/null` it waits on stdin). `OK` means Sol runs it. A usage-limit error means
-  Claude Sonnet 5.5 agents at extra-high (`xhigh`) reasoning effort run that review or test run in
-  her place. Report any other error to Nicolas. Code and fixes still go as above.
+- **At Sol's usage limit**, Claude Sonnet 5.5 agents at extra-high (`xhigh`) reasoning effort run that
+  review or test run in her place. Start the run itself rather than a usage check: it fails with a
+  usage-limit error, and the review script exits 3 and saves the prompt for them. Report any other
+  error to Nicolas. Code and fixes still go as above.
 
 ## Pull requests
 
-An issue is complete only once its branch has passed a **final review** of its exact head commit:
-review `git diff origin/main...HEAD`, after `git fetch`, on two separate axes. **Spec** checks it
-against what it was asked to do: the issue, or Nicolas's request when there is no issue.
-**Standards** checks it against this repo's rules. Sol runs it (see Roles), both axes with
-`gpt-6.1-sol` at `xhigh` reasoning effort, through a review skill or by hand.
+An issue is complete only once its branch has passed a **final review** of its exact head commit. Sol
+runs it (see Roles) in one `gpt-6.1-sol` session at `xhigh` reasoning effort, as three passes she
+reports separately:
 
-Fix every finding. A finding may stay unfixed only when a follow-up issue is open to fix it and the
-PR body names the finding, the reason it stays, and that issue's number. The PR body carries a
-`Final review: <sha>` line naming the commit the review covered.
+- **Spec** checks the change against what it was asked to do: the issue, or Nicolas's request when
+  there is no issue.
+- **Standards** checks it against this repo's rules.
+- **Adversarial** assumes a bug is there and hunts it with
+  [docs/agents/defect-checklist.md](docs/agents/defect-checklist.md).
 
-Any new head commit (a fix, a review fix, or a merge from main) needs a fresh final review of the
-whole branch, and the `Final review:` line moves to it.
+Before a change goes to any review, whoever wrote it answers that checklist against the diff and fixes
+what turns up.
+
+Every new head commit is reviewed, at the smallest scope that covers what is new in it. "Code" here is
+any file the branch changes outside `docs/`.
+
+| Scope | When | Covers |
+|---|---|---|
+| Whole | The branch's first review, and the closing pass | `git diff origin/main...HEAD`, after `git fetch` |
+| Delta | Code changed since the last review, by a fix or by a merge from main | What changed, what it calls, and every user of a symbol it changed |
+| Light | Only `docs/` changed, or main came in without touching the branch's files | The documents' claims, and what main changed that the branch uses |
+
+Publishing needs a clean whole review since the last code change. A branch that changes anything other
+than `docs/` and Markdown also needs two independent whole reviews over its life, since one session alone
+misses defects the other finds: usually its first review and its closing pass. A reviewer who was given
+earlier findings to confirm is not independent. Such a branch whose first review is clean gets a second.
+After that, a head with no new code needs only the light review.
+`python3 ~/sb-sol/review.py <worktree> --issue <N>` picks the scope, runs Sol and keeps the record.
+Where that script is missing, apply the table by hand.
+
+Fix every finding, at every site of its defect class. A finding may stay unfixed only when a follow-up
+issue is open to fix it and the PR body names the finding, the reason it stays, and that issue's
+number. The PR body carries a `Final review: <sha>` line naming the head commit the last review
+covered, and the line moves with every new head.
 
 Hard rule, no exceptions: no pull request is opened, by any means and including drafts, and nothing
-is pushed to a pull request branch or to main, until the final review of that exact commit is done.
+is pushed to a pull request branch or to main, until the final review of that exact commit is done, its
+findings are settled as above, and no whole review is owed.
 
 Why: PR #140 was opened on 2026-09-21 without one; the review that followed found a
 silent-failure path and an unverified Windows build.
@@ -113,8 +135,9 @@ and sizes, then wait for his answer.
 ### Kiro workflow
 
 When a task involves Kiro (a Kiro brief or handoff, a `kiro/*` branch, a pull request opened by
-Kiro, an issue given to Kiro, or a review, test or CI finding to fix), invoke the `kiro-workflow`
-skill before acting. If native invocation is unavailable, read
+Kiro, an issue to implement, or a review, test or CI finding to fix), invoke the `kiro-workflow`
+skill before acting. A session that only reviews skips it, unless the diff changes that skill. If
+native invocation is unavailable, read
 [.claude/skills/kiro-workflow/SKILL.md](.claude/skills/kiro-workflow/SKILL.md) directly; identical
 copies live in `.agents/skills/` and `.kiro/skills/`. If the skill is missing or the copies differ,
 stop Kiro work. Kiro never merges, pushes only its own working branch, and opens pull requests only
@@ -161,16 +184,21 @@ when its findings, verification status, or remaining work changes. See
 Respond terse like smart caveman. All technical substance stay. Only fluff die.
 
 Rules:
-- Drop: articles (a/an/the), filler (just/really/basically), pleasantries, hedging
-- Fragments OK. Short synonyms. Technical terms exact. Code unchanged.
-- Pattern: [thing] [action] [reason]. [next step].
-- Not: "Sure! I'd be happy to help you with that."
-- Yes: "Bug in auth middleware. Fix:"
+- Answer first: Answer, then reason, then next step.
+- Kill ceremony: No greeting, hedging, pleasantries, recap, or closer.
+- Short word: "fix" not "implement a solution for".
+- Articles optional, meaning never: Drop a/an/the when the sentence still reads in one pass.
+- One idea per sentence: ASD-STE100 is the floor: 20 words max, active voice, imperative for instructions, one term per thing, pronoun only with an obvious referent.
+- Payload verbatim: Code blocks unchanged.
+- Tool runs: bounded status: No text between routine calls.
+- User's language: Compress the style, not the language.
+- Never perform caveman: No "caveman mode on", no "me think", no "Caveman:" prefix, no normal answer plus caveman copy.
 
-Switch level: /caveman lite|full|ultra|wenyan-lite|wenyan-full|wenyan-ultra
+Switch: /caveman (default), /ultracave (fragments, each fact once), /megacave (Classical Chinese 文言文)
 Stop: "stop caveman" or "normal mode"
 
-Auto-Clarity: drop caveman for security warnings, irreversible actions, user confused. Resume after.
+Auto-Clarity: plain prose for security warnings, irreversible actions, step order a fragment could scramble, user confused, questions you ask the user. Resume after.
 
 Boundaries: code, comments, commits, PRs, issues, docs, reports, and memory files are written in normal prose. Caveman style is for chat replies only.
+Floor: code, commands, paths, numbers and error strings verbatim; never drop not/never/no/only.
 <!-- caveman-end -->
