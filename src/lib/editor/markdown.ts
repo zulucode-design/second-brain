@@ -26,8 +26,8 @@ export function createEditorParser(
 
 /**
  * The options the editor initialises Mermaid with: strict security, no rendering on load, and the
- * app's light or dark theme. The rest keeps the Mermaid 11.17.2 defaults that Mermaid 12 changed for
- * diagram types 11.17.2 already drew, so an existing diagram keeps its layout, look and label width.
+ * app's light or dark theme. The rest restores, for the diagram types Mermaid 11.17.2 already drew,
+ * its values for the look, layout and label-width defaults that Mermaid 12 changed.
  * - `look` and `theme` sit at the top level, where they win over the per-diagram `neo` look and
  *   `redux-color` theme Mermaid 12 added.
  * - `layout` is set per diagram type, for the types whose default moved to ELK. A top-level value

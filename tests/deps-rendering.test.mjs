@@ -179,9 +179,9 @@ async function resolvedAtParse(mermaid, text) {
   }
 }
 
-// Each diagram type Mermaid 11.17.2 drew with a layout or look Mermaid 12 changed: its config section,
-// a text Node can parse without a DOM, and the layout its renderer is given. Sequence and Venn
-// diagrams changed only their look; their renderers read no layout.
+// The diagram types Mermaid 11.17.2 drew whose look or layout a Mermaid 12 default, or a top-level
+// layout option, would change: the type, its config section, a text Node can parse without a DOM,
+// and the layout its renderer is given. Sequence and Venn renderers read no layout.
 const DIAGRAMS = [
   ['flowchart-v2', 'flowchart', 'flowchart TD\n  a --> b', 'dagre'],
   // 11.17.2 registered no ELK layout, so it drew flowchart-elk with dagre.
@@ -223,7 +223,8 @@ test('Mermaid resolves the Mermaid 11 label widths', async () => {
   const mermaid = (await import('mermaid')).default;
   mermaid.initialize(mermaidOptions(false));
 
-  // Every diagram's shapes wrap a label with no width of its own at the flowchart width.
+  // The shared node shapes wrap a label that has no width of its own at flowchart.wrappingWidth,
+  // whatever the diagram type.
   for (const [type, , text] of DIAGRAMS) {
     const { config } = await resolvedAtParse(mermaid, text);
     assert.equal(config.flowchart.wrappingWidth, 200, `${type} flowchart.wrappingWidth`);
@@ -255,7 +256,9 @@ test("a diagram's front matter and init directive still override the editor's Me
   assert.equal(front.config.layout, 'elk');
   assert.equal(front.config.theme, 'forest');
   assert.equal(front.config.flowchart.wrappingWidth, 120);
-  for (const node of front.data.nodes) assert.equal(node.minWidth, 120);
+  const nodes = front.data.nodes.filter((node) => !node.isGroup);
+  assert.ok(nodes.length > 0);
+  for (const node of nodes) assert.equal(node.minWidth, 120);
 
   const directive = await resolvedAtParse(
     mermaid,
