@@ -18,8 +18,8 @@ written by the released alpha opens and is kept, the same queries find the same 
 within budget on both machines. If someone goes back to v0.1.0-alpha.1, that release cannot read the
 new index and rebuilds it from the notes on its own.</p>
 <p>Tests, packages and Gate 3 passed on the candidate <code>7bb3f88</code>. The installed upgrade and speed checks
-ran on <code>f6cf91f</code>, which has the same source and the same tantivy packages; a lockfile correction
-separates the two (see Provenance). Gate 3 failed twice on a harness fault (#265) and has passed twice since that
+ran on <code>f6cf91f</code>, which has the same app source; a lockfile correction separates the two (see Installed
+checks for what it changes). Gate 3 failed twice on a harness fault (#265) and has passed twice since that
 was fixed. The only failing test is the Windows one owned by #244.</p>
 
 <h2>Candidate and provenance</h2>
@@ -35,8 +35,8 @@ add only this report, two Gate 3 traces and a merge of main, which brought #265'
 <code>Cargo.lock</code> only. <code>src-tauri/src/search/mod.rs</code> and the fixture are identical to
 <code>d3576b2</code>.</li>
 <li>That merge (<code>f6cf91f</code>) had a lockfile mistake: pinning tantivy's new crates made cargo resolve the
-graph again, and 15 unrelated packages moved to older <code>windows-sys</code>, <code>getrandom</code> and
-<code>syn</code> versions. The first review found it, and Claude gave them main's versions back in
+graph again, and 15 packages this update does not need to change moved to older <code>windows-sys</code>,
+<code>getrandom</code> and <code>syn</code> versions. The first review found it, and Claude gave them main's versions back in
 <code>7bb3f88</code>. The lockfile is now main's plus tantivy 0.27.0 and its new dependencies, held at the
 versions already locked on this branch. The packages added and removed did not change, and no other package
 resolves to a different version than on main.</li>
@@ -134,10 +134,18 @@ Rust suite and the packages were not repeated.</p>
 </table>
 
 <h2>Installed checks</h2>
-<p>These ran on the <code>f6cf91f</code> packages and were not repeated on <code>7bb3f88</code>. The app source,
-tantivy and every crate version tantivy uses are the same in both; what differs is which <code>windows-sys</code>,
-<code>getrandom</code> and <code>syn</code> versions 15 other packages use, and those are now main's again. Gate 3 on
-<code>7bb3f88</code> covers indexing, editing, restarting and keyword search on both machines.</p>
+<p>These ran on the <code>f6cf91f</code> packages and were not repeated on <code>7bb3f88</code>. The app source and
+the tantivy packages themselves are the same in both. Three of the 15 corrected packages are below tantivy, though:
+<code>tempfile</code>, which it uses to write index files, and <code>rustix</code> and <code>errno</code> under that.
+<code>tempfile</code> now uses <code>getrandom</code> 0.4.3 instead of 0.3.4, and on Windows <code>windows-sys</code>
+0.61.2 instead of 0.52.0, as on main. What covers that change on <code>7bb3f88</code>, on both machines:</p>
+<ul>
+<li>the Rust tests that open the index written by tantivy 0.22.1 and keep it, follow the vault across a restart, and
+rebuild an index that cannot be opened;</li>
+<li>Gate 3 on the installed packages: indexing, editing, restarting and keyword search.</li>
+</ul>
+<p>The comparison with the old release on 10,000 notes, the way back to it and the speed figures stand on
+<code>f6cf91f</code> alone.</p>
 <p>Real installs on both machines, first v0.1.0-alpha.1 and then the candidate, on a vault of 10,000
 generated notes plus a few with rare words (10,005 notes on Fedora, 10,006 on Windows). Queries covered whole words,
 prefixes, one-letter typos, two words, a title, a tag, CJK, no match, and results past the limit of 20.</p>
@@ -196,7 +204,10 @@ traces of all four runs are in <code>evidence/</code>.</p>
 <tbody>
 <tr><td>Older process</td><td><code>d3576b2</code>, separate Spec and Standards sessions</td><td>Sol</td><td>Clean</td><td>None</td></tr>
 <tr><td>1</td><td><code>d428633</code>, whole branch</td><td>Claude Sonnet, <code>xhigh</code></td><td>Two P2: the lockfile moved 15
-unrelated packages, and this report said it had not.</td><td>Claude: <code>7bb3f88</code> and this report</td></tr>
+packages the update does not need to change, and this report said it had not.</td><td>Claude: <code>7bb3f88</code> and this report</td></tr>
+<tr><td>2</td><td><code>cdbbd6a</code>, the changes since round 1, then the whole branch</td><td>Sol, <code>xhigh</code></td><td>One P2:
+this report said nothing tantivy uses had changed between the two builds, but <code>tempfile</code> had. No code
+finding.</td><td>Claude: this report</td></tr>
 </tbody>
 </table>
 <p>The older round does not count towards the two whole reviews the current rule asks for. The final review covers
