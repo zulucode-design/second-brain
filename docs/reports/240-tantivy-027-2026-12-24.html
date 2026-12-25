@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Issue 240: tantivy 0.27 verification</title>
+<style>
+body { max-width: 68rem; margin: 2rem auto; padding: 0 1rem; font: 16px/1.55 system-ui, sans-serif; color: #20252b; }
+table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
+th, td { border: 1px solid #cbd2d9; padding: .55rem; text-align: left; vertical-align: top; }
+th { background: #edf1f5; }
+code { overflow-wrap: anywhere; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<main>
+<h1>Issue 240: tantivy 0.27 verification</h1>
+<p>2026-12-24. The branch moves the keyword search engine from tantivy 0.22.1 to 0.27.0. An index
+written by the released alpha opens and is kept, the same queries find the same notes, and speed stays
+within budget on both machines. If someone goes back to v0.1.0-alpha.1, that release cannot read the
+new index and rebuilds it from the notes on its own.</p>
+<p>Tests, packages and Gate 3 passed on the candidate <code>7bb3f88</code>. The installed upgrade and speed checks
+ran on <code>f6cf91f</code>, which has the same app source; a lockfile correction separates the two (see Installed
+checks for what it changes). Gate 3 failed twice on a harness fault (#265) and has passed twice since that
+was fixed. The only failing test is the Windows one owned by #244.</p>
+
+<h2>Candidate and provenance</h2>
+<ul>
+<li>Candidate: <code>7bb3f8850916aa79b7aaf797e6f971d10e2b1e62</code> on <code>fix/240-tantivy</code>. Later commits
+add only this report, two Gate 3 traces and a merge of main, which brought #265's harness fix and an
+<code>AGENTS.md</code> edit and no app source.</li>
+<li>Kiro wrote the code in three commits, imported with <code>cherry-pick -x</code>: <code>8abd4af</code>
+(collector), <code>df96847</code> (index fixture) and <code>7eb1e9f</code> (tests).</li>
+<li>Sol applied the prescribed manifest change (<code>d0519e2</code>) and regenerated the lockfile
+(<code>d3576b2</code>) at intake, while orchestrating in Claude's place.</li>
+<li>Claude merged main <code>43fb638</code>. The conflicts were in <code>Cargo.toml</code> and
+<code>Cargo.lock</code> only. <code>src-tauri/src/search/mod.rs</code> and the fixture are identical to
+<code>d3576b2</code>.</li>
+<li>That merge (<code>f6cf91f</code>) had a lockfile mistake: pinning tantivy's new crates made cargo resolve the
+graph again, and 15 packages this update does not need to change moved to older <code>windows-sys</code>,
+<code>getrandom</code> and <code>syn</code> versions. The first review found it, and Claude gave them main's versions back in
+<code>7bb3f88</code>. The lockfile is now main's plus tantivy 0.27.0 and its new dependencies, held at the
+versions already locked on this branch. The packages added and removed did not change, and no other package
+resolves to a different version than on main.</li>
+<li>For <code>f6cf91f</code>, Sol ran the tests, package builds, installed checks and the first Gate 3 run, and
+Claude Sonnet agents at <code>xhigh</code> ran the next two. For <code>7bb3f88</code>, those agents ran the tests
+and package builds, and Sol ran Gate 3. The agents stood in while Sol was at or near a usage limit.</li>
+</ul>
+
+<h2>What changed</h2>
+<ul>
+<li><strong>Collector</strong> (<code>src-tauri/src/search/mod.rs</code>). In 0.27,
+<code>TopDocs::with_limit(limit)</code> only holds settings, so <code>search</code> now passes
+<code>TopDocs::with_limit(limit).order_by_score()</code>. This is the only change to app behaviour code.</li>
+<li><strong>No migration.</strong> <code>INDEX_SCHEMA_VERSION</code> stays
+<code>3-reconciliation-fingerprint</code>. Schema, tokenizer, query and fingerprint are not in the diff.</li>
+<li><strong>Fixture</strong> (<code>src-tauri/test-fixtures/deps-tantivy027/</code>). An index written by
+tantivy 0.22.1 through the app's own <code>SearchIndex::new</code> at <code>17d98d0</code>, compiled in a
+scratch crate outside the repository. It holds four synthetic notes in two segments, one with a delete
+file from an edit.</li>
+<li><strong>Dependencies.</strong> tantivy <code>0.22</code> to <code>0.27</code> with default features, as
+before. 0.27 makes stemming and zstd column compression
+separate features and has both on by default (<code>stemmer</code>, <code>columnar-zstd-compression</code>).
+The app had a stemmer and zstd through 0.22 as well; the stemmer crate is now <code>frostem</code> in place
+of <code>rust-stemmers</code>. Against main the lockfile gains 33 package versions and drops 30. Eleven of
+the packages are new to it: bon, bon-macros, datasketches, frostem, inventory, ordered-float, prettyplease,
+serde-tuple-vec-map, typetag, typetag-impl and unwrap-infallible. None declares a minimum Rust above 1.90.
+No direct dependency is added.</li>
+</ul>
+
+<h2>Acceptance criteria</h2>
+<table>
+<thead><tr><th>Criterion</th><th>Evidence</th></tr></thead>
+<tbody>
+<tr><td>1. Collector, limit, best first</td><td>Ranking and limit tests. Installed: capped queries returned
+20 results with the same scores as the old release.</td></tr>
+<tr><td>2. Same queries</td><td>The query code is not in the diff. Prefix, typo, field and CJK tests.
+Installed: 13 queries on Fedora and 16 on Windows matched the old release.</td></tr>
+<tr><td>3. Same schema and tokenizer</td><td>Not in the diff.</td></tr>
+<tr><td>4. No forced rebuild</td><td>The two fixture tests. Installed: the version marker and all 18 old
+segment files were still there right after the candidate opened the old release's index, on both
+machines.</td></tr>
+<tr><td>5. Rust 1.90</td><td>All builds and tests used 1.90.0.</td></tr>
+<tr><td>6. Tests</td><td>Eight added, none ignored, each run on both machines (below).</td></tr>
+<tr><td>7. Fixture</td><td>Present, without lock files. Built as described above.</td></tr>
+<tr><td>8. Existing tests stay green</td><td>No existing test was edited; the full suites pass.</td></tr>
+</tbody>
+</table>
+
+<h2>Automated verification</h2>
+<p>At <code>7bb3f88</code>; every count equals the run at <code>f6cf91f</code>. Fedora 45 with Node 26.15.1, Windows 11 with Node 24.19.0; Rust 1.90.0 and pnpm 11.22.0 on both. The
+issue names Fedora 44; that machine now runs Fedora 45.</p>
+<table>
+<thead><tr><th>Check</th><th>Fedora</th><th>Windows</th></tr></thead>
+<tbody>
+<tr><td><code>pnpm check</code></td><td>0 errors, 0 warnings</td><td>0 errors, 0 warnings</td></tr>
+<tr><td><code>pnpm test</code></td><td>334 tests: 333 passed, 1 skipped</td><td>334 tests: 327 passed, 1 failed (#244), 6 skipped</td></tr>
+<tr><td><code>pnpm test:rust</code></td><td>799 passed, 10 ignored</td><td>768 passed, 9 ignored</td></tr>
+<tr><td><code>pnpm test:rust search::</code></td><td>128 passed, 2 ignored</td><td>122 passed, 2 ignored</td></tr>
+<tr><td>rustfmt, Clippy, <code>pnpm build</code></td><td>Passed, in a complete <code>pnpm verify</code></td><td>Not run separately; the package build passed</td></tr>
+</tbody>
+</table>
+<p>The Windows failure is <code>pnpm install fails when the prepare svelte-kit sync fails</code>. The ignored
+tests were ignored before this branch. The <code>search::</code> filter also selects
+<code>semantic_search::</code>.</p>
+<table>
+<thead><tr><th>Added test</th><th>Fedora full / focused</th><th>Windows full / focused</th></tr></thead>
+<tbody>
+<tr><td><code>search::tests::keyword_results_come_back_best_match_first</code></td><td>Pass / pass</td><td>Pass / pass</td></tr>
+<tr><td><code>search::tests::keyword_search_returns_at_most_limit_results_best_first</code></td><td>Pass / pass</td><td>Pass / pass</td></tr>
+<tr><td><code>search::tests::a_word_in_any_one_field_finds_its_note</code></td><td>Pass / pass</td><td>Pass / pass</td></tr>
+<tr><td><code>search::tests::a_prefix_or_a_one_letter_typo_finds_the_note</code></td><td>Pass / pass</td><td>Pass / pass</td></tr>
+<tr><td><code>search::tests::cjk_runs_are_found_by_a_pair_or_a_single_character</code></td><td>Pass / pass</td><td>Pass / pass</td></tr>
+<tr><td><code>search::tests::an_index_written_by_tantivy_0_22_is_opened_and_kept</code></td><td>Pass / pass</td><td>Pass / pass</td></tr>
+<tr><td><code>search::tests::a_tantivy_0_22_index_follows_the_vault_across_a_restart</code></td><td>Pass / pass</td><td>Pass / pass</td></tr>
+<tr><td><code>search::tests::an_index_that_cannot_be_opened_is_recreated_and_filled_by_reconcile</code></td><td>Pass / pass</td><td>Pass / pass</td></tr>
+</tbody>
+</table>
+
+<p>Main <code>c7e02b6</code> was merged afterwards in <code>acec788</code>. It brought harness scripts, their tests and
+docs, and no app source, manifest or lockfile change. On that merge <code>pnpm check</code> is clean on both machines, and
+<code>pnpm test</code> passed 346 of 347 tests on Fedora (1 skipped) and 340 on Windows (1 failed, #244; 6 skipped). The
+Rust suite and the packages were not repeated.</p>
+
+<h2>Packages</h2>
+<table>
+<thead><tr><th>Package</th><th>Bytes</th><th>SHA-256</th><th>Embedded commit</th></tr></thead>
+<tbody>
+<tr><td>Candidate RPM</td><td>31,793,543</td><td><code>308b49bac24a584beb631877e106b006d5632cd0fc74eafce9e4e95698fc32bc</code></td><td><code>7bb3f88</code></td></tr>
+<tr><td>Candidate NSIS</td><td>20,846,280</td><td><code>5c94464954150af06450035a7c34500b9e8e9e20e7e08f1af35313100dab21f2</code></td><td><code>7bb3f88</code></td></tr>
+<tr><td>Earlier RPM</td><td>31,796,638</td><td><code>6aac36ae4beeab70b7f1193f83f6221682b21b6f7994907c561f57317de6cd15</code></td><td><code>f6cf91f</code></td></tr>
+<tr><td>Earlier NSIS</td><td>20,843,643</td><td><code>221f366651ea5f52ab536544d2998b4d61f25de1e9185237d466ad464c084537</code></td><td><code>f6cf91f</code></td></tr>
+<tr><td>v0.1.0-alpha.1 RPM</td><td>30,027,694</td><td><code>7a4913a50b4b0b209e6c462281c88e50a2dcd1a57c04fb9be843e16a807f8726</code></td><td><code>a5c3670</code></td></tr>
+<tr><td>v0.1.0-alpha.1 NSIS</td><td>20,266,191</td><td><code>51d58292b38aaa967bae39f35ef780a5fd0eb1bd1df1d1af6b59487d42b47163</code></td><td><code>a5c3670</code></td></tr>
+</tbody>
+</table>
+
+<h2>Installed checks</h2>
+<p>These ran on the <code>f6cf91f</code> packages and were not repeated on <code>7bb3f88</code>. The app source and
+the tantivy packages themselves are the same in both. Three of the 15 corrected packages are below tantivy, though:
+<code>tempfile</code>, which it uses to write index files, and <code>rustix</code> and <code>errno</code> under that.
+<code>tempfile</code> now uses <code>getrandom</code> 0.4.3 instead of 0.3.4, and on Windows <code>windows-sys</code>
+0.61.2 instead of 0.52.0, as on main. What covers that change on <code>7bb3f88</code>, on both machines:</p>
+<ul>
+<li>the Rust tests that open the index written by tantivy 0.22.1 and keep it, follow the vault across a restart, and
+rebuild an index that cannot be opened;</li>
+<li>Gate 3 on the installed packages: indexing, editing, restarting and keyword search.</li>
+</ul>
+<p>The comparison with the old release on 10,000 notes, the way back to it and the speed figures stand on
+<code>f6cf91f</code> alone.</p>
+<p>Real installs on both machines, first v0.1.0-alpha.1 and then the candidate, on a vault of 10,000
+generated notes plus a few with rare words (10,005 notes on Fedora, 10,006 on Windows). Queries covered whole words,
+prefixes, one-letter typos, two words, a title, a tag, CJK, no match, and results past the limit of 20.</p>
+<table>
+<thead><tr><th>Check</th><th>Fedora 45</th><th>Windows 11</th></tr></thead>
+<tbody>
+<tr><td>Old index opened and kept</td><td>Pass, 18 of 18 segment files kept</td><td>Pass, 18 of 18 segment files kept</td></tr>
+<tr><td>Same results as the old release</td><td>Pass, 13 of 13 queries</td><td>Pass, 16 of 16 queries</td></tr>
+<tr><td>Edit, restart, search</td><td>New text found, removed text gone</td><td>New text found, removed text gone</td></tr>
+<tr><td>No "Index reconciliation failed" line</td><td>Pass</td><td>Pass</td></tr>
+<tr><td>Damaged <code>meta.json</code></td><td>Opens with no repair issue; rebuilt; search works</td><td>Opens with no repair issue; rebuilt; search works</td></tr>
+<tr><td>Back to v0.1.0-alpha.1</td><td>Rebuilds the index; search works</td><td>Rebuilds the index; search works</td></tr>
+<tr><td>Notes on disk</td><td>Only the edited note changed</td><td>Only the edited note changed</td></tr>
+</tbody>
+</table>
+<p>On the way back, the old release logs <code>IncompatibleIndex(Library version: 6, index version: 7
+&hellip;)</code> and then falls back to a full rebuild, as the issue predicted. No note is touched.</p>
+
+<h3>Speed</h3>
+<table>
+<thead><tr><th>Machine and build</th><th>Startup median / max, 5 runs</th><th>Keyword search median / p95</th></tr></thead>
+<tbody>
+<tr><td>Fedora, v0.1.0-alpha.1</td><td>1291 / 1312 ms</td><td>14 / 31 ms (39 samples)</td></tr>
+<tr><td>Fedora, candidate</td><td>1320 / 1451 ms</td><td>17 / 32 ms (39 samples)</td></tr>
+<tr><td>Windows, v0.1.0-alpha.1</td><td>2745 / 3023 ms</td><td>4.9 / 10.6 ms (46 samples)</td></tr>
+<tr><td>Windows, candidate</td><td>2759 / 2787 ms</td><td>4.8 / 6.0 ms (64 samples)</td></tr>
+</tbody>
+</table>
+<p>The startup budget is a median of 3000 ms and a maximum of 5000 ms, and both candidates meet it. On
+Windows the median is close to the budget on the old release too. There is no keyword search budget. Five
+startup runs per build are too few to call the small differences real.</p>
+
+<h2>Gate 3</h2>
+<table>
+<thead><tr><th>Run</th><th>Packages</th><th>Harness</th><th>Fedora</th><th>Windows</th></tr></thead>
+<tbody>
+<tr><td><code>20261225T044424Z</code></td><td><code>f6cf91f</code></td><td>This branch's</td><td>23 of 23</td><td>Stopped after 17 of 24: "New Note" not displayed after a relaunch</td></tr>
+<tr><td><code>20261225T045559Z</code></td><td><code>f6cf91f</code></td><td>This branch's</td><td>23 of 23</td><td>Stopped after 21 of 24: <code>.error</code> not displayed after the config was damaged</td></tr>
+<tr><td><code>20261225T054459Z</code></td><td><code>f6cf91f</code></td><td>With the first #265 fix</td><td>23 of 23</td><td>24 of 24</td></tr>
+<tr><td><code>20261225T153829Z</code></td><td><code>7bb3f88</code></td><td>With the final #265 fix</td><td>23 of 23</td><td>24 of 24</td></tr>
+</tbody>
+</table>
+<p>The failures came from the harness: on Windows a WebDriver session can
+start on the app's hidden quick-capture window, where main-window elements never show. In 20 launches of
+<code>f6cf91f</code> 7 started there, and all 7 showed "New Note" once switched to the main window. The same message stopped run
+<code>20260929T030248Z</code> on an older build. Neither failed run recorded its window, so for those two runs
+the cause is an inference. #265 fixed the harness and holds its measurements.</p>
+<p>The last run used a temporary, unpublished merge (<code>d4014a5</code>) of <code>7bb3f88</code> and the #265 code
+head <code>c890e5f</code>. Its app sources equal the candidate's, and its scripts equal those on this branch now
+that main is merged in. It covers keyword search with the embedding server running and with it unreachable. The
+traces of all four runs are in <code>evidence/</code>.</p>
+
+<h2>Review</h2>
+<table>
+<thead><tr><th>Round</th><th>Head and scope</th><th>Reviewer</th><th>Result</th><th>Fixes</th></tr></thead>
+<tbody>
+<tr><td>Older process</td><td><code>d3576b2</code>, separate Spec and Standards sessions</td><td>Sol</td><td>Clean</td><td>None</td></tr>
+<tr><td>1</td><td><code>d428633</code>, whole branch</td><td>Claude Sonnet, <code>xhigh</code></td><td>Two P2: the lockfile moved 15
+packages the update does not need to change, and this report said it had not.</td><td>Claude: <code>7bb3f88</code> and this report</td></tr>
+<tr><td>2</td><td><code>cdbbd6a</code>, the changes since round 1, then the whole branch</td><td>Sol, <code>xhigh</code></td><td>One P2:
+this report said nothing tantivy uses had changed between the two builds, but <code>tempfile</code> had. No code
+finding.</td><td>Claude: this report</td></tr>
+</tbody>
+</table>
+<p>The older round does not count towards the two whole reviews the current rule asks for. The final review covers
+the head that carries this report and is recorded in the pull request.</p>
+
+<h2>Deviations</h2>
+<ul>
+<li>The first Windows startup measurement had no note open in the editor, which
+<code>perf-summary.mjs</code> does not accept. Both builds were measured again with a restored, editable
+note; the table holds those numbers.</li>
+<li>The installed-check scripts needed several attempts: two on Fedora before the complete run, and five
+on Windows. The recorded causes were in the scripts (fixture notes without a category, wrong selectors,
+too short a wait for the first indexing, reading locked index files). None was an app failure.</li>
+<li>The Windows search latency samples of the old release come from an earlier attempt in the same idle
+session.</li>
+</ul>
+</main>
+</html>

@@ -14,6 +14,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { switchToMainWindow } from './alpha-walkthrough.mjs';
 import { generate, QUESTIONS } from './ask-fixture.mjs';
 
 const APP_IDENTIFIER = 'io.github.zulucodedesign.SecondBrain';
@@ -145,6 +146,33 @@ async function ask(browser, question) {
   })) };
 }
 
+async function connectDriver(options) {
+  const { remote } = await import('webdriverio');
+  return remote(options);
+}
+
+/**
+ * Opens a session on the app under tauri-driver and leaves it on the main window, resized, with
+ * the app ready. A session whose opening fails is deleted, as before. `connect` is replaced only
+ * in tests.
+ */
+export async function openApp(application, connect = connectDriver) {
+  const browser = await connect({
+    hostname: '127.0.0.1', port: DRIVER_PORT, logLevel: 'warn', connectionRetryCount: 0,
+    capabilities: { 'tauri:options': { application } },
+  });
+  try {
+    // A session can start on the hidden quick-capture window, as seen on Windows (#265).
+    await switchToMainWindow(browser);
+    await browser.setWindowSize(1280, 860);
+    await browser.$('button=New Note').waitForDisplayed({ timeout: 60_000 });
+  } catch (error) {
+    await browser.deleteSession().catch(() => {});
+    throw error;
+  }
+  return browser;
+}
+
 /**
  * Runs `run(browser, session)` against the app at `app`, in a fresh run root whose vault
  * `fill(vault)` writes, with the desktop's Ollama tunnelled in. Everything it starts is stopped
@@ -164,14 +192,8 @@ export async function withApp({ app, model, root, ssh, fill }, run) {
     children.push(driver);
     await waitForPort(DRIVER_PORT, driver, 'tauri-driver');
 
-    const { remote } = await import('webdriverio');
-    const browser = await remote({
-      hostname: '127.0.0.1', port: DRIVER_PORT, logLevel: 'warn', connectionRetryCount: 0,
-      capabilities: { 'tauri:options': { application: resolve(app) } },
-    });
+    const browser = await openApp(resolve(app));
     try {
-      await browser.setWindowSize(1280, 860);
-      await browser.$('button=New Note').waitForDisplayed({ timeout: 60_000 });
       return await run(browser, { vault: paths.vault, tunnel });
     } finally {
       await browser.deleteSession().catch(() => {});
