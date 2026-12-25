@@ -95,6 +95,8 @@ baseline rather than an enforced maximum.
 - **Frontend**: SvelteKit + Svelte 5, Tailwind 4
 - **Editor**: TipTap 3
 - **Full-text search**: Tantivy
+- **HTTPS**: reqwest on rustls, which checks every server certificate against the operating
+  system's certificate list rather than a list built into the app.
 - **Rust MSRV**: 1.90
 
 Tauri was chosen over Electron specifically for its small memory footprint, leaving
