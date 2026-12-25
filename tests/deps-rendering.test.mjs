@@ -129,3 +129,133 @@ test('Editor.svelte loads Mermaid only on demand, in strict mode', () => {
   assert.equal(editorSource.match(/import\(\s*['"]mermaid/g)?.length, 1);
   assert.doesNotMatch(editorSource, /^\s*import\s+(?:[^'"();]*\sfrom\s+)?['"]mermaid(?:\/[^'"]*)?['"]/m);
 });
+
+test('the Mermaid options pin the Mermaid 11 look, layouts and label widths', () => {
+  for (const isDark of [false, true]) {
+    assert.deepEqual(mermaidOptions(isDark), {
+      startOnLoad: false,
+      theme: isDark ? 'dark' : 'default',
+      securityLevel: 'strict',
+      fontFamily: 'inherit',
+      look: 'classic',
+      flowchart: { layout: 'dagre', wrappingWidth: 200, minNodeWidth: 0 },
+      class: { layout: 'dagre' },
+      state: { layout: 'dagre', wrappingWidth: 200, minNodeWidth: 0 },
+      er: { layout: 'dagre' },
+      requirement: { layout: 'dagre' },
+    });
+  }
+});
+
+/**
+ * What Mermaid resolves for `text` at the diagram's own parse step: the config its renderer reads,
+ * with the diagram type's scope set and the diagram's front matter and directives applied, and the
+ * data the diagram's db hands the renderer. Mermaid clears that scope when parse returns, so both
+ * are read from inside the call parse makes to the diagram type's parser.
+ */
+async function resolvedAtParse(mermaid, text) {
+  // getDiagramFromText returns the diagram type's shared parser, the one parse calls below.
+  const { parser } = await mermaid.mermaidAPI.getDiagramFromText(text);
+  const parse = parser.parse;
+  let seen;
+  parser.parse = async function (...args) {
+    const result = await parse.apply(this, args);
+    const db = parser.parser?.yy;
+    seen ??= { config: mermaid.mermaidAPI.getConfig(), data: typeof db?.getData === 'function' ? db.getData() : undefined };
+    return result;
+  };
+  try {
+    const { diagramType } = await mermaid.parse(text);
+    assert.ok(seen, `the parse step for ${diagramType} ran without its parser`);
+    return { diagramType, ...seen };
+  } finally {
+    parser.parse = parse;
+  }
+}
+
+// Each diagram type Mermaid 11.17.2 drew with a layout or look Mermaid 12 changed: its config section,
+// a text Node can parse without a DOM, and the layout its renderer is given. Sequence and Venn
+// diagrams changed only their look; their renderers read no layout.
+const DIAGRAMS = [
+  ['flowchart-v2', 'flowchart', 'flowchart TD\n  a --> b', 'dagre'],
+  // 11.17.2 registered no ELK layout, so it drew flowchart-elk with dagre.
+  ['flowchart-elk', 'flowchart', 'flowchart-elk TD\n  a --> b', 'dagre'],
+  ['swimlane', 'swimlane', 'swimlane-beta LR\n  a --> b', 'swimlane'],
+  ['classDiagram', 'class', 'classDiagram\n  direction LR', 'dagre'],
+  ['stateDiagram', 'state', 'stateDiagram-v2\n  direction LR', 'dagre'],
+  ['er', 'er', 'erDiagram\n  A ||--o{ B : x', 'dagre'],
+  ['requirement', 'requirement', 'requirementDiagram\n  requirement r {\n  id: 1\n  text: t\n  }', 'dagre'],
+  ['mindmap', 'mindmap', 'mindmap\n', 'cose-bilkent'],
+  ['sequence', 'sequence', 'sequenceDiagram\n  A->>B: hi', null],
+  ['venn', 'venn', 'venn-beta\n  set A\n  set B', null],
+];
+
+test('Mermaid resolves the Mermaid 11 look, layout and theme for each diagram type', async () => {
+  const mermaid = (await import('mermaid')).default;
+  for (const isDark of [false, true]) {
+    mermaid.initialize(mermaidOptions(isDark));
+    const theme = isDark ? 'dark' : 'default';
+    for (const [type, section, text, layout] of DIAGRAMS) {
+      const { diagramType, config, data } = await resolvedAtParse(mermaid, text);
+      assert.equal(diagramType, type);
+      assert.equal(config.look, 'classic', `${type} look`);
+      assert.equal(config.theme, theme, `${type} theme`);
+      for (const key of ['look', 'theme']) {
+        if (config[section]?.[key] !== undefined) {
+          assert.equal(config[section][key], config[key], `${type} ${section}.${key}`);
+        }
+      }
+      // The mindmap renderer takes its layout from its db; the others read the config's.
+      if (layout) assert.equal(type === 'mindmap' ? data.config.layout : config.layout, layout, `${type} layout`);
+    }
+  }
+});
+
+test('Mermaid resolves the Mermaid 11 label widths', async () => {
+  const mermaid = (await import('mermaid')).default;
+  mermaid.initialize(mermaidOptions(false));
+
+  // Every diagram's shapes wrap a label with no width of its own at the flowchart width.
+  for (const [type, , text] of DIAGRAMS) {
+    const { config } = await resolvedAtParse(mermaid, text);
+    assert.equal(config.flowchart.wrappingWidth, 200, `${type} flowchart.wrappingWidth`);
+  }
+
+  // Flowchart and swimlane nodes get no minimum width, so a short label keeps a narrow node.
+  for (const text of ['flowchart TD\n  a --> b', 'swimlane-beta LR\n  a --> b']) {
+    const { data } = await resolvedAtParse(mermaid, text);
+    const nodes = data.nodes.filter((node) => !node.isGroup);
+    assert.ok(nodes.length > 0);
+    for (const node of nodes) assert.equal(node.minWidth, 0, `${text.split('\n')[0]} node ${node.id}`);
+  }
+
+  // The state db copies these onto each state; Node cannot parse a named state without a DOM.
+  const { config } = await resolvedAtParse(mermaid, 'stateDiagram-v2\n  direction LR');
+  assert.equal(config.state.wrappingWidth, 200);
+  assert.equal(config.state.minNodeWidth, 0);
+});
+
+test("a diagram's front matter and init directive still override the editor's Mermaid options", async () => {
+  const mermaid = (await import('mermaid')).default;
+  mermaid.initialize(mermaidOptions(false));
+
+  const front = await resolvedAtParse(
+    mermaid,
+    '---\nconfig:\n  look: neo\n  layout: elk\n  theme: forest\n  flowchart:\n    wrappingWidth: 120\n    minNodeWidth: 120\n---\nflowchart TD\n  a --> b',
+  );
+  assert.equal(front.config.look, 'neo');
+  assert.equal(front.config.layout, 'elk');
+  assert.equal(front.config.theme, 'forest');
+  assert.equal(front.config.flowchart.wrappingWidth, 120);
+  for (const node of front.data.nodes) assert.equal(node.minWidth, 120);
+
+  const directive = await resolvedAtParse(
+    mermaid,
+    '%%{init: {"look": "handDrawn", "flowchart": {"layout": "elk"}}}%%\nflowchart TD\n  a --> b',
+  );
+  assert.equal(directive.config.look, 'handDrawn');
+  assert.equal(directive.config.layout, 'elk');
+
+  const mindmap = await resolvedAtParse(mermaid, '---\nconfig:\n  layout: dagre\n---\nmindmap\n');
+  assert.equal(mindmap.data.config.layout, 'dagre');
+});
