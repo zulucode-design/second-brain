@@ -16,18 +16,19 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 <p>2026-12-25. On Windows a WebDriver session could start on the app's hidden quick-capture window, and the
 scripts then waited for main-window elements that never showed. Every script that opens the app now moves
 its session to the window labelled <code>main</code> first. With the fix, 20 of 20 Windows launches opened
-on <code>main</code>, 9 of them after starting on the hidden window, and one full Gate 3 run passed on both
-machines.</p>
+on <code>main</code>, 9 of them after starting on the hidden window, and two full Gate 3 runs passed on both
+machines, the second with the final code.</p>
 
 <h2>Candidate and provenance</h2>
 <ul>
-<li>Code head: <code>6a877cc</code> on <code>fix/265-main-window</code>, from main <code>c14d517</code>. This
-report and the Gate 3 trace are the only later changes. No app source changes.</li>
+<li>Code head: <code>c890e5f</code> on <code>fix/265-main-window</code>, from main <code>c14d517</code>. This
+report and the Gate 3 traces are the only later changes. No app source changes.</li>
 <li>Kiro wrote the three commits, imported with <code>cherry-pick -x</code>: <code>23796d4</code> (helper and
-tests), <code>d10d1bf</code> (call sites) and <code>6a877cc</code> (docs). Claude's intake changed
-nothing.</li>
-<li>Claude Sonnet agents at <code>xhigh</code> ran the checks below, because Sol had reached a usage
-limit.</li>
+tests), <code>d10d1bf</code> (call sites) and <code>6a877cc</code> (docs), then two more after the first review: <code>19c964c</code>
+(wording) and <code>c890e5f</code> (the failed session delete). Claude's intake changed nothing.</li>
+<li>Claude Sonnet agents at <code>xhigh</code> ran the checks and the first review of <code>6a877cc</code>,
+because Sol had reached a usage limit. Sol ran the checks, the Gate 3 run and the second review of
+<code>c890e5f</code>.</li>
 </ul>
 
 <h2>What changed</h2>
@@ -43,10 +44,14 @@ opens one.</li>
 <li><strong>Test seams.</strong> The three <code>openApp</code> functions are exported and take the connect
 function as an argument, so the tests run them against a fake. <code>perf-interactive.mjs</code> now runs from
 <code>main()</code> behind an entry guard; its probe steps are unchanged.</li>
+<li><strong>First error kept.</strong> When a probe or the opening fails in <code>perf-interactive.mjs</code> and
+deleting the session then fails too, the first error is the one reported. A failed delete after a probe that
+passed still fails the run.</li>
 </ul>
 
 <h2>The defect, measured</h2>
-<p>Installed Windows build <code>f6cf91f</code> (#240's candidate), msedgedriver 159, 20 launches each time.</p>
+<p>Installed Windows build <code>f6cf91f</code> (#240's candidate), msedgedriver 159, 20 launches each time. The
+second row ran the helper at <code>6a877cc</code>; its code has not changed since, only its comments.</p>
 <table>
 <thead><tr><th>Harness</th><th>Started on <code>main</code></th><th>Started on <code>capture</code></th><th>Main window ready</th></tr></thead>
 <tbody>
@@ -60,11 +65,11 @@ session was created, so the repeated read is needed.</p>
 
 <h2>Automated checks</h2>
 <table>
-<thead><tr><th>Check at <code>6a877cc</code></th><th>Fedora 45</th><th>Windows 11</th></tr></thead>
+<thead><tr><th>Check at <code>c890e5f</code></th><th>Fedora 45</th><th>Windows 11</th></tr></thead>
 <tbody>
 <tr><td><code>pnpm check</code></td><td>0 errors, 0 warnings</td><td>0 errors, 0 warnings</td></tr>
-<tr><td><code>pnpm test</code></td><td>345 tests: 344 passed, 1 skipped</td><td>345 tests: 338 passed, 1 failed (#244), 6 skipped</td></tr>
-<tr><td>The 11 tests of <code>tests/main-window.test.mjs</code></td><td>11 passed</td><td>11 passed</td></tr>
+<tr><td><code>pnpm test</code></td><td>347 tests: 346 passed, 1 skipped</td><td>347 tests: 340 passed, 1 failed (#244), 6 skipped</td></tr>
+<tr><td>The 13 tests of <code>tests/main-window.test.mjs</code></td><td>13 passed</td><td>13 passed</td></tr>
 </tbody>
 </table>
 <p>The Windows failure is <code>pnpm install fails when the prepare svelte-kit sync fails</code>, owned by #244.
@@ -72,26 +77,44 @@ Rust tests were not run: the branch changes no Rust.</p>
 
 <h2>Gate 3</h2>
 <table>
-<thead><tr><th>Run</th><th>Harness</th><th>Fedora</th><th>Windows</th></tr></thead>
+<thead><tr><th>Run</th><th>Packages</th><th>Harness</th><th>Fedora</th><th>Windows</th></tr></thead>
 <tbody>
-<tr><td><code>20261225T044424Z</code></td><td>Before the fix</td><td>23 of 23</td><td>Stopped after 17 of 24: "New Note" not displayed after a relaunch</td></tr>
-<tr><td><code>20261225T045559Z</code></td><td>Before the fix</td><td>23 of 23</td><td>Stopped after 21 of 24: <code>.error</code> not displayed after the config was damaged</td></tr>
-<tr><td><code>20261225T054459Z</code></td><td>With the fix</td><td>23 of 23</td><td>24 of 24</td></tr>
+<tr><td><code>20261225T044424Z</code></td><td><code>f6cf91f</code></td><td>Before the fix</td><td>23 of 23</td><td>Stopped after 17 of 24: "New Note" not displayed after a relaunch</td></tr>
+<tr><td><code>20261225T045559Z</code></td><td><code>f6cf91f</code></td><td>Before the fix</td><td>23 of 23</td><td>Stopped after 21 of 24: <code>.error</code> not displayed after the config was damaged</td></tr>
+<tr><td><code>20261225T054459Z</code></td><td><code>f6cf91f</code></td><td>Fix at <code>6a877cc</code></td><td>23 of 23</td><td>24 of 24</td></tr>
+<tr><td><code>20261225T153829Z</code></td><td><code>7bb3f88</code></td><td>Fix at <code>c890e5f</code></td><td>23 of 23</td><td>24 of 24</td></tr>
 </tbody>
 </table>
-<p>All three ran the same packages, built from <code>f6cf91f</code>. The passing run's trace is
-<code>evidence/alpha-harness-walkthrough-20261225T054459Z.jsonl</code>; the traces of the two failed runs belong
-to #240.</p>
+<p>The packages come from #240's branch; <code>7bb3f88</code> is <code>f6cf91f</code> with its lockfile corrected.
+The traces of the two passing runs are in <code>evidence/</code>; those of the two failed runs belong to
+#240.</p>
+
+<h2>Review</h2>
+<table>
+<thead><tr><th>Round</th><th>Head and scope</th><th>Reviewer</th><th>Result</th><th>Fixes</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>85f29a1</code>, whole branch</td><td>Claude Sonnet, <code>xhigh</code></td><td>One P2: docs, comments and
+a test name said Fedora declares only <code>main</code>, but it declares <code>capture</code> too. One P3: a failed
+session delete hid the first error in <code>perf-interactive.mjs</code>.</td><td>Kiro: <code>19c964c</code>,
+<code>c890e5f</code></td></tr>
+<tr><td>2</td><td><code>c890e5f</code>, the changes since round 1</td><td>Sol, <code>xhigh</code></td><td>Clean</td><td>None</td></tr>
+</tbody>
+</table>
+<p>The final review covers the head that carries this report and is recorded in the pull request. Kiro's sweep for
+the P3 found one more place, in <code>withApp</code> of <code>scripts/alpha-harness.mjs</code>: a process that survives
+the app's exit can hide the step's error. It predates this branch, and #266 is open for it.</p>
 
 <h2>Limits</h2>
 <ul>
-<li>The passing run used a temporary, unpublished merge of <code>f6cf91f</code> and <code>6a877cc</code>, recorded in
-the trace as harness commit <code>4bd7819</code>. The harness refuses to run when the app sources differ from the
-candidate's, and this branch does not hold #240's change. In that merge the app sources equal
-<code>f6cf91f</code> and every file this branch changes equals <code>6a877cc</code>.</li>
+<li>Each passing run used a temporary, unpublished merge of the packages' commit and this branch, recorded in its
+trace as harness commit <code>4bd7819</code> and <code>d4014a5</code>. The harness refuses to run when the app sources
+differ from the candidate's, and this branch does not hold #240's change. In both merges the app sources equal the
+packages' commit, and the scripts, tests and harness docs equal this branch.</li>
 <li>Neither failed run recorded which window it had. That the hidden window caused them is an inference from
 the measurements above, from the app's log and saved state in the first run, and from the pass with only the
 harness changed.</li>
+<li>On Fedora nobody has checked which windows the driver lists, or whether a session ever starts on
+<code>capture</code>.</li>
 <li><code>perf-interactive.mjs</code> and <code>ask-run.mjs</code> were tested against fakes only, not against an
 installed app.</li>
 <li>Nobody watched the screen for a flicker while the session switched windows.</li>
