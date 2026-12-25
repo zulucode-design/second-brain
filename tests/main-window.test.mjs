@@ -42,9 +42,11 @@ function runInPage(target, script, args) {
 /**
  * A plain fake of the WebdriverIO browser object. `passes` holds the windows each
  * getWindowHandles call finds, the last list repeating. A window with `closesOn: 'switch'` or
- * `'read'` is listed but has gone by then. An element of the main window shows only there.
+ * `'read'` is listed but has gone by then. An element of the main window shows only there, and
+ * never when its selector is in `missing`. `deleteError`, when set, is what deleteSession rejects
+ * with, as when the app or driver has died.
  */
-function fakeBrowser(passes, { start = passes[0][0]?.handle ?? null, handlesError = null } = {}) {
+function fakeBrowser(passes, { start = passes[0][0]?.handle ?? null, handlesError = null, missing = [], deleteError = null } = {}) {
   const calls = [];
   let pass = -1;
   let windows = [];
@@ -83,12 +85,15 @@ function fakeBrowser(passes, { start = passes[0][0]?.handle ?? null, handlesErro
         async waitForDisplayed(options) {
           calls.push(['waitForDisplayed', on, selector, options]);
           const target = windows.find((window) => window.handle === on);
-          if (target?.label !== MAIN_WINDOW) throw new Error(`element ("${selector}") still not displayed after ${options?.timeout}ms`);
+          if (target?.label !== MAIN_WINDOW || missing.includes(selector)) {
+            throw new Error(`element ("${selector}") still not displayed after ${options?.timeout}ms`);
+          }
         },
       };
     },
     async deleteSession() {
       calls.push(['deleteSession']);
+      if (deleteError) throw deleteError;
     },
   };
   return browser;
@@ -268,4 +273,29 @@ test('perf-interactive and ask-run still delete a session whose opening fails', 
     await assert.rejects(open(connectTo(browser).connect), { message: 'invalid session id' });
     assert.deepEqual(browser.calls, [['getWindowHandles'], ['deleteSession']]);
   }
+});
+
+// The app or driver is gone, so deleting the session fails too. That failure must not be the one
+// reported in place of what went wrong first.
+const deadDriver = () => new Error('WebDriverError: Request failed with error code ECONNREFUSED');
+
+test('a failed delete does not replace the error that ended the opening', async () => {
+  for (const open of [
+    (connect) => perf.openApp('/usr/bin/second-brain', 4444, connect),
+    (connect) => askRun.openApp('/usr/bin/second-brain', connect),
+  ]) {
+    const browser = fakeBrowser([[]], { handlesError: new Error('invalid session id'), deleteError: deadDriver() });
+    await assert.rejects(open(connectTo(browser).connect), { message: 'invalid session id' });
+    assert.deepEqual(browser.calls, [['getWindowHandles'], ['deleteSession']]);
+  }
+});
+
+test('perf-interactive reports a failed probe, not the failed delete after it', async () => {
+  const graph = 'button[title="Graph View"]';
+  const browser = fakeBrowser(launchPasses(), { start: 'capture-1', missing: [graph], deleteError: deadDriver() });
+  await assert.rejects(
+    perf.main(['/usr/bin/second-brain', '4444', 'fedora', 'graph-only'], connectTo(browser).connect),
+    { message: `element ("${graph}") still not displayed after 60000ms` },
+  );
+  assert.deepEqual(browser.calls.at(-1), ['deleteSession'], 'the session is still deleted');
 });

@@ -25,24 +25,30 @@ export async function openApp(application, port, connect = remote) {
     await browser.$('button[title^="Search"]').waitForDisplayed({ timeout: 60_000 });
     await browser.setWindowSize(1280, 860);
   } catch (error) {
-    await browser.deleteSession();
+    // The app or driver may be gone already, so the delete can fail too; this error is the cause.
+    await browser.deleteSession().catch(() => {});
     throw error;
   }
   return browser;
 }
 
-async function main() {
-  const [application, portText, platform, mode = 'all'] = process.argv.slice(2);
+// `args` and `connect` are replaced only in tests.
+export async function main(args = process.argv.slice(2), connect = remote) {
+  const [application, portText, platform, mode = 'all'] = args;
   if (!application || !portText || !['fedora', 'windows'].includes(platform) || !['all', 'editor-only', 'graph-only', 'search-only'].includes(mode)) {
     console.error('usage: perf-interactive.mjs <installed-executable> <driver-port> <fedora|windows> [all|editor-only|graph-only|search-only]');
     process.exit(2);
   }
-  const browser = await openApp(application, Number(portText));
+  const browser = await openApp(application, Number(portText), connect);
   try {
     await probe(browser, platform, mode);
-  } finally {
-    await browser.deleteSession();
+  } catch (error) {
+    // A failed probe is the cause worth reporting, even when the delete after it fails too.
+    await browser.deleteSession().catch(() => {});
+    throw error;
   }
+  // After a probe that passed, a failed delete is the first error, so it still fails the run.
+  await browser.deleteSession();
 }
 
 async function probe(browser, platform, mode) {
