@@ -91,7 +91,22 @@ fn image_client(host: &str, addresses: &[SocketAddr]) -> Result<Client, ProxyErr
             }
         }))
         .build()
-        .map_err(|error| ProxyError::Fetch(format!("Could not create image client: {error}")))
+        .map_err(|error| {
+            ProxyError::Fetch(format!(
+                "Could not create image client: {}",
+                crate::tls::build_failure(&error)
+            ))
+        })
+}
+
+/// Why an image request could not be sent. A refused certificate is named, so it does not read
+/// as an image server that is down.
+fn send_failure(error: &reqwest::Error) -> ProxyError {
+    if crate::tls::untrusted_certificate(error).is_some() {
+        ProxyError::Fetch("The image server's certificate is not trusted by this computer".into())
+    } else {
+        ProxyError::Fetch(format!("Image request failed: {error}"))
+    }
 }
 
 pub fn fetch(raw_url: &str) -> Result<ImageResponse, ProxyError> {
@@ -101,7 +116,7 @@ pub fn fetch(raw_url: &str) -> Result<ImageResponse, ProxyError> {
     let mut response = client
         .get(url)
         .send()
-        .map_err(|error| ProxyError::Fetch(format!("Image request failed: {error}")))?;
+        .map_err(|error| send_failure(&error))?;
     if !response.status().is_success() {
         return Err(ProxyError::Fetch(format!(
             "Image server returned {}",
@@ -130,7 +145,7 @@ pub fn fetch(raw_url: &str) -> Result<ImageResponse, ProxyError> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_url;
+    use super::{send_failure, validate_url};
 
     /// The private-range rules themselves are `safe_fetch`'s to test. What matters here is
     /// that the proxy still refuses each shape, with its own wording rather than the
@@ -159,6 +174,17 @@ mod tests {
                 .err()
                 .map(|error| error.message().to_string()),
             Some("Local image hosts are not allowed".to_string())
+        );
+    }
+
+    #[test]
+    fn an_image_server_whose_certificate_is_refused_is_named() {
+        let error = send_failure(&crate::tls::test_support::refused_certificate_error());
+
+        assert_eq!(error.status(), 502);
+        assert_eq!(
+            error.message(),
+            "The image server's certificate is not trusted by this computer"
         );
     }
 }

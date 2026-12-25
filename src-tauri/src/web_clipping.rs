@@ -128,7 +128,28 @@ fn html_client(host: &str, addresses: &[SocketAddr]) -> Result<Client, SourceErr
     safe_fetch::pinned_client(host, addresses, Duration::from_secs(20))
         .redirect(Policy::none())
         .build()
-        .map_err(|_| SourceError::Unreachable("The web request could not be prepared".to_string()))
+        .map_err(|error| {
+            SourceError::Unreachable(format!(
+                "The web request could not be prepared: {}",
+                crate::tls::build_failure(&error)
+            ))
+        })
+}
+
+/// What a request that could not be sent tells the person clipping.
+///
+/// A refused certificate also fails before the page is reached, but saying the page could not
+/// be reached would send them to check a connection that works.
+fn send_failure(error: &reqwest::Error) -> SourceError {
+    if error.is_timeout() {
+        SourceError::Timeout
+    } else if crate::tls::untrusted_certificate(error).is_some() {
+        SourceError::Blocked(
+            "The web page's certificate is not trusted by this computer".to_string(),
+        )
+    } else {
+        SourceError::Unreachable("The web page could not be reached".to_string())
+    }
 }
 
 fn fetch_public_html(url: &Url) -> Result<(String, Url), SourceError> {
@@ -157,13 +178,10 @@ fn fetch_public_html_without_redirects(
     let (host, addresses) = resolve_public_host(url)?;
     let client = html_client(&host, &addresses)?;
 
-    let mut response = client.get(url.clone()).send().map_err(|error| {
-        if error.is_timeout() {
-            SourceError::Timeout
-        } else {
-            SourceError::Unreachable("The web page could not be reached".to_string())
-        }
-    })?;
+    let mut response = client
+        .get(url.clone())
+        .send()
+        .map_err(|error| send_failure(&error))?;
     if response.status().is_redirection() {
         if redirect_count >= 5 {
             return Err(SourceError::Blocked(
@@ -514,6 +532,17 @@ mod tests {
             fetch_with(&source, "https://example.com/article").expect_err("the source timed out");
 
         assert!(matches!(error, ClipError::Timeout(_)));
+    }
+
+    #[test]
+    fn a_page_whose_certificate_is_refused_is_not_reported_unreachable() {
+        let error = send_failure(&crate::tls::test_support::refused_certificate_error());
+
+        assert!(
+            matches!(&error, SourceError::Blocked(message)
+                if message == "The web page's certificate is not trusted by this computer"),
+            "{error:?}"
+        );
     }
 
     #[test]
