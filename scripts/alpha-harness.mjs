@@ -924,6 +924,10 @@ function binaryEvidence(path, candidateCommit) {
   };
 }
 
+// The Fedora releases the harness runs on. This is not the product's support contract: a release
+// joins that only once its package and verification matrix pass (ADR 0012).
+const HARNESS_FEDORA_RELEASES = ['44', '45'];
+
 function fedoraPackageEvidence(candidateCommit) {
   const release = Object.fromEntries(
     readFileSync('/etc/os-release', 'utf8')
@@ -934,7 +938,7 @@ function fedoraPackageEvidence(candidateCommit) {
         return [line.slice(0, index), line.slice(index + 1).replace(/^"|"$/g, '')];
       }),
   );
-  if (release.ID !== 'fedora' || release.VERSION_ID !== '44' || process.arch !== 'x64') {
+  if (release.ID !== 'fedora' || !HARNESS_FEDORA_RELEASES.includes(release.VERSION_ID) || process.arch !== 'x64') {
     fail(`unsupported Fedora target: ${release.ID} ${release.VERSION_ID} ${process.arch}`);
   }
   return {
@@ -3831,7 +3835,7 @@ function acceptanceIo(options) {
 
 // `io` is replaced only in tests.
 export async function runAcceptanceLocked(options, io = acceptanceIo(options)) {
-  const { candidateCommit, runId, evidencePath, screenshotDir } = io.openTrace();
+  const { candidateCommit, fedoraPackage, runId, evidencePath, screenshotDir } = io.openTrace();
   const record = (event, machine, value) => observation(evidencePath, event, machine, value);
   // The failure reports and the teardown write here: a write that fails never skips a later stop or
   // restore step, and the error the run ends with says the trace is incomplete (#252).
@@ -3858,7 +3862,7 @@ export async function runAcceptanceLocked(options, io = acceptanceIo(options)) {
       record('driver-started', machine.name, await machine.startDriver());
       sides.push(await io.side(machine, realKeys));
     }
-    await io.criteria({ sides, runId, vaultId, record, screenshotDir, network, sshHost: options.sshHost });
+    await io.criteria({ sides, runId, vaultId, record, screenshotDir, network, sshHost: options.sshHost, fedoraPackage });
   } catch (error) {
     runError = error;
     teardown.record('run-failed', 'controller', { error: error.message });
@@ -3918,7 +3922,7 @@ export async function runAcceptanceLocked(options, io = acceptanceIo(options)) {
   io.print(JSON.stringify({ runId, evidencePath, screenshotDir }));
 }
 
-async function acceptanceCriteria({ sides, runId, vaultId, record, screenshotDir, network, sshHost }) {
+async function acceptanceCriteria({ sides, runId, vaultId, record, screenshotDir, network, sshHost, fedoraPackage }) {
   const walkthrough = await import('./alpha-walkthrough.mjs');
   const [F, W] = sides;
   const peerOf = (side) => (side === F ? W : F);
@@ -4634,8 +4638,9 @@ async function acceptanceCriteria({ sides, runId, vaultId, record, screenshotDir
     rule: 'every batch that brought changes left a new pre-sync backup on its receiver holding the receiver\'s previous state of the changed paths; see the sync-batch lines',
   });
   // ── 11. Both real machines ──
+  // The Fedora release is the one the run's package-evidence line records.
   criterion(11, 'Verified by running it on both real machines, not simulated with two local folders', {
-    machines: ['Fedora 44 laptop (installed RPM)', 'Windows 11 desktop (installed NSIS package)'], transport: 'Tailscale direct path between the two machines',
+    machines: [`${fedoraPackage.os} laptop (installed RPM)`, 'Windows 11 desktop (installed NSIS package)'], transport: 'Tailscale direct path between the two machines',
   });
 
   async function deleteThroughMenu(side, note) {
