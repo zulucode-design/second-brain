@@ -689,4 +689,27 @@ mod tests {
 
         assert!(matches!(error, SourceError::Blocked(_)));
     }
+
+    /// Only Linux can be made to have no system certificates.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn with_no_system_certificates_clipping_says_the_request_could_not_be_prepared() {
+        const TEST: &str = "web_clipping::tests::with_no_system_certificates_clipping_says_the_request_could_not_be_prepared";
+        if !crate::tls::test_support::in_fresh_process(TEST) {
+            crate::tls::test_support::run_without_system_certificates(TEST);
+            return;
+        }
+        crate::tls::install_crypto_provider();
+        let address: SocketAddr = "93.184.216.34:443".parse().unwrap();
+
+        let error = html_client("example.com", &[address])
+            .expect_err("no client can check certificates here");
+
+        assert!(
+            matches!(&error, SourceError::Unreachable(message)
+                if message.starts_with("The web request could not be prepared: ")
+                    && !message.contains("builder error")),
+            "{error:?}"
+        );
+    }
 }

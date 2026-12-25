@@ -2439,25 +2439,12 @@ mod tests {
         const TEST: &str =
             "sync_sidecar::tests::the_local_syncthing_is_reached_with_no_system_certificates";
         if !crate::tls::test_support::in_fresh_process(TEST) {
-            let empty = std::env::temp_dir().join(format!("no-certs-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&empty).unwrap();
-            let missing = empty.join("missing.pem");
-            crate::tls::test_support::run_in_fresh_process(
-                TEST,
-                &[
-                    ("SSL_CERT_FILE", missing.as_os_str()),
-                    ("SSL_CERT_DIR", empty.as_os_str()),
-                ],
-            );
-            let _ = std::fs::remove_dir_all(&empty);
+            crate::tls::test_support::run_without_system_certificates(TEST);
             return;
         }
         crate::tls::install_crypto_provider();
         #[cfg(target_os = "linux")]
-        assert!(
-            reqwest::blocking::Client::builder().build().is_err(),
-            "this process was meant to have no system certificates"
-        );
+        crate::tls::test_support::assert_no_system_certificates();
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {

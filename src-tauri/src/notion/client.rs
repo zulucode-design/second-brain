@@ -1413,4 +1413,25 @@ mod tests {
         assert!(schema.get(NOTE_ID_PROPERTY).is_some());
         assert!(schema.get("Name").is_some());
     }
+
+    /// Only Linux can be made to have no system certificates.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn with_no_system_certificates_no_client_is_built_and_the_reason_is_given() {
+        const TEST: &str = "notion::client::tests::with_no_system_certificates_no_client_is_built_and_the_reason_is_given";
+        if !crate::tls::test_support::in_fresh_process(TEST) {
+            crate::tls::test_support::run_without_system_certificates(TEST);
+            return;
+        }
+        crate::tls::install_crypto_provider();
+        let error = NotionClient::new("ntn_test")
+            .err()
+            .expect("no client can check certificates here");
+
+        assert!(
+            error.starts_with("Could not prepare the connection to Notion: "),
+            "{error}"
+        );
+        assert!(!error.contains("builder error"), "{error}");
+    }
 }

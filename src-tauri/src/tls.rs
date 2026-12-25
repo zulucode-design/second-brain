@@ -196,10 +196,48 @@ pub(crate) mod test_support {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+
+    /// `run_in_fresh_process`, in a process where the system has no certificates.
+    ///
+    /// On Linux the platform verifier reads `SSL_CERT_FILE` and `SSL_CERT_DIR` instead of the
+    /// system's list when either is set, so pointing both at nothing leaves it none. Windows
+    /// ignores both, so there the new process still has the system's certificates.
+    pub(crate) fn run_without_system_certificates(test: &str) {
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let empty =
+            RemoveOnDrop(std::env::temp_dir().join(format!("no-certs-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&empty.0).expect("create an empty certificate folder");
+        let missing = empty.0.join("missing.pem");
+        run_in_fresh_process(
+            test,
+            &[
+                ("SSL_CERT_FILE", missing.as_os_str()),
+                ("SSL_CERT_DIR", empty.0.as_os_str()),
+            ],
+        );
+    }
+
+    /// Fail unless this process really has no system certificates, so a test that needs none
+    /// cannot pass for the wrong reason. Call it after the crypto provider is installed, and off
+    /// the async runtime.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn assert_no_system_certificates() {
+        let error = reqwest::blocking::Client::builder()
+            .build()
+            .expect_err("this process was meant to have no system certificates");
+        assert_ne!(super::build_failure(&error), "builder error", "{error:?}");
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use super::test_support::{assert_no_system_certificates, run_without_system_certificates};
     use super::test_support::{
         in_fresh_process, localhost_url, refused_certificate_error, run_in_fresh_process,
         self_signed_server,
@@ -306,33 +344,19 @@ mod tests {
         assert!(untrusted_certificate(&error).is_some(), "{error:?}");
     }
 
-    /// The platform verifier reads `SSL_CERT_FILE` and `SSL_CERT_DIR` instead of the system's
-    /// own list when either is set, which makes a system with no certificates. On Windows the
-    /// list is the system store, which a test cannot empty.
+    /// Only Linux can be made to have no system certificates; see
+    /// `run_without_system_certificates`.
     #[cfg(target_os = "linux")]
     #[test]
     fn local_clients_build_and_work_when_the_system_has_no_certificates() {
         const TEST: &str =
             "tls::tests::local_clients_build_and_work_when_the_system_has_no_certificates";
         if !in_fresh_process(TEST) {
-            let empty = std::env::temp_dir().join(format!("no-certs-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&empty).unwrap();
-            let missing = empty.join("missing.pem");
-            run_in_fresh_process(
-                TEST,
-                &[
-                    ("SSL_CERT_FILE", missing.as_os_str()),
-                    ("SSL_CERT_DIR", empty.as_os_str()),
-                ],
-            );
-            let _ = std::fs::remove_dir_all(&empty);
+            run_without_system_certificates(TEST);
             return;
         }
         install_crypto_provider();
-        let error = reqwest::blocking::Client::builder()
-            .build()
-            .expect_err("with no certificates, a client that checks them cannot be built");
-        assert_ne!(build_failure(&error), "builder error", "{error:?}");
+        assert_no_system_certificates();
 
         let server = plain_http_server();
         let blocking = local_blocking_client_builder()

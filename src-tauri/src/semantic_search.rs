@@ -5239,6 +5239,28 @@ mod tests {
         );
     }
 
+    /// Only Linux can be made to have no system certificates.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn with_no_system_certificates_embedding_fails_with_the_reason() {
+        const TEST: &str =
+            "semantic_search::tests::with_no_system_certificates_embedding_fails_with_the_reason";
+        if !crate::tls::test_support::in_fresh_process(TEST) {
+            crate::tls::test_support::run_without_system_certificates(TEST);
+            return;
+        }
+        crate::tls::install_crypto_provider();
+        let backend = OllamaEmbeddingBackend::new("https://localhost:9", None).unwrap();
+
+        let error = backend.embed(&["first".to_string()]).unwrap_err();
+
+        assert!(
+            error.starts_with("Could not start the embedding client: "),
+            "{error}"
+        );
+        assert!(!error.contains("builder error"), "{error}");
+    }
+
     #[test]
     fn reconciliation_queues_only_notes_that_changed_while_the_app_was_closed() {
         let root = scratch("reconcile");

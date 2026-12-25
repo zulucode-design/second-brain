@@ -1068,4 +1068,37 @@ mod tests {
             "no request may reach a server whose certificate was refused"
         );
     }
+
+    /// Building the client reads the system's certificates; with none, a request must fail
+    /// with the reason rather than panic. Only Linux can be made to have none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn with_no_system_certificates_a_request_fails_with_the_reason_instead_of_panicking() {
+        const TEST: &str = "ai::tests::with_no_system_certificates_a_request_fails_with_the_reason_instead_of_panicking";
+        if !crate::tls::test_support::in_fresh_process(TEST) {
+            crate::tls::test_support::run_without_system_certificates(TEST);
+            return;
+        }
+        crate::tls::install_crypto_provider();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+
+        let error = runtime
+            .block_on(stream_openai(
+                "https://localhost:9/v1/chat/completions",
+                None,
+                "m",
+                "s",
+                "u",
+                &|_| {},
+            ))
+            .unwrap_err();
+        let window = runtime.block_on(ollama_context_window("https://localhost:9", None, "m"));
+
+        assert!(
+            error.starts_with("Could not start the AI request: "),
+            "{error}"
+        );
+        assert!(!error.contains("builder error"), "{error}");
+        assert_eq!(window, None);
+    }
 }

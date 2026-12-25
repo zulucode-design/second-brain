@@ -944,4 +944,27 @@ mod tests {
             None
         );
     }
+
+    /// Only Linux can be made to have no system certificates.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn with_no_system_certificates_a_probe_says_why_it_could_not_start() {
+        const TEST: &str =
+            "ai_health::tests::with_no_system_certificates_a_probe_says_why_it_could_not_start";
+        if !crate::tls::test_support::in_fresh_process(TEST) {
+            crate::tls::test_support::run_without_system_certificates(TEST);
+            return;
+        }
+        crate::tls::install_crypto_provider();
+        let target = ollama_test_target("https://localhost:9", "gemma3:4b", None, 1);
+
+        let status = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(probe(&target));
+
+        assert_eq!(status.availability, Availability::Unavailable);
+        let reason = status.reason.expect("the probe says why");
+        assert!(reason.starts_with("Could not start a check: "), "{reason}");
+        assert!(!reason.contains("builder error"), "{reason}");
+    }
 }

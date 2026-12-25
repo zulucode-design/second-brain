@@ -187,4 +187,31 @@ mod tests {
             "The image server's certificate is not trusted by this computer"
         );
     }
+
+    /// Only Linux can be made to have no system certificates.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn with_no_system_certificates_an_image_fetch_is_an_error() {
+        const TEST: &str =
+            "image_proxy::tests::with_no_system_certificates_an_image_fetch_is_an_error";
+        if !crate::tls::test_support::in_fresh_process(TEST) {
+            crate::tls::test_support::run_without_system_certificates(TEST);
+            return;
+        }
+        crate::tls::install_crypto_provider();
+        let address: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
+
+        let error = super::image_client("example.com", &[address])
+            .expect_err("no client can check certificates here");
+
+        assert_eq!(error.status(), 502);
+        assert!(
+            error
+                .message()
+                .starts_with("Could not create image client: "),
+            "{}",
+            error.message()
+        );
+        assert!(!error.message().contains("builder error"));
+    }
 }

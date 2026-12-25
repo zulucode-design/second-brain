@@ -165,7 +165,7 @@ fn terminate_process(_pid: u32) {}
 #[cfg(test)]
 mod tests {
     use super::shut_down_syncthing;
-    use crate::tls::test_support::{in_fresh_process, run_in_fresh_process};
+    use crate::tls::test_support::{in_fresh_process, run_without_system_certificates};
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;
@@ -178,19 +178,7 @@ mod tests {
     fn the_watchdog_shuts_syncthing_down_in_a_process_that_installed_nothing() {
         const TEST: &str = "sync_watchdog::tests::the_watchdog_shuts_syncthing_down_in_a_process_that_installed_nothing";
         if !in_fresh_process(TEST) {
-            let empty = std::env::temp_dir().join(format!("no-certs-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&empty).unwrap();
-            let missing = empty.join("missing.pem");
-            // rustls-platform-verifier reads these instead of the system's list on Linux, and
-            // ignores them on Windows.
-            run_in_fresh_process(
-                TEST,
-                &[
-                    ("SSL_CERT_FILE", missing.as_os_str()),
-                    ("SSL_CERT_DIR", empty.as_os_str()),
-                ],
-            );
-            let _ = std::fs::remove_dir_all(&empty);
+            run_without_system_certificates(TEST);
             return;
         }
         assert!(
@@ -235,9 +223,6 @@ mod tests {
             "{request}"
         );
         #[cfg(target_os = "linux")]
-        assert!(
-            reqwest::blocking::Client::builder().build().is_err(),
-            "this process was meant to have no system certificates"
-        );
+        crate::tls::test_support::assert_no_system_certificates();
     }
 }
