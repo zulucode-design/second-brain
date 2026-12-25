@@ -13,7 +13,7 @@ import { transformWithEsbuild } from 'vite';
 
 const source = await readFile(new URL('../src/lib/editor/markdown.ts', import.meta.url), 'utf8');
 const { code } = await transformWithEsbuild(source, 'markdown.ts', { loader: 'ts', format: 'esm', target: 'esnext' });
-const { createEditorParser } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+const { createEditorParser, mermaidOptions } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
 const editorSource = await readFile(new URL('../src/lib/components/Editor.svelte', import.meta.url), 'utf8');
 
 // The parser Editor.svelte builds, from the same class and plugins.
@@ -98,9 +98,9 @@ test('Editor.svelte still calls KaTeX that way and loads its stylesheet', () => 
 });
 
 test('Mermaid in strict mode accepts a valid diagram and rejects an invalid one', async () => {
-  // As loadMermaid in Editor.svelte loads it.
+  // As loadMermaid in Editor.svelte loads it, with its options for the light theme.
   const mermaid = (await import('mermaid')).default;
-  mermaid.initialize({ startOnLoad: false, securityLevel: 'strict' });
+  mermaid.initialize(mermaidOptions(false));
 
   assert.ok(await mermaid.parse('flowchart TD\n a-->b', { suppressErrors: true }));
   assert.equal(await mermaid.parse('wrong\n a-->b', { suppressErrors: true }), false);
@@ -114,8 +114,17 @@ test('Editor.svelte loads Mermaid only on demand, in strict mode', () => {
 
   assert.match(loader, /import\('mermaid'\)/);
   assert.match(loader, /\.default\b/);
-  assert.match(loader, /startOnLoad: false/);
-  assert.match(loader, /securityLevel: 'strict'/);
+  // loadMermaid passes mermaidOptions, for the theme the app shows, and nothing else configures Mermaid.
+  assert.match(
+    loader,
+    /const isDark = document\.documentElement\.classList\.contains\('dark'\);\s*lib\.initialize\(mermaidOptions\(isDark\)\);/,
+  );
+  assert.equal(editorSource.match(/\.initialize\(/g)?.length, 1);
+  assert.doesNotMatch(editorSource, /\b(?:setConfig|updateSiteConfig)\(/);
+  for (const isDark of [false, true]) {
+    assert.equal(mermaidOptions(isDark).startOnLoad, false);
+    assert.equal(mermaidOptions(isDark).securityLevel, 'strict');
+  }
   // loadMermaid's dynamic import is the only one, and no static import loads Mermaid with the editor.
   assert.equal(editorSource.match(/import\(\s*['"]mermaid/g)?.length, 1);
   assert.doesNotMatch(editorSource, /^\s*import\s+(?:[^'"();]*\sfrom\s+)?['"]mermaid(?:\/[^'"]*)?['"]/m);

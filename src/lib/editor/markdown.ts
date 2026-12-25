@@ -1,5 +1,6 @@
 import type { Mark, Node as ProseMirrorNode } from '@tiptap/pm/model';
 import type MarkdownIt from 'markdown-it';
+import type { MermaidConfig } from 'mermaid';
 
 type MarkdownItParser = InstanceType<typeof MarkdownIt>;
 type MarkdownItPlugin = (md: MarkdownItParser) => void;
@@ -21,6 +22,35 @@ export function createEditorParser(
   // Disable indented code blocks - tab-indented text should stay as text, not become code
   md.disable('code');
   return md;
+}
+
+/**
+ * The options the editor initialises Mermaid with: strict security, no rendering on load, and the
+ * app's light or dark theme. The rest keeps the Mermaid 11.17.2 defaults that Mermaid 12 changed for
+ * diagram types 11.17.2 already drew, so an existing diagram keeps its layout, look and label width.
+ * - `look` and `theme` sit at the top level, where they win over the per-diagram `neo` look and
+ *   `redux-color` theme Mermaid 12 added.
+ * - `layout` is set per diagram type, for the types whose default moved to ELK. A top-level value
+ *   would count as the user's own choice and take mindmaps off cose-bilkent and swimlanes off
+ *   their own layout.
+ * - State labels wrap at the flowchart width again, and `minNodeWidth: 0` turns off the new
+ *   minimum node width.
+ *
+ * A diagram's own front matter or `%%{init}%%` directive still wins over all of these.
+ */
+export function mermaidOptions(isDark: boolean): MermaidConfig {
+  return {
+    startOnLoad: false,
+    theme: isDark ? 'dark' : 'default',
+    securityLevel: 'strict',
+    fontFamily: 'inherit',
+    look: 'classic',
+    flowchart: { layout: 'dagre', wrappingWidth: 200, minNodeWidth: 0 },
+    class: { layout: 'dagre' },
+    state: { layout: 'dagre', wrappingWidth: 200, minNodeWidth: 0 },
+    er: { layout: 'dagre' },
+    requirement: { layout: 'dagre' },
+  };
 }
 
 type AssetSourceNormalizer = (source: string) => string;

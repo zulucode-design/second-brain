@@ -59,7 +59,7 @@
 	import { wrapTextareaSelection } from '$lib/editor/source/selectionPairs';
 	import { convertListNode, type MixedListName } from '$lib/editor/mixedLists';
 	import { clearFormatting } from '$lib/editor/clearFormatting';
-	import { createEditorParser, serializeInlineMarkdown } from '$lib/editor/markdown';
+	import { createEditorParser, mermaidOptions, serializeInlineMarkdown } from '$lib/editor/markdown';
 	import { replaceWithWikiLink } from '$lib/editor/wikiLinks';
 	import { assetSourceToMarkdown, assetUrlToLocalPath, normalizeLocalAssetPath, resolveVaultFilePath, withRenamedFile } from '$lib/utils/paths';
 	import { clampMenuPosition, placeSubmenu } from '$lib/utils/menu-position';
@@ -1477,12 +1477,7 @@
 						.then((m) => {
 							const lib = m.default;
 							const isDark = document.documentElement.classList.contains('dark');
-							lib.initialize({
-								startOnLoad: false,
-								theme: isDark ? 'dark' : 'default',
-								securityLevel: 'strict',
-								fontFamily: 'inherit',
-							});
+							lib.initialize(mermaidOptions(isDark));
 							return lib;
 						})
 						.catch((e) => { console.error('[Mermaid] load failed', e); return null; });
