@@ -1,16 +1,17 @@
 //! How the app's HTTP clients set up TLS.
 //!
-//! reqwest is built with `rustls-no-provider`: rustls runs on `ring`, the crypto library the app
-//! already uses, and checks a server's certificate against the operating system's certificate
-//! list through `rustls-platform-verifier`. Three things follow from that, and this module owns
+//! reqwest is built with `rustls-no-provider`: rustls runs on `ring`, the provider this module
+//! installs, and checks a server's certificate against the operating system's certificate list
+//! through `rustls-platform-verifier`. Three things follow from that, and this module owns
 //! each of them:
 //!
 //! - reqwest panics when it builds any client before a crypto provider is installed, for plain
-//!   HTTP too. [`install_crypto_provider`] installs one, and each entry point calls it first:
-//!   `run()`, and the sync watchdog, which runs before `run()`.
-//! - A client that checks certificates reads the system's list when it is built, and on Linux the
-//!   build fails when it finds none. Clients that only talk plain HTTP to this machine come from
-//!   [`local_client_builder`] and [`local_blocking_client_builder`], which never read it.
+//!   HTTP too. [`install_crypto_provider`] installs one, and each entry point calls it before it
+//!   can build a client: `run()`, and the sync watchdog, whose process never calls `run()`.
+//! - On Linux, building a client that checks certificates reads the system's list, and fails
+//!   when it finds none; on Windows the list is consulted during each handshake instead. Clients
+//!   that only talk plain HTTP to this machine come from [`local_client_builder`] and
+//!   [`local_blocking_client_builder`], which never use it.
 //! - A refused certificate is buried in the error's chain, where it reads as a failure to connect.
 //!   [`untrusted_certificate`] finds it, so a feature can say that the certificate was not trusted
 //!   rather than that the server could not be reached.
@@ -27,8 +28,9 @@ pub fn install_crypto_provider() {
 
 /// A client for plain HTTP to a service on this machine, such as the bundled Syncthing.
 ///
-/// It trusts no certificate at all, so building it never reads the system's list: it builds on a
-/// system that has none, and costs nothing to build. An HTTPS request through it always fails.
+/// It trusts no certificate: `tls_certs_only` with an empty list gives it an empty root store in
+/// place of the platform verifier, so building it never reads the system's list and works on a
+/// system that has none. An HTTPS request through it always fails.
 pub fn local_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder().tls_certs_only([])
 }
@@ -166,7 +168,8 @@ pub(crate) mod test_support {
         format!("https://localhost:{}", server.port())
     }
 
-    /// The error a blocking client pinned like `safe_fetch`'s gets from the self-signed server.
+    /// The error a blocking client from `safe_fetch::pinned_client` gets from the self-signed
+    /// server.
     pub(crate) fn refused_certificate_error() -> reqwest::Error {
         super::install_crypto_provider();
         let (server, _received) = self_signed_server();
@@ -208,9 +211,10 @@ pub(crate) mod test_support {
 
     /// `run_in_fresh_process`, in a process where the system has no certificates.
     ///
-    /// On Linux the platform verifier reads `SSL_CERT_FILE` and `SSL_CERT_DIR` instead of the
-    /// system's list when either is set, so pointing both at nothing leaves it none. Windows
-    /// ignores both, so there the new process still has the system's certificates.
+    /// On Linux the platform verifier loads certificates through rustls-native-certs, which reads
+    /// `SSL_CERT_FILE` and `SSL_CERT_DIR` instead of the system's list when either is set, so
+    /// pointing both at nothing leaves it none. The Windows verifier ignores both, so there the
+    /// new process still has the system's certificates.
     pub(crate) fn run_without_system_certificates(test: &str) {
         struct RemoveOnDrop(std::path::PathBuf);
         impl Drop for RemoveOnDrop {
@@ -301,7 +305,8 @@ mod tests {
             .expect_err("a self-signed certificate must be refused");
 
         assert!(untrusted_certificate(&error).is_some(), "{error:?}");
-        // Refused in the handshake, so callers treat it as a request that was never sent.
+        // Refused in the handshake, so `is_connect()` is true, which Notion reads as a request
+        // that was never sent.
         assert!(error.is_connect(), "{error:?}");
         assert!(!error.is_timeout(), "{error:?}");
         let answered = received

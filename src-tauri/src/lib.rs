@@ -299,7 +299,8 @@ pub fn run() {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
 
-    // Before anything can build an HTTP client: reqwest panics on a client built without one.
+    // Before anything builds an HTTP client: reqwest panics when it builds one with no crypto
+    // provider installed.
     tls::install_crypto_provider();
 
     // Before Tauri starts: it creates the directories the move uses to decide ownership.

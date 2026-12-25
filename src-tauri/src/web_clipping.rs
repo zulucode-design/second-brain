@@ -138,8 +138,8 @@ fn html_client(host: &str, addresses: &[SocketAddr]) -> Result<Client, SourceErr
 
 /// What a request that could not be sent tells the person clipping.
 ///
-/// A refused certificate also fails before the page is reached, but saying the page could not
-/// be reached would send them to check a connection that works.
+/// A refused certificate is named as one: "could not be reached" would send them to check a
+/// connection that works.
 fn send_failure(error: &reqwest::Error) -> SourceError {
     if error.is_timeout() {
         SourceError::Timeout

@@ -16,8 +16,8 @@ use crate::types::AiStreamEvent;
 /// with the user watching a spinner. Only connection setup is bounded, not the whole
 /// request: a real answer legitimately takes a while to stream.
 ///
-/// Building it reads the system's certificates, which can fail, on Linux when there are none.
-/// That makes AI unavailable for the request, with the reason, rather than a panic.
+/// Building it can fail: on Linux it reads the system's certificates and fails when there are
+/// none. The request then reports AI as unavailable, with the reason.
 fn client() -> Result<Client, String> {
     Client::builder()
         .connect_timeout(crate::ai_health::REQUEST_CONNECT_TIMEOUT)
@@ -32,7 +32,7 @@ fn client() -> Result<Client, String> {
 }
 
 /// A request that could not be sent, as the person waiting on it reads it. A refused
-/// certificate says so, rather than passing for a server that did not answer.
+/// certificate is named as one.
 fn send_failure(prefix: &str, error: &reqwest::Error) -> String {
     match crate::tls::untrusted_certificate(error) {
         Some(reason) => {
@@ -1069,8 +1069,8 @@ mod tests {
         );
     }
 
-    /// Building the client reads the system's certificates; with none, a request must fail
-    /// with the reason rather than panic. Only Linux can be made to have none.
+    /// On Linux, building the client reads the system's certificates; with none, a request must
+    /// fail with the reason rather than panic. Only Linux can be made to have none.
     #[cfg(target_os = "linux")]
     #[test]
     fn with_no_system_certificates_a_request_fails_with_the_reason_instead_of_panicking() {

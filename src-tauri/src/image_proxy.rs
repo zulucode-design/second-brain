@@ -99,8 +99,7 @@ fn image_client(host: &str, addresses: &[SocketAddr]) -> Result<Client, ProxyErr
         })
 }
 
-/// Why an image request could not be sent. A refused certificate is named, so it does not read
-/// as an image server that is down.
+/// Why an image request could not be sent. A refused certificate is named as one.
 fn send_failure(error: &reqwest::Error) -> ProxyError {
     if crate::tls::untrusted_certificate(error).is_some() {
         ProxyError::Fetch("The image server's certificate is not trusted by this computer".into())

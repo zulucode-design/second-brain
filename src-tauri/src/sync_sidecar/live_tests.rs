@@ -68,7 +68,7 @@ fn syncthing() -> PathBuf {
 }
 
 fn client() -> reqwest::blocking::Client {
-    // As `run()` would, before the first client; the nodes are plain HTTP on loopback.
+    // Installs the crypto provider, as `run()` would. The nodes are plain HTTP on loopback.
     crate::tls::install_crypto_provider();
     crate::tls::local_blocking_client_builder()
         .timeout(Duration::from_secs(10))

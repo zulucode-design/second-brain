@@ -219,8 +219,8 @@ fn describe_probe_failure(target: &AiBackendTarget, error: &reqwest::Error) -> S
     format!("Could not reach the OpenAI-compatible backend at {endpoint}: {error}")
 }
 
-/// The backend answered, and this computer refused its certificate. That is not the machine
-/// being asleep or off the network, which is what a failure to connect says.
+/// The backend answered, and this computer refused its certificate, so the advice for a timeout
+/// or a failure to connect, that the machine may be asleep or off the network, does not apply.
 fn untrusted_certificate(endpoint: &str, reason: &rustls::Error) -> String {
     format!("{endpoint} answered, but its certificate is not trusted by this computer ({reason}).")
 }

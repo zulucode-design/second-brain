@@ -39,7 +39,7 @@ pub(crate) fn run_if_requested() -> bool {
 
 /// Ask Syncthing to shut down through its API, and end its process if it does not.
 ///
-/// It ends the process too when no client can be built, so Syncthing never outlives the app.
+/// It ends the process too when no client can be built.
 fn shut_down_syncthing(sidecar_pid: u32, gui_port: u16, api_key: &str) {
     let endpoint = format!("http://127.0.0.1:{gui_port}/rest/system/shutdown");
     if let Ok(client) = shutdown_client() {
@@ -64,9 +64,10 @@ fn shut_down_syncthing(sidecar_pid: u32, gui_port: u16, api_key: &str) {
 
 /// The client the watchdog asks Syncthing to shut down with.
 ///
-/// The watchdog process returns before `run()`, so this installs the crypto provider itself:
-/// reqwest panics on a client built without one. It talks plain HTTP to loopback, so the client
-/// reads no certificates, and a system without any still has Syncthing shut down.
+/// The watchdog process never calls `run()`, so this installs the crypto provider itself:
+/// reqwest panics when it builds a client with none installed. The client talks plain HTTP to
+/// loopback, so it comes from the local builder, which reads no certificates: a system without
+/// any still has Syncthing shut down.
 fn shutdown_client() -> Result<reqwest::blocking::Client, reqwest::Error> {
     crate::tls::install_crypto_provider();
     crate::tls::local_blocking_client_builder()
@@ -171,9 +172,9 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    /// The watchdog process does nothing before it builds its client: no `run()`, so no crypto
-    /// provider. This runs that sequence in a process of its own, and on Linux with no system
-    /// certificates either.
+    /// The watchdog process never calls `run()`, so nothing installs a crypto provider before it
+    /// builds its client. This runs its shutdown in a process of its own, and on Linux with no
+    /// system certificates either.
     #[test]
     fn the_watchdog_shuts_syncthing_down_in_a_process_that_installed_nothing() {
         const TEST: &str = "sync_watchdog::tests::the_watchdog_shuts_syncthing_down_in_a_process_that_installed_nothing";

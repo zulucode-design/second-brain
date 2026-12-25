@@ -89,8 +89,8 @@ pub enum NotionError {
     Api { status: u16, message: String },
     /// The request never completed — offline, DNS, TLS.
     Network(String),
-    /// This computer refused Notion's certificate, so the request was never sent. Like a
-    /// network error, it is the next poll's to retry rather than one note's problem.
+    /// This computer refused Notion's certificate, so the request was never sent. Not fatal: like
+    /// a network error, it fails the request it came from, and the next poll tries again.
     UntrustedCertificate(String),
 }
 
@@ -184,8 +184,8 @@ pub struct NotionClient {
 impl NotionClient {
     /// A client for Notion's API, or why one cannot be built.
     ///
-    /// Building it reads the system's certificates, which can fail, on Linux when there are
-    /// none. That is reported as a Notion error rather than a panic.
+    /// Building it can fail: on Linux it reads the system's certificates and fails when there are
+    /// none. The caller reports that as a Notion error.
     pub fn new(token: impl Into<String>) -> Result<Self, String> {
         Self::with_base(token, API_BASE, MIN_INTERVAL)
     }

@@ -343,11 +343,11 @@ fn endpoint(control: &ControlState, path: &str) -> String {
 
 /// The one client for every async call to the local Syncthing, built on first use.
 ///
-/// The calls share every setting, so one client serves them all instead of one built per
-/// request. It talks plain HTTP to loopback and reads no certificates, so it builds on a system
-/// without any. Its pool is off: each call still opens a connection of its own, as when each
-/// built its own client, so a call never reuses a connection to a Syncthing that has since
-/// stopped, and a connection never outlives the runtime that opened it.
+/// It talks plain HTTP to loopback, so it comes from the local builder, which reads no
+/// certificates: it builds on a system without any. Its pool is off, so every request opens a
+/// connection of its own and none is kept for a later one. No request reuses a connection to a
+/// Syncthing that has since stopped, or one opened on an async runtime that has since ended, as
+/// each test's runtime does.
 fn syncthing_client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     if let Some(client) = CLIENT.get() {
@@ -876,7 +876,7 @@ async fn stop(app: &AppHandle, vault: &Path) -> Result<(), String> {
         runtime.generation = runtime.generation.wrapping_add(1);
         runtime.scheduler_generation = runtime.scheduler_generation.wrapping_add(1);
     }
-    // Without a client the shutdown request is skipped, and the kill below still stops it.
+    // Without a client the shutdown request is skipped; the child is still killed below.
     if let Ok(client) = syncthing_client() {
         let _ = client
             .post(endpoint(&control, "/rest/system/shutdown"))
