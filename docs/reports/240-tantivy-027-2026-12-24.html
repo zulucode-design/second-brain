@@ -115,6 +115,11 @@ tests were ignored before this branch. The <code>search::</code> filter also sel
 </tbody>
 </table>
 
+<p>Main <code>c7e02b6</code> was merged afterwards in <code>acec788</code>. It brought harness scripts, their tests and
+docs, and no app source, manifest or lockfile change. On that merge <code>pnpm check</code> is clean on both machines, and
+<code>pnpm test</code> passed 346 of 347 tests on Fedora (1 skipped) and 340 on Windows (1 failed, #244; 6 skipped). The
+Rust suite and the packages were not repeated.</p>
+
 <h2>Packages</h2>
 <table>
 <thead><tr><th>Package</th><th>Bytes</th><th>SHA-256</th><th>Embedded commit</th></tr></thead>
