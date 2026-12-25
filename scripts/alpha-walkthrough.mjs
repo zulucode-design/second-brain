@@ -11,7 +11,7 @@ function fail(message) {
   throw new Error(message);
 }
 
-// The label Tauri gives the app's main window (src-tauri/tauri.conf.json).
+// The label every platform's config gives the app's main window (src-tauri/tauri*.conf.json).
 export const MAIN_WINDOW = 'main';
 
 // Each window's Tauri label and URL, as its page reports them. Runs in the page, so it closes over
@@ -26,13 +26,15 @@ function readWindow() {
 /**
  * Moves the session to the app's main window and returns once it is there (#265).
  *
- * On Windows the app also has the hidden quick-capture window `capture`
- * (src-tauri/tauri.windows.conf.json), and a session can start on it. Both pages load with the
- * title "Second Brain", and both report `document.visibilityState` as visible, so neither tells
- * them apart; the label Tauri gives each page does. Every pass reads every window handle. A window
- * still at about:blank, one with no label yet, and one that goes away between the listing and the
- * read all count as not yet, and the next pass reads again. Fedora declares only `main`, so there
- * the single handle is the one. Uses only getWindowHandles, switchToWindow and execute.
+ * On both platforms the app also has the hidden quick-capture window `capture`
+ * (src-tauri/tauri.windows.conf.json, src-tauri/tauri.linux.conf.json). A session on Windows was
+ * seen to start on it; on Fedora that has not been measured, nor which windows WebKitWebDriver
+ * lists. Both pages load with the title "Second Brain", and on Windows both report
+ * `document.visibilityState` as visible, so neither tells them apart; the label Tauri gives each
+ * page does. Every pass reads every window handle. A window still at about:blank, one with no label
+ * yet, and one that goes away between the listing and the read all count as not yet, and the next
+ * pass reads again. A session that lists one handle goes through the same read. Uses only
+ * getWindowHandles, switchToWindow and execute.
  *
  * Fails after `timeout` ms with the label and URL of each window the last pass read. A failed
  * handle listing is an error of the session itself and is thrown as it is.

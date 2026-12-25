@@ -1,5 +1,6 @@
-// #265: on Windows a WebDriver session can start on the hidden quick-capture window, so every
-// script that drives the app moves its session to the window labelled `main` first.
+// #265: the app declares a hidden quick-capture window beside `main` on Windows and on Fedora, and
+// a WebDriver session on Windows was seen to start on it. So every script that drives the app moves
+// its session to the window labelled `main` first, on both platforms.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
@@ -24,7 +25,8 @@ function noSuchWindow() {
 
 // The page as the helper's script sees it. webdriverio sends the function's source to the page,
 // so it runs here in a fresh context, where a closed-over variable would not exist. Both loaded
-// pages share the title and are "visible", as on Windows, so neither can pick the window.
+// pages share the title, and both are "visible" as measured on Windows, so neither can pick the
+// window.
 function runInPage(target, script, args) {
   const document = { title: target.url === 'about:blank' ? '' : 'Second Brain', visibilityState: 'visible' };
   const window = {
@@ -127,7 +129,7 @@ test('pages that have not loaded count as not yet, until their labels appear', a
   assert.equal(browser.passes, 3);
 });
 
-test('a lone main window, as on Fedora, is found on the first read', async () => {
+test('a session that lists only the main window finds it on the first read', async () => {
   const browser = fakeBrowser([[loaded('only', 'main', APP_URL)]]);
   await switchToMainWindow(onlyWindowCommands(browser), fast);
   assert.equal(browser.current, 'only');

@@ -783,7 +783,7 @@ export async function openApp(port, application, readySelector = 'button=New Not
     connectionRetryCount: 0,
     capabilities: { 'tauri:options': { application } },
   });
-  // A Windows session can start on the hidden quick-capture window (#265).
+  // A session can start on the hidden quick-capture window, as seen on Windows (#265).
   await switchToMainWindow(browser);
   // Resize before waiting: WebDriver's default window, or a persisted compact one, hides the
   // wide-layout ready selector and folds the editor toolbar away.

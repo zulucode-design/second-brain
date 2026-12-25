@@ -20,7 +20,7 @@ export async function openApp(application, port, connect = remote) {
     capabilities: { 'tauri:options': { application } },
   });
   try {
-    // A Windows session can start on the hidden quick-capture window (#265).
+    // A session can start on the hidden quick-capture window, as seen on Windows (#265).
     await switchToMainWindow(browser);
     await browser.$('button[title^="Search"]').waitForDisplayed({ timeout: 60_000 });
     await browser.setWindowSize(1280, 860);

@@ -162,7 +162,7 @@ export async function openApp(application, connect = connectDriver) {
     capabilities: { 'tauri:options': { application } },
   });
   try {
-    // A Windows session can start on the hidden quick-capture window (#265).
+    // A session can start on the hidden quick-capture window, as seen on Windows (#265).
     await switchToMainWindow(browser);
     await browser.setWindowSize(1280, 860);
     await browser.$('button=New Note').waitForDisplayed({ timeout: 60_000 });
