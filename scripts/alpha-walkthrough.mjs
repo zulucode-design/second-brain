@@ -2,12 +2,66 @@
 //
 // Each step drives the installed app through tauri-driver and returns what it observed. The
 // controller in alpha-harness.mjs owns machines, processes, and evidence; this module only
-// knows the app's UI. Only the controller imports it, so webdriverio stays off the Windows copy.
+// knows the app's UI. It imports nothing. Only the controller, perf-interactive.mjs and
+// ask-run.mjs import it, never the Windows worker's copy of alpha-harness.mjs.
 
 export const MARKER = 'alpha-walkthrough';
 
 function fail(message) {
   throw new Error(message);
+}
+
+// The label Tauri gives the app's main window (src-tauri/tauri.conf.json).
+export const MAIN_WINDOW = 'main';
+
+// Each window's Tauri label and URL, as its page reports them. Runs in the page, so it closes over
+// nothing. A page still at about:blank has no Tauri internals and so no label.
+function readWindow() {
+  return {
+    label: window.__TAURI_INTERNALS__?.metadata?.currentWindow?.label ?? null,
+    url: window.location?.href ?? null,
+  };
+}
+
+/**
+ * Moves the session to the app's main window and returns once it is there (#265).
+ *
+ * On Windows the app also has the hidden quick-capture window `capture`
+ * (src-tauri/tauri.windows.conf.json), and a session can start on it. Both pages load with the
+ * title "Second Brain", and both report `document.visibilityState` as visible, so neither tells
+ * them apart; the label Tauri gives each page does. Every pass reads every window handle. A window
+ * still at about:blank, one with no label yet, and one that goes away between the listing and the
+ * read all count as not yet, and the next pass reads again. Fedora declares only `main`, so there
+ * the single handle is the one. Uses only getWindowHandles, switchToWindow and execute.
+ *
+ * Fails after `timeout` ms with the label and URL of each window the last pass read. A failed
+ * handle listing is an error of the session itself and is thrown as it is.
+ */
+export async function switchToMainWindow(browser, { timeout = 60_000, interval = 250 } = {}) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    const seen = [];
+    for (const handle of await browser.getWindowHandles()) {
+      let page;
+      try {
+        await browser.switchToWindow(handle);
+        page = await browser.execute(readWindow);
+      } catch (error) {
+        // Closed between the listing and the read, or still navigating. Kept for the message.
+        seen.push({ handle, label: null, url: null, error: String(error?.message ?? error).split('\n')[0] });
+        continue;
+      }
+      const label = typeof page?.label === 'string' ? page.label : null;
+      const url = typeof page?.url === 'string' ? page.url : null;
+      if (label === MAIN_WINDOW && url !== 'about:blank') return { handle, url };
+      seen.push({ handle, label, url });
+    }
+    const left = deadline - Date.now();
+    if (left <= 0) {
+      fail(`no window labelled "${MAIN_WINDOW}" turned up within ${timeout} ms; windows in the last pass: ${seen.length ? JSON.stringify(seen) : 'none'}`);
+    }
+    await new Promise((resolveWait) => setTimeout(resolveWait, Math.min(interval, left)));
+  }
 }
 
 // WebKitWebDriver answers element-click with "unsupported operation", so every click is a DOM
