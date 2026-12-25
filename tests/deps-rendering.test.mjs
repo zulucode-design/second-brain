@@ -8,8 +8,11 @@ import markdownItSub from 'markdown-it-sub';
 import markdownItSup from 'markdown-it-sup';
 import { transformWithEsbuild } from 'vite';
 
-// Pins how the editor's markdown-it, KaTeX and Mermaid behave, so a major upgrade of any of
-// them that changes what a note renders as fails here first.
+// Pins parts of the editor's markdown-it, KaTeX and Mermaid setup that an upgrade could change
+// without a type error: the HTML the editor's parser makes for the constructs below, the two ways
+// the editor calls KaTeX, how Mermaid parses in strict mode, and the look, layout, theme and label
+// widths Mermaid resolves for the diagram types listed in DIAGRAMS. Node has no DOM, so no Mermaid
+// drawing is compared here.
 
 const source = await readFile(new URL('../src/lib/editor/markdown.ts', import.meta.url), 'utf8');
 const { code } = await transformWithEsbuild(source, 'markdown.ts', { loader: 'ts', format: 'esm', target: 'esnext' });
