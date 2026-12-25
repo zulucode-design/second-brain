@@ -85,7 +85,7 @@ pub(crate) mod test_support {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
-    use std::sync::mpsc::{self, Receiver};
+    use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -119,6 +119,16 @@ pub(crate) mod test_support {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
         let address = listener.local_addr().expect("read test server address");
         let (sender, received) = mpsc::channel();
+        // `localhost` can resolve to `::1` first, and Windows retries a refused loopback connect
+        // for seconds, so the same port also listens there when it is free.
+        if let Ok(ipv6) = TcpListener::bind(("::1", address.port())) {
+            serve(ipv6, config.clone(), sender.clone());
+        }
+        serve(listener, config, sender);
+        (address, received)
+    }
+
+    fn serve(listener: TcpListener, config: Arc<rustls::ServerConfig>, sender: Sender<bool>) {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
@@ -129,7 +139,6 @@ pub(crate) mod test_support {
                 });
             }
         });
-        (address, received)
     }
 
     fn answer(stream: TcpStream, config: Arc<rustls::ServerConfig>) -> bool {
