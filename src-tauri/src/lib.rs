@@ -28,6 +28,7 @@ mod sync_config;
 mod sync_conflicts;
 mod sync_sidecar;
 mod sync_watchdog;
+mod tls;
 mod types;
 mod vault;
 mod vault_settings;
@@ -298,9 +299,8 @@ pub fn run() {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
 
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("Failed to install rustls crypto provider");
+    // Before anything can build an HTTP client: reqwest panics on a client built without one.
+    tls::install_crypto_provider();
 
     // Before Tauri starts: it creates the directories the move uses to decide ownership.
     let migration = app_dirs::migrate_legacy_dirs();

@@ -341,8 +341,46 @@ fn endpoint(control: &ControlState, path: &str) -> String {
     format!("http://127.0.0.1:{}{path}", control.gui_port)
 }
 
+/// The one client for every async call to the local Syncthing, built on first use.
+///
+/// The calls share every setting, so one client serves them all instead of one built per
+/// request. It talks plain HTTP to loopback and reads no certificates, so it builds on a system
+/// without any. Its pool is off: each call still opens a connection of its own, as when each
+/// built its own client, so a call never reuses a connection to a Syncthing that has since
+/// stopped, and a connection never outlives the runtime that opened it.
+fn syncthing_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let client = crate::tls::local_client_builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .map_err(|error| {
+            format!(
+                "Could not start the sync client: {}",
+                crate::tls::build_failure(&error)
+            )
+        })?;
+    // Two calls racing here each build one; the loser's is dropped.
+    Ok(CLIENT.get_or_init(|| client))
+}
+
+/// The blocking client a sync batch makes all of its calls with.
+fn batch_client() -> Result<reqwest::blocking::Client, String> {
+    crate::tls::local_blocking_client_builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| {
+            format!(
+                "Could not start the sync client: {}",
+                crate::tls::build_failure(&error)
+            )
+        })
+}
+
 async fn system_status(control: &ControlState) -> Result<String, String> {
-    let response = reqwest::Client::new()
+    let response = syncthing_client()?
         .get(endpoint(control, "/rest/system/status"))
         .header("X-API-Key", &control.api_key)
         .send()
@@ -363,7 +401,10 @@ async fn system_status(control: &ControlState) -> Result<String, String> {
 }
 
 async fn peer_is_connected(control: &ControlState, peer_id: &str) -> bool {
-    let Ok(response) = reqwest::Client::new()
+    let Ok(client) = syncthing_client() else {
+        return false;
+    };
+    let Ok(response) = client
         .get(endpoint(control, "/rest/system/connections"))
         .header("X-API-Key", &control.api_key)
         .send()
@@ -404,7 +445,7 @@ fn valid_device_id(value: &str) -> bool {
 
 async fn apply_pairing(control: &ControlState, vault: &Path, peer: &Peer) -> Result<bool, String> {
     let local_address = local_tailscale_ipv4()?;
-    let client = reqwest::Client::new();
+    let client = syncthing_client()?;
     let mut config: serde_json::Value = client
         .get(endpoint(control, "/rest/config"))
         .header("X-API-Key", &control.api_key)
@@ -835,11 +876,14 @@ async fn stop(app: &AppHandle, vault: &Path) -> Result<(), String> {
         runtime.generation = runtime.generation.wrapping_add(1);
         runtime.scheduler_generation = runtime.scheduler_generation.wrapping_add(1);
     }
-    let _ = reqwest::Client::new()
-        .post(endpoint(&control, "/rest/system/shutdown"))
-        .header("X-API-Key", &control.api_key)
-        .send()
-        .await;
+    // Without a client the shutdown request is skipped, and the kill below still stops it.
+    if let Ok(client) = syncthing_client() {
+        let _ = client
+            .post(endpoint(&control, "/rest/system/shutdown"))
+            .header("X-API-Key", &control.api_key)
+            .send()
+            .await;
+    }
     tokio::time::sleep(Duration::from_millis(200)).await;
     let child = {
         let state = app.state::<AppState>();
@@ -1784,10 +1828,16 @@ fn run_sync(
                 );
                 return;
             }
-            let client = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .unwrap();
+            let client = match batch_client() {
+                Ok(client) => client,
+                Err(error) => {
+                    publish_sync_terminal(
+                        &app,
+                        crate::bulk_mutation::BulkMutationTerminal::failure(error),
+                    );
+                    return;
+                }
+            };
             let folder_id = match machine_local::vault_id(&vault) {
                 Ok(id) => id,
                 Err(error) => {
@@ -1887,14 +1937,15 @@ mod live_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        append_durable_temp_ignore_if_missing, batch_writers, convergence_observation_is_complete,
-        harden_generated_config_xml, hold_for_peer_handoff, read_control, refused_sync_terminal,
-        settle_writer, stop_check, sync_batch, tailscale_ipv4, take_batch_writers, take_writers,
-        until_next_sync_window, valid_device_id, wait_for_exit, write_control, BatchWriters,
-        CompletionLatch, ControlState, FolderPauseGuard, Runtime, SyncProgress, SyncTrigger,
-        SyncthingApi, DURABLE_TEMP_IGNORE, PEER_HANDOFF_GRACE, PULL_ERROR_EXPLAINS_FAILURE,
-        SHUTDOWN_STOPPED, STOP_PAUSE_BUDGET, SYNC_COMPLETION_STABLE_OBSERVATIONS, SYNC_INTERVAL,
-        SYNC_POLL_INTERVAL,
+        append_durable_temp_ignore_if_missing, batch_client, batch_writers,
+        convergence_observation_is_complete, endpoint, harden_generated_config_xml,
+        hold_for_peer_handoff, read_control, refused_sync_terminal, settle_writer, stop_check,
+        sync_batch, syncthing_client, system_status, tailscale_ipv4, take_batch_writers,
+        take_writers, until_next_sync_window, valid_device_id, wait_for_exit, write_control,
+        BatchWriters, CompletionLatch, ControlState, FolderPauseGuard, Runtime, SyncProgress,
+        SyncTrigger, SyncthingApi, DURABLE_TEMP_IGNORE, PEER_HANDOFF_GRACE,
+        PULL_ERROR_EXPLAINS_FAILURE, SHUTDOWN_STOPPED, STOP_PAUSE_BUDGET,
+        SYNC_COMPLETION_STABLE_OBSERVATIONS, SYNC_INTERVAL, SYNC_POLL_INTERVAL,
     };
     use crate::bulk_mutation::{BulkMutationCoordinator, BulkMutationOutcome, LeaseRefused};
     use std::cell::Cell;
@@ -2226,7 +2277,8 @@ mod tests {
             "version": 1, "enabled": true, "apiKey": "key", "guiPort": 9
         }))
         .unwrap();
-        let client = reqwest::blocking::Client::new();
+        crate::tls::install_crypto_provider();
+        let client = batch_client().unwrap();
         let guard = FolderPauseGuard {
             api: SyncthingApi {
                 client: &client,
@@ -2316,8 +2368,9 @@ mod tests {
             checks.set(checks.get() + 1);
             checks.get() > 2
         };
+        crate::tls::install_crypto_provider();
         let (result, acknowledged) = sync_batch(
-            &reqwest::blocking::Client::new(),
+            &batch_client().unwrap(),
             &control,
             "folder",
             "device",
@@ -2349,8 +2402,9 @@ mod tests {
     fn a_batch_with_no_syncthing_to_record_does_not_resume() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let control = recording_syncthing(calls.clone());
+        crate::tls::install_crypto_provider();
         let (result, acknowledged) = sync_batch(
-            &reqwest::blocking::Client::new(),
+            &batch_client().unwrap(),
             &control,
             "folder",
             "device",
@@ -2367,6 +2421,78 @@ mod tests {
             *calls.lock().unwrap(),
             ["GET /rest/db/ignores", "POST /rest/db/ignores"]
         );
+    }
+
+    #[test]
+    fn every_async_call_to_syncthing_shares_one_client() {
+        crate::tls::install_crypto_provider();
+        assert!(std::ptr::eq(
+            syncthing_client().unwrap(),
+            syncthing_client().unwrap()
+        ));
+    }
+
+    /// The local Syncthing is plain HTTP on loopback, so neither client may need a certificate.
+    /// On Linux this runs where the system has none; on Windows it checks the clients alone.
+    #[test]
+    fn the_local_syncthing_is_reached_with_no_system_certificates() {
+        const TEST: &str =
+            "sync_sidecar::tests::the_local_syncthing_is_reached_with_no_system_certificates";
+        if !crate::tls::test_support::in_fresh_process(TEST) {
+            let empty = std::env::temp_dir().join(format!("no-certs-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&empty).unwrap();
+            let missing = empty.join("missing.pem");
+            crate::tls::test_support::run_in_fresh_process(
+                TEST,
+                &[
+                    ("SSL_CERT_FILE", missing.as_os_str()),
+                    ("SSL_CERT_DIR", empty.as_os_str()),
+                ],
+            );
+            let _ = std::fs::remove_dir_all(&empty);
+            return;
+        }
+        crate::tls::install_crypto_provider();
+        #[cfg(target_os = "linux")]
+        assert!(
+            reqwest::blocking::Client::builder().build().is_err(),
+            "this process was meant to have no system certificates"
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buffer = [0_u8; 2048];
+                let _ = stream.read(&mut buffer);
+                let reply = r#"{"myID":"STAND-IN"}"#;
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let control: ControlState = serde_json::from_value(serde_json::json!({
+            "version": 1, "enabled": true, "apiKey": "key", "guiPort": port
+        }))
+        .unwrap();
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        assert_eq!(
+            runtime.block_on(system_status(&control)),
+            Ok("STAND-IN".to_string())
+        );
+        let batch = batch_client().expect("the batch client needs no certificates");
+        assert!(batch
+            .get(endpoint(&control, "/rest/system/status"))
+            .send()
+            .unwrap()
+            .status()
+            .is_success());
     }
 
     #[test]
