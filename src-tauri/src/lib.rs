@@ -376,6 +376,9 @@ pub fn run() {
             app.handle().plugin(
                 tauri_plugin_log::Builder::default()
                     .level(log::LevelFilter::Info)
+                    // Drops the certificate verifier's line for each refused certificate, which
+                    // can name a host; see `tls::keeps_log_record`.
+                    .filter(tls::keeps_log_record)
                     .max_file_size(5_000_000)
                     .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(3))
                     .build(),

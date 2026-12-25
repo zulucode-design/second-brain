@@ -79,6 +79,24 @@ pub fn untrusted_certificate<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a
     None
 }
 
+/// Where rustls-platform-verifier logs, on every platform it checks certificates on.
+const VERIFIER_LOG_MODULE: &str = "rustls_platform_verifier::verification";
+
+/// Whether the app's log keeps a record. It drops one kind only.
+///
+/// rustls-platform-verifier logs each certificate it refuses at error level, and on Linux that
+/// line can name the host the certificate was for. Every feature already tells the person that
+/// the certificate was not trusted, so the line is dropped. The same module's warnings, about
+/// system certificates that could not be loaded, stay: they explain a real failure, and warn is
+/// the only other level it logs at above debug.
+pub fn keeps_log_record(metadata: &log::Metadata) -> bool {
+    let target = metadata.target();
+    let from_verifier = target
+        .strip_prefix(VERIFIER_LOG_MODULE)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"));
+    !(from_verifier && metadata.level() == log::Level::Error)
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     //! A local HTTPS server no system trusts, and a way to run a test in a process of its own.
@@ -356,6 +374,138 @@ mod tests {
             .send()
             .expect_err("a local client must refuse every certificate");
         assert!(untrusted_certificate(&error).is_some(), "{error:?}");
+    }
+
+    fn kept(target: &str, level: log::Level) -> bool {
+        keeps_log_record(&log::Metadata::builder().target(target).level(level).build())
+    }
+
+    #[test]
+    fn the_log_drops_the_verifiers_error_line_and_nothing_else() {
+        for module in [
+            "rustls_platform_verifier::verification::others",
+            "rustls_platform_verifier::verification::windows",
+        ] {
+            assert!(!kept(module, log::Level::Error), "{module}");
+            assert!(kept(module, log::Level::Warn), "{module}");
+        }
+        for target in [
+            "app_lib::notion::publish",
+            "reqwest::blocking::client",
+            "rustls::common_state",
+            "rustls_platform_verifier",
+            "rustls_platform_verifier::verification_elsewhere",
+        ] {
+            assert!(kept(target, log::Level::Error), "{target}");
+        }
+    }
+
+    /// Every record logged in this process, with whether the app's log keeps it.
+    struct Captured(std::sync::Mutex<Vec<(String, log::Level, String, bool)>>);
+
+    impl log::Log for Captured {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record) {
+            self.0.lock().unwrap().push((
+                record.target().to_string(),
+                record.level(),
+                record.args().to_string(),
+                keeps_log_record(record.metadata()),
+            ));
+        }
+
+        fn flush(&self) {}
+    }
+
+    static CAPTURED: Captured = Captured(std::sync::Mutex::new(Vec::new()));
+
+    /// Send every record from here on to `CAPTURED`, at the app's level. A process has one
+    /// logger, so only a test in a process of its own may call this.
+    fn capture_logs() {
+        log::set_logger(&CAPTURED).expect("no other logger in this process");
+        log::set_max_level(log::LevelFilter::Info);
+    }
+
+    fn captured() -> Vec<(String, log::Level, String, bool)> {
+        CAPTURED.0.lock().unwrap().clone()
+    }
+
+    fn from_verifier(target: &str) -> bool {
+        target.starts_with(VERIFIER_LOG_MODULE)
+    }
+
+    /// The verifier's own line for a refusal, as it really logs it, is the one record dropped.
+    #[test]
+    fn a_refused_certificate_leaves_no_verifier_line_in_the_log() {
+        const TEST: &str = "tls::tests::a_refused_certificate_leaves_no_verifier_line_in_the_log";
+        if !in_fresh_process(TEST) {
+            run_in_fresh_process(TEST, &[]);
+            return;
+        }
+        capture_logs();
+        install_crypto_provider();
+        let (server, _received) = self_signed_server();
+        let error = tokio::runtime::Runtime::new().unwrap().block_on(async {
+            reqwest::Client::builder()
+                .resolve("localhost", server)
+                .build()
+                .expect("build a client that checks certificates")
+                .get(localhost_url(server))
+                .send()
+                .await
+                .expect_err("a self-signed certificate must be refused")
+        });
+        assert!(untrusted_certificate(&error).is_some(), "{error:?}");
+
+        let records = captured();
+        let refusals: Vec<_> = records
+            .iter()
+            .filter(|(target, level, message, _)| {
+                from_verifier(target)
+                    && *level == log::Level::Error
+                    && message.starts_with("failed to verify TLS certificate")
+            })
+            .collect();
+        assert!(!refusals.is_empty(), "no refusal was logged: {records:?}");
+        let dropped: Vec<_> = records.iter().filter(|(.., kept)| !kept).collect();
+        assert_eq!(
+            dropped, refusals,
+            "only the verifier's refusal may be dropped"
+        );
+    }
+
+    /// Only Linux can be made to have no system certificates; see
+    /// `run_without_system_certificates`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_verifiers_warnings_about_unloadable_certificates_stay_in_the_log() {
+        const TEST: &str =
+            "tls::tests::the_verifiers_warnings_about_unloadable_certificates_stay_in_the_log";
+        if !in_fresh_process(TEST) {
+            run_without_system_certificates(TEST);
+            return;
+        }
+        capture_logs();
+        install_crypto_provider();
+        reqwest::blocking::Client::builder()
+            .build()
+            .expect_err("with no certificates, a client that checks them cannot be built");
+
+        let records = captured();
+        let warnings: Vec<_> = records
+            .iter()
+            .filter(|(target, level, ..)| from_verifier(target) && *level == log::Level::Warn)
+            .collect();
+        assert!(
+            warnings
+                .iter()
+                .any(|(_, _, message, _)| message.starts_with("Error loading CA root certificate")),
+            "the missing certificate file was not reported: {records:?}"
+        );
+        assert!(warnings.iter().all(|(.., kept)| *kept), "{warnings:?}");
     }
 
     /// Only Linux can be made to have no system certificates; see
