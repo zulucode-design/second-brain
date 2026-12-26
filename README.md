@@ -58,10 +58,9 @@ notes flow out, nothing flows back.
 
 Requires Rust (MSRV 1.90), Node 22.19 or newer, and pnpm.
 
-`@tauri-apps/cli` stays pinned to exactly 2.12.2 until
-[#235](https://github.com/zulucode-design/second-brain/issues/235) is done, so that nobody bumps it
-by accident; #235 waited for a CLI release with the fix from the pull request
-[tauri-apps/tauri#16336](https://github.com/tauri-apps/tauri/pull/16336).
+`@tauri-apps/cli` stays on 2.12 until
+[#274](https://github.com/zulucode-design/second-brain/issues/274) is done: from 2.13 on, every RPM
+holds a media plugin that ignores the limits of the asset protocol.
 
 ```bash
 pnpm install

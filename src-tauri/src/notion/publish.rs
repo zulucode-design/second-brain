@@ -735,7 +735,8 @@ pub(crate) mod tests {
     }
 
     fn client(base: &str) -> NotionClient {
-        NotionClient::with_base("t", base, Duration::from_millis(1))
+        crate::tls::install_crypto_provider();
+        NotionClient::with_base("t", base, Duration::from_millis(1)).expect("build the test client")
     }
 
     fn registry() -> DatabaseRegistry {

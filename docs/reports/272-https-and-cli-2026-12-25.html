@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Issues 272, 273 and 235: HTTPS and CLI verification</title>
+<style>
+body { max-width: 68rem; margin: 2rem auto; padding: 0 1rem; font: 16px/1.55 system-ui, sans-serif; color: #20252b; }
+table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
+th, td { border: 1px solid #cbd2d9; padding: .55rem; text-align: left; vertical-align: top; }
+th { background: #edf1f5; }
+code { overflow-wrap: anywhere; }
+</style>
+<main>
+<h1>Issues 272, 273 and 235: HTTPS and CLI verification</h1>
+<p>2026-12-25. The branch updates reqwest to 0.13, dirs to 7, png to 0.18 and the Tauri CLI to 2.12.6.
+It also fixes the performance script's Semantic button selector. The final tests, packages, installed checks and
+two-machine gates passed on <code>59a7d74</code>. Gate 1 broke its AI isolation rule, as disclosed below.</p>
+<p>For the person using the app, HTTPS certificates are checked against the operating system's list.
+A certificate the system trusts, for example one used by a company proxy, is now accepted; one it does not trust
+is refused. A refusal is named as a certificate problem rather than an offline server. No option disables these
+checks or adds certificates inside the app. An image refusal appears as a broken image; its reason is in the log.</p>
+
+<h2>Candidate and provenance</h2>
+<ul>
+<li>Final code candidate: <code>59a7d74d545db9098ccf06458daf35501aaf6871</code> on
+<code>fix/272-reqwest-dirs-png</code>. Every installed check and both gates reported here ran on that commit itself.</li>
+<li>Main merge: <code>bdde070c2cc8cf135ee79eea5e477c9b2f1c3efd</code> merges
+<code>25354b51d1fe98281bc641d458c64f51a69d3ee2</code>, the merge of pull request #278.
+The diff from <code>59a7d74</code> adds only the #243 and #244 reports, with no conflict.
+No result below was measured on the later merge or report commit.</li>
+<li>Kiro wrote the TLS implementation and regression tests, imported as <code>9652e5c</code> through
+<code>ae4ab19</code>. Claude applied the approved manifest and lockfile changes in
+<code>a97a2a13b2211d1b0246a62523cc496448dc7d6f</code>. Kiro's second attempt supplied
+<code>01ca58b</code> (comments), <code>b510ecb</code> (verifier log filter and tests) and
+<code>a895664</code> (#273's selector). The imports retain Kiro's authorship and cherry-pick provenance.</li>
+<li>Claude merged #244's code candidate <code>9e8c37e</code> in <code>55b7295</code> and lifted the CLI pin in
+<code>ac526f5e20196d35d14ecdf61cb46b5d6e76b66d</code>. That CLI 2.13.1 package failed the package helper's check.
+Commit <code>59a7d74</code> changes the CLI range, lockfile and README to keep CLI 2.12.6.</li>
+<li>Claude agents ran the tests, package builds and installed checks in Sol's place. Sol prepared this report from
+<code>272-m-report.md</code>, <code>272-n-report.md</code>, <code>272-p-report.md</code>, the two
+<code>272-n-*-package.txt</code> records, <code>final-f-report.md</code>, <code>final-w-report.md</code>,
+<code>270-repeat-report.md</code>, <code>272-verification3.txt</code>, <code>status.md</code>, the review records,
+git history and issues #272, #273 and #235. Package records bearing the earlier “n” name now describe <code>59a7d74</code>.</li>
+</ul>
+
+<h2>What changed</h2>
+<ul>
+<li><strong>HTTPS clients.</strong> reqwest 0.12.28 becomes 0.13.5. It keeps default features off and uses
+<code>rustls-no-provider</code>, with <code>ring</code> installed before clients are built in the app and watchdog.
+The explicit <code>query</code> feature preserves Syncthing query parameters. Failed client builds return the feature's
+own error instead of panicking. Certificate refusals remain distinct from failures to reach a server.</li>
+<li><strong>Local sync.</strong> Requests to the bundled Syncthing share one asynchronous client where settings match.
+Local HTTP clients need no system certificates and cannot use HTTPS successfully. Shutdown timeouts, retries and
+ordering remain. Offline note work does not depend on building an HTTPS client.</li>
+<li><strong>Logs.</strong> The verifier's error line for each refused certificate is dropped, because it can name the
+refused host. The feature still reports the refusal. Warnings about system certificates that cannot be loaded remain.
+The diagnostic bundle still includes the configured AI address as a setting; this change does not redact settings.</li>
+<li><strong>Other crates.</strong> dirs 6.0.0 becomes 7.0.0 and png 0.17.16 becomes 0.18.1.
+The app does not call the Windows preference-directory function that dirs changes. Its clipboard PNG calls still fit
+the new encoder. Neither upgrade needs an application-code change.</li>
+<li><strong>Performance script.</strong> <code>a895664</code> selects Semantic by its label instead of its position
+before the Ask button. No other search-mode selector under <code>scripts/</code> uses position.</li>
+</ul>
+
+<h2>Automated verification</h2>
+<p>Final results in this table are at <code>59a7d74</code>, from <code>272-p-report.md</code>.
+Fedora 45 used Node 26.15.1; Windows 11 used Node 24.19.0. Both used pnpm 11.22.0 and Rust 1.90.0,
+six Cargo jobs and lowered build priority. Fedora 45 is not yet a supported user platform under
+<a href="../adr/0012-support-windows-11-and-fedora-with-one-logical-vault.md">ADR 0012</a>.
+These runs do not replace the Fedora 44 support matrix.</p>
+<table>
+<thead><tr><th>Command and population</th><th>Fedora 45</th><th>Windows 11</th></tr></thead>
+<tbody>
+<tr><td><code>pnpm install --frozen-lockfile</code>, <code>pnpm peers check</code></td><td>Passed; no peer or engine warning</td><td>Passed; no peer or engine warning</td></tr>
+<tr><td><code>pnpm check</code></td><td>0 errors, 0 warnings</td><td>0 errors, 0 warnings</td></tr>
+<tr><td><code>pnpm test</code>, all <code>tests/*.test.mjs</code></td><td>372 passed, 1 skipped, none failed</td><td>367 passed, 6 skipped, none failed</td></tr>
+<tr><td><code>pnpm test:rust</code>, complete default Rust suite</td><td>823 passed, 10 ignored, none failed</td><td>784 passed, 9 ignored, none failed; run with <code>--locked</code></td></tr>
+<tr><td><code>pnpm verify</code>: check, JavaScript and Rust tests, rustfmt, Clippy and build</td><td>The complete command passed.</td><td>Every component passed separately, including rustfmt and Clippy over all targets with warnings denied. This was not one invocation of <code>pnpm verify</code>.</td></tr>
+<tr><td><code>cargo tree --locked</code>, normal, build and dev dependencies for Linux GNU and Windows MSVC</td><td colspan="2">One version each of reqwest 0.13.5, dirs 7.0.0 and png 0.18.1. No aws-lc, native-tls, openssl or webpki-roots. Linux's openssl-probe locates certificates; it is not OpenSSL.</td></tr>
+<tr><td>RPM and NSIS builds, package provenance</td><td>RPM built; package verification and <code>check_candidate</code> passed.</td><td>NSIS built. Full commit present in release and packaged executables.</td></tr>
+</tbody>
+</table>
+<p>The new Rust tests cover provider installation, failed client builds, local sync without certificates,
+certificate refusals and the log filter. The added tests passed in the complete suites and three focused repeats
+per test on each applicable platform. <code>272-n-report.md</code> lists their names; <code>272-p-report.md</code>
+confirms the same names and results on the final candidate. Tests that remove the system certificate list run only on Linux.</p>
+<p>Earlier evidence is separate: at <code>a97a2a1</code>, Fedora's complete verify passed and all three live Syncthing
+tests passed through <code>pnpm test:rust</code>. Windows passed Rust, rustfmt and Clippy but retained the known
+install-failure JavaScript test failure, later fixed by the #244 merge. At <code>ac526f5</code>, both machines' suites
+passed, but <code>check_candidate</code> refused the RPM. Neither earlier run substitutes for final-candidate evidence.</p>
+<p>The known frontend messages and Windows validator deferral to #246 remain. Their explanation is in the
+<a href="244-frontend-toolchain-2026-12-25.html">#244 report</a>. No Rust, Clippy, peer or engine warning was recorded
+on <code>59a7d74</code>.</p>
+
+<h2>Packages and #235</h2>
+<table>
+<thead><tr><th>Package at 59a7d74, CLI 2.12.6</th><th>Bytes</th><th>SHA-256</th></tr></thead>
+<tbody>
+<tr><td>RPM</td><td>32,310,911</td><td><code>23b1f9ac3f3e7d232bd95a78dca7a2c5bbc33356dcaab13fd1185030950d355d</code></td></tr>
+<tr><td>NSIS</td><td>21,298,569</td><td><code>8e2f1b6577de2d5ae42fe8829b299c69369d020bffb4533b2e9bf8088b43e7fe</code></td></tr>
+</tbody>
+</table>
+<p>Both packages embed the full <code>59a7d74</code> SHA. The release and packaged executable differ only by the bundle
+marker. Compared with the #244 packages at <code>9e8c37e</code>, the final RPM has the same files, modes and owners,
+and no GStreamer plugin. The NSIS payload has the same files; its installer template changes include more careful
+handling of an old uninstaller and a running app that cannot be stopped for lack of permission.</p>
+<table>
+<thead><tr><th>#235 acceptance point</th><th>Evidence and limit</th></tr></thead>
+<tbody>
+<tr><td>Upstream Tauri #16336 merged and released</td><td>The fix is in CLI 2.12.5 and 2.12.6. The package comparison at <code>59a7d74</code> confirms the prerelease version conversion.</td></tr>
+<tr><td>Replace exact pin with a caret range and update lockfile</td><td>Deviation: <code>~2.12.6</code> is a tilde range, not the caret range #235 requests. Both manifest and lockfile resolve 2.12.6.</td></tr>
+<tr><td>CI verify job bundles the RPM</td><td>The local RPM build, verification script and <code>check_candidate</code> passed at <code>59a7d74</code>. The pull request's <code>verify</code> job supplies #235's CI proof.</td></tr>
+</tbody>
+</table>
+<p>The range stays below 2.13 because that CLI adds a GStreamer media plugin not bound by the asset protocol's scope.
+The package helper refuses its directory and library entries. This was reproduced at <code>ac526f5</code>, not waived
+by widening the helper's allowed paths. The currently locked Tauri 2.12 crate does not load the plugin.
+Issue #274 covers moving the crate and CLI to 2.13 together.</p>
+<p><strong>RPM version ordering.</strong> The version inside the RPM is now <code>0.1.0~alpha.1</code>, which sorts below
+the published <code>0.1.0-alpha.1</code>. The filename still uses the app's hyphenated version.
+At <code>59a7d74</code>, throwaway Fedora 44 and 45 containers with the required libraries confirmed:
+<code>sudo dnf install ./file.rpm</code> works and says “Downgrading”; <code>rpm -U</code> refuses because the installed
+version is newer; <code>dnf upgrade ./file.rpm</code> says “Nothing to do.” The helper's explicit old-package option
+accepts it. Next release notes must explain this and give the install command. These container checks do not establish
+Fedora 45 as a supported desktop platform.</p>
+
+<h2>Installed checks</h2>
+<p>One row follows for each point of #272's “How it is verified”, including its introductory suite requirement.
+All rows use installed packages or tests at <code>59a7d74</code>, from <code>272-p-report.md</code>,
+<code>final-f-report.md</code> and <code>final-w-report.md</code>. Installed runs used synthetic notes.</p>
+<table>
+<thead><tr><th>Issue point</th><th>Fedora 45</th><th>Windows 11</th></tr></thead>
+<tbody>
+<tr><td>Complete verify, Rust and JavaScript suites</td><td>Passed, as counted above.</td><td>Complete suites and every verify component passed separately, as qualified above.</td></tr>
+<tr><td>AI over HTTPS, Notion publishing, clipping and remote images</td><td>Trusted TLS accepted for both AI protocols; requests and embeddings received the public server's HTTP 401, without a key. Clipping and remote images passed. Gate 3 published, checked and archived 5 synthetic notes through Notion.</td><td>Trusted TLS accepted; a public server returned HTTP 404, without a key. Clipping and proxied remote images passed. Gate 3 published, checked and archived 5 synthetic notes through Notion.</td></tr>
+<tr><td>Self-signed server refused with a clear message</td><td>Passed for AI status, Test Connection, requests, Ask and embeddings. Clipping and images also refused bad public certificates. No verifier refusal line or refused host appeared in logs or diagnostic exports.</td><td>Passed for AI status, Test Connection and Ask, and for clipping and images with bad certificates. No verifier refusal line or refused host appeared in logs or diagnostic exports.</td></tr>
+<tr><td>Works with no network</td><td>Passed with loopback only in a network namespace. Editing and keyword search worked; errors distinguished unreachable servers from certificate refusals.</td><td>Passed using dead proxies and a connection-list check while the network remained enabled. Notes, search, math and diagrams worked.</td></tr>
+<tr><td>Fedora starts and edits with no readable certificates</td><td>Passed. Notes saved, keyword search worked and Syncthing answered HTTP. HTTPS features gave the no-certificates reason without a panic; editing still worked afterwards.</td><td>Fedora-only requirement. Windows does not use the Linux certificate-removal test.</td></tr>
+<tr><td>Watchdog shuts Syncthing down after the app is killed</td><td>Passed twice and again without certificates. A separate installed-watchdog recorder confirmed the shutdown API request, with and without certificates, rather than merely observing a process exit.</td><td>Passed twice. Syncthing stopped after 0.83 s and 0.21 s; the app started normally afterwards.</td></tr>
+<tr><td>Pasted image saved and opens</td><td>Passed through real paste and the png 0.18 fallback. Both saved an exact 120 × 80 PNG and displayed it after restart.</td><td>Passed. An exact 120 × 80 PNG was saved and displayed.</td></tr>
+<tr><td>Settings and data remain in release folders</td><td>Passed against a copy of the profile written by v0.1.0-alpha.1 and against a fresh profile. The old release was not reinstalled for this comparison.</td><td>The retained listing shows only the usual Roaming and Local app folders. The original assertion also counted older evidence folders; its corrected condition was not rerun.</td></tr>
+<tr><td>Two-machine walkthrough and startup budget</td><td>Gate 3 passed, 23 of 23 steps. Startup median 1416 ms, maximum 1476 ms, within 3000 / 5000 ms budgets.</td><td>Gate 3 passed, 24 of 24 steps. Startup median 2719 ms, maximum 3175 ms, within 3000 / 5000 ms budgets.</td></tr>
+</tbody>
+</table>
+<p>Clipping and image checks also confirmed that private addresses and disallowed ports are refused before connecting.
+For clipping, the refusal says “The web page's certificate is not trusted by this computer”.
+The successful public TLS checks establish certificate acceptance, not a successful authenticated AI answer.
+A company-proxy certificate was not installed or tested; its acceptance follows from using the system trust list.</p>
+<p>Gate 3 ran on <code>59a7d74</code> at 01:55–01:59 UTC on 2026-12-26. Gate 1 ran on the same commit at
+02:47–04:00 UTC: sync was interrupted after 888 of 5000 notes and restarted after 4 seconds. Both machines finished
+with all 5000 notes intact, no duplicate ID, conflict copy or stray file, and two backups before sync on each machine.
+Gate 1 exited 0. The shared gate account, the older pause warning and final teardown proofs are in the
+<a href="244-frontend-toolchain-2026-12-25.html">#244 report</a>; these are the same runs.</p>
+
+<h2>Performance and #273</h2>
+<p>At <code>59a7d74</code>, the unchanged <code>perf-startup.mjs</code> and <code>perf-interactive.mjs</code> finished
+on both installed packages, and <code>perf-summary.mjs</code> passed every budget. Each used 10,005 notes and stand-in
+embeddings. Nothing was building beside the Fedora run; nothing else ran beside the Windows performance phases.
+The summaries measure the fixture and stand-in service, not live model performance.</p>
+<table>
+<thead><tr><th>#273 acceptance point</th><th>Result</th></tr></thead>
+<tbody>
+<tr><td>Pick Semantic by label</td><td><code>a895664</code> adds a labelled-button helper and uses it with Semantic, following the other harness scripts' approach.</td></tr>
+<tr><td>Complete installed Fedora run and print semantic numbers</td><td>Passed at <code>59a7d74</code>: semantic median 47 ms and p95 51 ms over 5 samples. Windows also finished, median 23.7 ms and p95 34.3 ms over 5 samples.</td></tr>
+<tr><td>No other script selects a search mode by position</td><td>The delta review at <code>ac526f5</code> confirmed the source search. No script changed between that head and <code>59a7d74</code>.</td></tr>
+</tbody>
+</table>
+<p>Windows startup at <code>59a7d74</code> has a 2719 ms median over 5 launches against a 3000 ms budget.
+The requested comparison, quoted in <code>final-w-report.md</code>, is 2657 ms for #240 at <code>f6cf91f</code>:
+a difference of 62 ms. That baseline is superseded: its editor was not editable. The corrected #240 run on the same
+commit reports 2759 ms with a restored editable note, as recorded in <code>240-vs-report.md</code> and the
+<a href="240-tantivy-027-2026-12-24.html">#240 report</a>. Its fixture had 10,006 notes.
+The 2657 ms comparison cannot establish a regression; these short, separate runs do not attribute a timing difference
+to reqwest. The candidate's own budget pass remains valid.</p>
+
+<h2>Findings outside this change</h2>
+<p>#270's repeated lost Windows sessions were traced to <code>RTSSHooks64.dll</code>, RivaTuner's overlay hook,
+inside the WebView2 browser process. At the #243 candidate <code>1f25718</code>, 3 of 60 automated sessions failed
+this way. The published v0.1.0-alpha.1 release, <code>a5c3670</code>, lost 1 of 26 control sessions the same way.
+This cause predates this branch. The original loss had no dump, so its cause cannot be proved from those repeats.
+No run with the overlay disabled was made, and the counts cannot establish a change in crash rate.</p>
+<p>#275 tracks the app remaining open without a page after WebView2 crashes, also seen in the published-release control.
+#276 tracks the uncaught <code>svelte state_unsafe_mutation</code> seen at the same steps on <code>1f25718</code>
+and <code>59a7d74</code>, without a visible effect in these checks. Both follow-ups were found during this work;
+neither was caused by these updates. Their causes and recovery fixes are outside this branch.</p>
+
+<h2>Review</h2>
+<table>
+<thead><tr><th>Round</th><th>Head and scope</th><th>Reviewer</th><th>Result</th><th>Fixes</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>a97a2a1</code>, whole branch</td><td>Claude Opus</td><td>Two P3 findings: inaccurate shared-client comment and verifier refusal lines that could disclose a host. The recorded verdict was CLEAN, but both findings required fixes.</td><td>Kiro, attempt 2: <code>01ca58b</code> corrects comments; <code>b510ecb</code> filters refusal lines and adds tests. The same attempt adds #273 in <code>a895664</code>.</td></tr>
+<tr><td>2</td><td><code>ac526f5</code>, delta</td><td>Sol</td><td>Spec, Standards and Adversarial: no findings. Confirms the two P3 repairs and selector change.</td><td>None</td></tr>
+<tr><td>3</td><td><code>ac526f5</code>, independent whole branch</td><td>Sol</td><td>Spec, Standards and Adversarial: no findings.</td><td>No review fix. The later package gate found the 2.13 RPM failure; Claude moved the CLI to <code>~2.12.6</code> in <code>59a7d74</code>, with #274 for 2.13.</td></tr>
+<tr><td>4</td><td><code>59a7d74</code>, delta</td><td>Sol</td><td>Spec, Standards and Adversarial: no findings. CLI range, lockfile and platform bindings agree.</td><td>None</td></tr>
+</tbody>
+</table>
+<p>Rounds 1 and 3 provide independent whole reviews over the branch's life. The closing whole review of the head
+carrying this report is recorded in the pull request, with its exact reviewed SHA.</p>
+
+<h2>Deviations and limits</h2>
+<ul>
+<li>Fedora 45 remains outside the supported-user-platform contract. Container package transactions on Fedora 44
+do not replace installed desktop checks on that supported release.</li>
+<li>#235 uses a tilde range instead of its requested caret range. Its CI proof is the pull request's <code>verify</code> job.
+The RPM version-order change needs an explicit next-release note.</li>
+<li>Windows ran verify's components separately. Earlier live Syncthing tests ran at <code>a97a2a1</code>;
+the final two-machine gates ran at <code>59a7d74</code>. No older result is relabelled as a final-head run.</li>
+<li>Trusted public TLS was exercised without AI keys; no authenticated real AI answer succeeded.
+The Fedora checks sent synthetic request and embedding text to a public service, which returned HTTP 401.
+Notion's successful publishing was part of Gate 3.</li>
+<li><strong>Gate 1 isolation breach, #277.</strong> At <code>59a7d74</code>, the Windows app sent 2,295 embedding requests
+with synthetic fixture notes to the test PC's own Ollama; all returned HTTP 200. The test profile kept the default
+address, and the sync command lacks an address option. The sync result passed, but this was not an isolated AI run.
+The <a href="244-frontend-toolchain-2026-12-25.html">#244 report</a> records the same breach and teardown.
+#277 tracks the harness fix.</li>
+<li>The Windows offline check used dead proxies with the network still enabled. Fedora used a network namespace.
+The first Fedora namespace attempt aborted in GTK because of the script's capability setup; the corrected run passed.</li>
+<li>Installed-check scripts needed corrections and reruns. The Windows folder assertion was corrected but not rerun;
+the retained listing supports the result. A Fedora frozen-process watchdog check was withdrawn and replaced with
+the recorder test. These were not clean first attempts.</li>
+<li>Some configured addresses remain in diagnostic settings, and unreadable-certificate warnings can name certificate
+paths. The refusal-log check is narrower than a claim that diagnostics contain no private information.</li>
+<li>The capture window's dark appearance under a light app theme was not compared with an older build.
+The semantic-search queue warning also seen in the shared gates was not traced to a cause.</li>
+<li>Final teardown left Windows on <code>59a7d74</code> and returned Fedora to <code>dc41d70</code>.
+Real configuration and window-state hashes were unchanged; AI keyring account presence was unchanged.
+No run-owned process, task, driver port or lock remained. The Windows Ollama server kept its original process and
+had no model worker left. Private retained run folders need review before sharing. Clipboard contents were replaced
+with synthetic images; previous contents were not read or restored.</li>
+<li>No tests, builds, installed checks or reviews were started while preparing this report.
+The main merge adds only reports; measured results remain tied to the candidate commits named above.
+The pull request records the closing whole review of the head carrying this report.</li>
+</ul>
+</main>
+</html>

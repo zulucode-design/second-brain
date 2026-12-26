@@ -15,12 +15,31 @@ use crate::types::AiStreamEvent;
 /// on connection setup, a request to one can hang for the OS timeout, measured in minutes,
 /// with the user watching a spinner. Only connection setup is bounded, not the whole
 /// request: a real answer legitimately takes a while to stream.
-fn client() -> Client {
+///
+/// Building it can fail: on Linux it reads the system's certificates and fails when there are
+/// none. The request then reports AI as unavailable, with the reason.
+fn client() -> Result<Client, String> {
     Client::builder()
         .connect_timeout(crate::ai_health::REQUEST_CONNECT_TIMEOUT)
         .read_timeout(crate::ai_health::REQUEST_STALL_TIMEOUT)
         .build()
-        .unwrap_or_else(|_| Client::new())
+        .map_err(|error| {
+            format!(
+                "Could not start the AI request: {}",
+                crate::tls::build_failure(&error)
+            )
+        })
+}
+
+/// A request that could not be sent, as the person waiting on it reads it. A refused
+/// certificate is named as one.
+fn send_failure(prefix: &str, error: &reqwest::Error) -> String {
+    match crate::tls::untrusted_certificate(error) {
+        Some(reason) => {
+            format!("{prefix}: the server's certificate is not trusted by this computer ({reason})")
+        }
+        None => format!("{prefix}: {error}"),
+    }
 }
 
 /// What a provider stream reports while it runs. `ai_request` tags each with its request id,
@@ -258,7 +277,7 @@ async fn stream_anthropic(
     user_message: &str,
     on_event: &(dyn Fn(StreamEvent) + Sync),
 ) -> Result<(), String> {
-    let client = client();
+    let client = client()?;
 
     let body = json!({
         "model": model,
@@ -281,7 +300,7 @@ async fn stream_anthropic(
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("Request failed: {}", e))?;
+        .map_err(|e| send_failure("Request failed", &e))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -330,7 +349,7 @@ async fn stream_openai(
     user_message: &str,
     on_event: &(dyn Fn(StreamEvent) + Sync),
 ) -> Result<(), String> {
-    let client = client();
+    let client = client()?;
 
     let is_gpt5 = model.starts_with("gpt-5");
     let token_key = if is_gpt5 {
@@ -370,7 +389,7 @@ async fn stream_openai(
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("Request failed: {}", e))?;
+        .map_err(|e| send_failure("Request failed", &e))?;
 
     if !response.status().is_success() {
         let status = response.status();
@@ -430,6 +449,7 @@ pub async fn ollama_context_window(
     let base_url = base_url.trim_end_matches('/');
     let show = ollama_get_json(
         client()
+            .ok()?
             .post(format!("{base_url}/api/show"))
             .json(&json!({ "model": model })),
         api_key,
@@ -510,7 +530,7 @@ pub async fn test_connection(
 }
 
 async fn test_anthropic(endpoint: &str, api_key: &str, model: &str) -> Result<String, String> {
-    let client = client();
+    let client = client()?;
 
     let body = json!({
         "model": model,
@@ -531,7 +551,7 @@ async fn test_anthropic(endpoint: &str, api_key: &str, model: &str) -> Result<St
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("Connection failed: {}", e))?;
+        .map_err(|e| send_failure("Connection failed", &e))?;
 
     if response.status().is_success() {
         Ok("Connection successful".to_string())
@@ -543,7 +563,7 @@ async fn test_anthropic(endpoint: &str, api_key: &str, model: &str) -> Result<St
 }
 
 async fn test_openai(url: &str, api_key: Option<&str>, model: &str) -> Result<String, String> {
-    let client = client();
+    let client = client()?;
     let is_gpt5 = model.starts_with("gpt-5");
     let token_key = if is_gpt5 {
         "max_completion_tokens"
@@ -572,7 +592,7 @@ async fn test_openai(url: &str, api_key: Option<&str>, model: &str) -> Result<St
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("Connection failed: {}", e))?;
+        .map_err(|e| send_failure("Connection failed", &e))?;
 
     if response.status().is_success() {
         Ok("Connection successful".to_string())
@@ -605,6 +625,8 @@ mod tests {
         hold_open: bool,
         requested: Option<mpsc::Sender<()>>,
     ) -> String {
+        // The test is the request's only entry point, so it installs what `run()` would.
+        crate::tls::install_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
         let address = listener.local_addr().expect("read test server address");
         std::thread::spawn(move || {
@@ -944,6 +966,7 @@ mod tests {
 
     /// Serves Ollama's `/api/show` with `show`.
     fn ollama_server(show: &'static str) -> String {
+        crate::tls::install_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -1001,6 +1024,7 @@ mod tests {
 
     #[test]
     fn an_unreachable_ollama_reports_no_context_window() {
+        crate::tls::install_crypto_provider();
         let address = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -1013,6 +1037,68 @@ mod tests {
             "m",
         ));
 
+        assert_eq!(window, None);
+    }
+
+    #[test]
+    fn a_backend_whose_certificate_is_refused_says_so_rather_than_that_it_is_down() {
+        crate::tls::install_crypto_provider();
+        let (server, received) = crate::tls::test_support::self_signed_server();
+        let base = crate::tls::test_support::localhost_url(server);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+
+        let streamed = runtime.block_on(stream_openai(
+            &format!("{base}/v1/chat/completions"),
+            None,
+            "m",
+            "s",
+            "u",
+            &|_| {},
+        ));
+        let tested = runtime.block_on(test_anthropic(&format!("{base}/v1/messages"), "key", "m"));
+
+        for error in [streamed.unwrap_err(), tested.unwrap_err()] {
+            assert!(
+                error.contains("certificate is not trusted by this computer"),
+                "{error}"
+            );
+        }
+        assert!(
+            !received.try_iter().any(|answered| answered),
+            "no request may reach a server whose certificate was refused"
+        );
+    }
+
+    /// On Linux, building the client reads the system's certificates; with none, a request must
+    /// fail with the reason rather than panic. Only Linux can be made to have none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn with_no_system_certificates_a_request_fails_with_the_reason_instead_of_panicking() {
+        const TEST: &str = "ai::tests::with_no_system_certificates_a_request_fails_with_the_reason_instead_of_panicking";
+        if !crate::tls::test_support::in_fresh_process(TEST) {
+            crate::tls::test_support::run_without_system_certificates(TEST);
+            return;
+        }
+        crate::tls::install_crypto_provider();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+
+        let error = runtime
+            .block_on(stream_openai(
+                "https://localhost:9/v1/chat/completions",
+                None,
+                "m",
+                "s",
+                "u",
+                &|_| {},
+            ))
+            .unwrap_err();
+        let window = runtime.block_on(ollama_context_window("https://localhost:9", None, "m"));
+
+        assert!(
+            error.starts_with("Could not start the AI request: "),
+            "{error}"
+        );
+        assert!(!error.contains("builder error"), "{error}");
         assert_eq!(window, None);
     }
 }

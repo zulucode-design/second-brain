@@ -58,6 +58,17 @@ async function probe(browser, platform, mode) {
     await browser.execute((target) => target.click(), element);
   }
 
+  // By its label, as alpha-walkthrough.mjs and ask-run.mjs find theirs, so a control added beside
+  // it cannot change which one is pressed.
+  async function clickLabelled(selector, label) {
+    await browser.waitUntil(async () => browser.execute((wanted, text) => [...document.querySelectorAll(wanted)]
+      .filter((element) => element.innerText.trim() === text).length === 1, selector, label), {
+      timeout: 60_000, timeoutMsg: `no single ${selector} reading "${label}" appeared`,
+    });
+    await browser.execute((wanted, text) => [...document.querySelectorAll(wanted)]
+      .find((element) => element.innerText.trim() === text).click(), selector, label);
+  }
+
   if (mode === 'all' || mode === 'editor-only') {
     await click('button[title^="Search"]');
     await browser.execute(() => {
@@ -117,7 +128,7 @@ async function probe(browser, platform, mode) {
   if (mode === 'all' || mode === 'search-only') {
     for (let run = 1; run <= 5; run += 1) {
       await click('button[title^="Search"]');
-      await click('.search-modes button:last-child');
+      await clickLabelled('.search-modes button', 'Semantic');
       await browser.execute(() => {
         const input = document.querySelector('input[placeholder="Search notes..."]');
         input.value = 'how to bake bread';

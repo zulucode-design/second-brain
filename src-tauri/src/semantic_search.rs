@@ -96,7 +96,12 @@ impl OllamaEmbeddingBackend {
             .connect_timeout(crate::ai_health::REQUEST_CONNECT_TIMEOUT)
             .timeout(crate::ai_health::REQUEST_STALL_TIMEOUT)
             .build()
-            .map_err(|error| format!("Could not start the embedding client: {error}"))?;
+            .map_err(|error| {
+                format!(
+                    "Could not start the embedding client: {}",
+                    crate::tls::build_failure(&error)
+                )
+            })?;
         // Two workers racing here each build one; the loser's is dropped, off the runtime.
         Ok(self.client.get_or_init(|| client))
     }
@@ -125,9 +130,15 @@ impl EmbeddingBackend for OllamaEmbeddingBackend {
         if let Some(token) = self.bearer_token.as_deref() {
             request = request.bearer_auth(token);
         }
-        let response = request
-            .send()
-            .map_err(|error| format!("Could not reach the embedding backend: {error}"))?;
+        let response =
+            request
+                .send()
+                .map_err(|error| match crate::tls::untrusted_certificate(&error) {
+                    Some(reason) => format!(
+                    "The embedding backend's certificate is not trusted by this computer ({reason})"
+                ),
+                    None => format!("Could not reach the embedding backend: {error}"),
+                })?;
         let status = response.status();
         if !status.is_success() {
             let detail = response.text().unwrap_or_default();
@@ -5176,6 +5187,7 @@ mod tests {
 
     #[test]
     fn the_ollama_adapter_batches_inputs_through_the_embedding_endpoint() {
+        crate::tls::install_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -5204,6 +5216,49 @@ mod tests {
         assert!(request.starts_with("POST /api/embed "));
         assert!(request.contains("\"model\":\"embeddinggemma\""));
         assert!(request.contains("\"input\":[\"first\",\"second\"]"));
+    }
+
+    #[test]
+    fn an_embedding_backend_whose_certificate_is_refused_says_so() {
+        crate::tls::install_crypto_provider();
+        let (server, received) = crate::tls::test_support::self_signed_server();
+        let backend =
+            OllamaEmbeddingBackend::new(&crate::tls::test_support::localhost_url(server), None)
+                .unwrap();
+
+        let error = backend.embed(&["first".to_string()]).unwrap_err();
+
+        assert!(
+            error.contains("certificate is not trusted by this computer"),
+            "{error}"
+        );
+        assert!(!error.starts_with("Could not reach"), "{error}");
+        assert!(
+            !received.try_iter().any(|answered| answered),
+            "no text may reach a server whose certificate was refused"
+        );
+    }
+
+    /// Only Linux can be made to have no system certificates.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn with_no_system_certificates_embedding_fails_with_the_reason() {
+        const TEST: &str =
+            "semantic_search::tests::with_no_system_certificates_embedding_fails_with_the_reason";
+        if !crate::tls::test_support::in_fresh_process(TEST) {
+            crate::tls::test_support::run_without_system_certificates(TEST);
+            return;
+        }
+        crate::tls::install_crypto_provider();
+        let backend = OllamaEmbeddingBackend::new("https://localhost:9", None).unwrap();
+
+        let error = backend.embed(&["first".to_string()]).unwrap_err();
+
+        assert!(
+            error.starts_with("Could not start the embedding client: "),
+            "{error}"
+        );
+        assert!(!error.contains("builder error"), "{error}");
     }
 
     #[test]

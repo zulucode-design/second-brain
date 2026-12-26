@@ -11,7 +11,10 @@ The backend uses `tauri-plugin-log` at `Info` level, configured in `src-tauri/sr
 directory (`%LOCALAPPDATA%\io.github.zulucodedesign.SecondBrain\logs` on Windows,
 `~/.local/share/io.github.zulucodedesign.SecondBrain/logs` on Fedora). Logs are
 machine-local and never enter the synced vault (SPEC §8). Frontend `console` output is not
-forwarded to the log file.
+forwarded to the log file. The logger drops the error line `rustls-platform-verifier` writes for
+each certificate it refuses (`tls::keeps_log_record`), because on Fedora it can name the host
+the certificate was for and each feature already tells the user, while that crate's warnings
+about system certificates it could not load stay.
 
 ## Rules
 

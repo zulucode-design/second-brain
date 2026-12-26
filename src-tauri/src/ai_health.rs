@@ -185,6 +185,9 @@ pub fn describe_failure(endpoint: &str, error: &reqwest::Error) -> String {
             PROBE_TIMEOUT.as_secs()
         );
     }
+    if let Some(reason) = crate::tls::untrusted_certificate(error) {
+        return untrusted_certificate(endpoint, reason);
+    }
     if error.is_connect() {
         return format!(
             "Could not connect to {endpoint}. Check that Ollama is running on that machine \
@@ -205,12 +208,21 @@ fn describe_probe_failure(target: &AiBackendTarget, error: &reqwest::Error) -> S
             PROBE_TIMEOUT.as_secs()
         );
     }
+    if let Some(reason) = crate::tls::untrusted_certificate(error) {
+        return untrusted_certificate(endpoint, reason);
+    }
     if error.is_connect() {
         return format!(
             "Could not connect to {endpoint}. Check that the OpenAI-compatible backend is running on that machine and that both machines are on the same private network."
         );
     }
     format!("Could not reach the OpenAI-compatible backend at {endpoint}: {error}")
+}
+
+/// The backend answered, and this computer refused its certificate, so the advice for a timeout
+/// or a failure to connect, that the machine may be asleep or off the network, does not apply.
+fn untrusted_certificate(endpoint: &str, reason: &rustls::Error) -> String {
+    format!("{endpoint} answered, but its certificate is not trusted by this computer ({reason}).")
 }
 
 /// Whether a model appears in Ollama's list of installed models.
@@ -300,7 +312,10 @@ async fn probe_with_timeout(target: &AiBackendTarget, timeout: Duration) -> AiSt
     let client = match reqwest::Client::builder().timeout(timeout).build() {
         Ok(client) => client,
         Err(e) => {
-            return AiStatus::unavailable_for(target, format!("Could not start a check: {e}"))
+            return AiStatus::unavailable_for(
+                target,
+                format!("Could not start a check: {}", crate::tls::build_failure(&e)),
+            )
         }
     };
 
@@ -494,6 +509,7 @@ mod tests {
         body: &str,
         response_delay: Duration,
     ) -> (String, Receiver<String>) {
+        crate::tls::install_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
         let address = listener.local_addr().expect("read test server address");
         let status = status.to_string();
@@ -790,6 +806,7 @@ mod tests {
 
     #[tokio::test]
     async fn openai_compatible_connection_failures_name_the_configured_backend() {
+        crate::tls::install_crypto_provider();
         let listener = TcpListener::bind("127.0.0.1:0").expect("reserve refused port");
         let endpoint = format!("http://{}", listener.local_addr().expect("read address"));
         drop(listener);
@@ -806,6 +823,31 @@ mod tests {
 
         assert!(reason.contains("OpenAI-compatible"), "{reason}");
         assert!(!reason.contains("Ollama"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn a_backend_whose_certificate_is_refused_is_not_reported_as_asleep_or_offline() {
+        crate::tls::install_crypto_provider();
+        let (server, received) = crate::tls::test_support::self_signed_server();
+        let endpoint = crate::tls::test_support::localhost_url(server);
+        for protocol in [ProbeProtocol::Ollama, ProbeProtocol::OpenAiCompatible] {
+            let target = AiBackendTarget::new(endpoint.clone(), "gemma3:4b", protocol, None, 1);
+
+            let status = probe(&target).await;
+
+            assert_eq!(status.availability, Availability::Unavailable);
+            let reason = status.reason.expect("a refused certificate is explained");
+            assert!(
+                reason.contains("certificate is not trusted by this computer"),
+                "{reason}"
+            );
+            assert!(!reason.starts_with("Could not connect"), "{reason}");
+            assert!(!reason.contains("asleep"), "{reason}");
+        }
+        assert!(
+            !received.try_iter().any(|answered| answered),
+            "no probe may reach a server whose certificate was refused"
+        );
     }
 
     #[test]
@@ -901,5 +943,28 @@ mod tests {
             known_unavailability(&AiStatus::unknown_for(&current), Some(current.id())),
             None
         );
+    }
+
+    /// Only Linux can be made to have no system certificates.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn with_no_system_certificates_a_probe_says_why_it_could_not_start() {
+        const TEST: &str =
+            "ai_health::tests::with_no_system_certificates_a_probe_says_why_it_could_not_start";
+        if !crate::tls::test_support::in_fresh_process(TEST) {
+            crate::tls::test_support::run_without_system_certificates(TEST);
+            return;
+        }
+        crate::tls::install_crypto_provider();
+        let target = ollama_test_target("https://localhost:9", "gemma3:4b", None, 1);
+
+        let status = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(probe(&target));
+
+        assert_eq!(status.availability, Availability::Unavailable);
+        let reason = status.reason.expect("the probe says why");
+        assert!(reason.starts_with("Could not start a check: "), "{reason}");
+        assert!(!reason.contains("builder error"), "{reason}");
     }
 }

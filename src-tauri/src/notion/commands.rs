@@ -120,7 +120,7 @@ fn client_for(config: &AppConfig) -> Result<NotionClient, String> {
         .token
         .filter(|token| !token.trim().is_empty())
         .ok_or_else(|| "Notion is not connected".to_string())?;
-    Ok(NotionClient::new(token))
+    NotionClient::new(token)
 }
 
 /// Everything the Settings panel needs, and nothing secret.
@@ -174,7 +174,7 @@ pub async fn notion_connect(app: AppHandle, token: String) -> Result<String, Str
         return Err("Paste the integration token from Notion".into());
     }
 
-    let name = NotionClient::new(token.clone())
+    let name = NotionClient::new(token.clone())?
         .whoami()
         .await
         .map_err(|error| error.message())?;
@@ -813,7 +813,9 @@ mod tests {
     }
 
     fn client(base: &str) -> NotionClient {
+        crate::tls::install_crypto_provider();
         NotionClient::with_base("t", base, std::time::Duration::from_millis(1))
+            .expect("build the test client")
     }
 
     fn projects_listed() -> String {

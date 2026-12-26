@@ -128,7 +128,28 @@ fn html_client(host: &str, addresses: &[SocketAddr]) -> Result<Client, SourceErr
     safe_fetch::pinned_client(host, addresses, Duration::from_secs(20))
         .redirect(Policy::none())
         .build()
-        .map_err(|_| SourceError::Unreachable("The web request could not be prepared".to_string()))
+        .map_err(|error| {
+            SourceError::Unreachable(format!(
+                "The web request could not be prepared: {}",
+                crate::tls::build_failure(&error)
+            ))
+        })
+}
+
+/// What a request that could not be sent tells the person clipping.
+///
+/// A refused certificate is named as one: "could not be reached" would send them to check a
+/// connection that works.
+fn send_failure(error: &reqwest::Error) -> SourceError {
+    if error.is_timeout() {
+        SourceError::Timeout
+    } else if crate::tls::untrusted_certificate(error).is_some() {
+        SourceError::Blocked(
+            "The web page's certificate is not trusted by this computer".to_string(),
+        )
+    } else {
+        SourceError::Unreachable("The web page could not be reached".to_string())
+    }
 }
 
 fn fetch_public_html(url: &Url) -> Result<(String, Url), SourceError> {
@@ -157,13 +178,10 @@ fn fetch_public_html_without_redirects(
     let (host, addresses) = resolve_public_host(url)?;
     let client = html_client(&host, &addresses)?;
 
-    let mut response = client.get(url.clone()).send().map_err(|error| {
-        if error.is_timeout() {
-            SourceError::Timeout
-        } else {
-            SourceError::Unreachable("The web page could not be reached".to_string())
-        }
-    })?;
+    let mut response = client
+        .get(url.clone())
+        .send()
+        .map_err(|error| send_failure(&error))?;
     if response.status().is_redirection() {
         if redirect_count >= 5 {
             return Err(SourceError::Blocked(
@@ -517,6 +535,17 @@ mod tests {
     }
 
     #[test]
+    fn a_page_whose_certificate_is_refused_is_not_reported_unreachable() {
+        let error = send_failure(&crate::tls::test_support::refused_certificate_error());
+
+        assert!(
+            matches!(&error, SourceError::Blocked(message)
+                if message == "The web page's certificate is not trusted by this computer"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn reports_login_required_statuses_distinctly() {
         for status in [
             reqwest::StatusCode::UNAUTHORIZED,
@@ -659,5 +688,28 @@ mod tests {
             .expect_err("private redirects stay blocked");
 
         assert!(matches!(error, SourceError::Blocked(_)));
+    }
+
+    /// Only Linux can be made to have no system certificates.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn with_no_system_certificates_clipping_says_the_request_could_not_be_prepared() {
+        const TEST: &str = "web_clipping::tests::with_no_system_certificates_clipping_says_the_request_could_not_be_prepared";
+        if !crate::tls::test_support::in_fresh_process(TEST) {
+            crate::tls::test_support::run_without_system_certificates(TEST);
+            return;
+        }
+        crate::tls::install_crypto_provider();
+        let address: SocketAddr = "93.184.216.34:443".parse().unwrap();
+
+        let error = html_client("example.com", &[address])
+            .expect_err("no client can check certificates here");
+
+        assert!(
+            matches!(&error, SourceError::Unreachable(message)
+                if message.starts_with("The web request could not be prepared: ")
+                    && !message.contains("builder error")),
+            "{error:?}"
+        );
     }
 }
