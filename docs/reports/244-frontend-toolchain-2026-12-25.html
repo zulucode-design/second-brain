@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Issue 244: frontend toolchain verification</title>
+<style>
+body { max-width: 68rem; margin: 2rem auto; padding: 0 1rem; font: 16px/1.55 system-ui, sans-serif; color: #20252b; }
+table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
+th, td { border: 1px solid #cbd2d9; padding: .55rem; text-align: left; vertical-align: top; }
+th { background: #edf1f5; }
+code { overflow-wrap: anywhere; }
+</style>
+<main>
+<h1>Issue 244: frontend toolchain verification</h1>
+<p>2026-12-25. The branch moves SvelteKit to 3, Vite to 8, TypeScript to 6 and WebdriverIO to 10, with their adapters,
+plugin and types. The app remains a static single-page build served by Tauri. The install-failure test now passes on
+Windows, completing the last test fix assigned to #244 by #221.</p>
+<p>The tests and packages passed on the branch's code candidate. Installed checks use the commits named below;
+the two-machine walkthrough and interrupted-sync gate passed on the combined candidate <code>59a7d74</code>.
+Gate 1 finished with 5,000 of 5,000 notes on both machines after interruption at 888 notes.
+The Windows app also sent 2,295 embedding requests with synthetic notes to the test PC's own Ollama,
+breaking the gate's isolation rule; the deviation is recorded below.</p>
+
+<h2>Candidate and provenance</h2>
+<ul>
+<li>Code candidate: <code>9e8c37e5aa65878431b7b714cd2970156a9082f5</code> on <code>fix/244-sveltekit3</code>.
+Merge <code>e2a205f4148891c87c5b6cb6d7f7dfb7809ffd2f</code> brings in main
+<code>8ae44fc438a15a034f7e564c0bf0841d49fffce0</code>, the merge of PR #271. Compared with the code candidate,
+it adds only <code>docs/reports/243-markdown-rendering-2026-12-25.html</code>. It changes no code or package input.</li>
+<li>Kiro wrote the first pass: <code>8115825</code> (configuration), <code>f595927</code> (install test),
+<code>8886954</code> (harness inputs and test), <code>9e7a3ef</code> (WebdriverIO calls), <code>7f085d0</code> (CI Node)
+and <code>52faf00</code> (documentation). Sol applied the approved versions in <code>72f35e7</code> and regenerated
+the lockfile in <code>b8c96ac</code>. Kiro's second attempt supplied <code>e8b6eb9</code>, <code>70e9fbc</code> and
+<code>9e8c37e</code>, described below. The imports retain Kiro's authorship and cherry-pick provenance.</li>
+<li>Direct tests and packages on <code>9e8c37e</code> come from <code>244-n-report.md</code>; the earlier run on
+<code>174fc043ea65bd5a080509e33b26161e2116d693</code> comes from <code>244-m-report.md</code>.
+Fedora installed checks on <code>174fc04</code> come from <code>244-fi-report.md</code>. That commit predates the CSS fix,
+its test and the README correction.</li>
+<li>The later tests, packages, gates and Windows installed checks use
+<code>59a7d74d545db9098ccf06458daf35501aaf6871</code>, on <code>fix/272-reqwest-dirs-png</code>.
+Their records are <code>272-p-report.md</code>, <code>final-f-report.md</code> and <code>final-w-report.md</code>.
+That candidate contains <code>9e8c37e</code> unchanged and adds #272 (reqwest, dirs, png and TLS work), #273
+(the performance selector) and #235 (Tauri CLI 2.12.6). The frontend package versions and application frontend remain
+those of #244. These runs therefore exercise #244's toolchain and WebdriverIO changes in the integrated app.
+They cannot rule out a failure in #244 alone that one of those additions hides.</li>
+<li>Claude agents ran the December tests, package builds and installed checks in Sol's place.
+Sol wrote this report from their records, the git history, issue #244 and issue #221.
+The review history also uses <code>status.md</code>, <code>244-verification3.txt</code> and
+<code>244-pr-disclosure.md</code>.</li>
+</ul>
+
+<h2>What changed</h2>
+<ul>
+<li><strong>Versions.</strong> SvelteKit 2.70.3 to 3.1.0, adapter-auto 7.0.1 to 8.0.0, adapter-static 3.0.10 to 4.0.0,
+vite-plugin-svelte 6.2.4 to 7.3.1, Vite 7.3.7 to 8.3.5, TypeScript 5.9.3 to 6.0.3, WebdriverIO 9.32.0 to 10.1.0
+and <code>@types/node</code> 26.2.0 to 26.6.5. The Node minimum is 22.19.0; both CI jobs stay on major 22 at or above
+that minimum. This branch keeps <code>@tauri-apps/cli</code> pinned to 2.12.2.</li>
+<li><strong>Configuration.</strong> <code>vite.config.ts</code> now passes the static adapter, the
+<code>index.html</code> fallback and the temporary <code>$lib</code> alias to <code>sveltekit()</code>.
+<code>tsconfig.json</code> extends <code>$app/tsconfig</code>, lists the project inputs and keeps strict checking.
+<code>svelte.config.js</code> is removed. Nicolas approved that removal on 2026-10-25.</li>
+<li><strong>Install failure.</strong> <code>tests/install-failure.test.mjs</code> uses a throwing
+<code>vite.config.js</code>, which SvelteKit 3 reads. It starts the pnpm command through a shell as one string,
+handles the Windows PATH key and checks the spawn error, exit status and failure marker.</li>
+<li><strong>Harness.</strong> <code>APP_SOURCES</code> tracks the configuration in <code>vite.config.ts</code> and is
+exported; its new test checks that each listed path exists. WebdriverIO 10's removed <code>executeAsync</code> calls
+become <code>execute</code> calls with async functions. The version-history selector permits the first of several
+snapshots. The other harness calls remain as they were.</li>
+<li><strong>Search overlay.</strong> Vite 8's Lightning CSS minifier dropped the standard <code>backdrop-filter</code>
+when its manually written <code>-webkit-</code> form followed it. Windows lost the overlay blur.
+<code>e8b6eb9</code> removes that duplicate line in <code>src/lib/components/SearchPanel.svelte</code>; the build supplies
+the prefixed form. This is a recorded exception to the issue's “no change under <code>src/</code>” scope.
+<code>70e9fbc</code> adds <code>tests/css-minify-prefixes.test.mjs</code>, which runs the production CSS minifier over
+the app's styles and checks that a standard property does not survive only as a vendor-prefixed one.</li>
+<li><strong>README.</strong> <code>9e8c37e</code> correctly calls upstream Tauri #16336 a pull request.</li>
+</ul>
+
+<h2>Automated verification</h2>
+<p>Direct results below are at <code>9e8c37e</code>, from <code>244-n-report.md</code>. Machines: Fedora 45 with
+Node 26.15.1 and Windows 11 with Node 24.19.0; pnpm 11.22.0 and Rust 1.90.0 on both. Cargo used six jobs, with lowered
+process priority on both machines. The issue names Fedora 44. The laptop runs Fedora 45, which is not yet a supported
+user platform under ADR 0012. These results do not substitute for the Fedora 44 support matrix.</p>
+<table>
+<thead><tr><th>Check and population</th><th>Fedora 45</th><th>Windows 11</th></tr></thead>
+<tbody>
+<tr><td><code>pnpm install --frozen-lockfile</code>, peers and engines</td><td>Passed; no peer or engine warning</td><td>Passed; no peer or engine warning</td></tr>
+<tr><td><code>pnpm check</code></td><td>0 errors, 0 warnings from svelte-check</td><td>0 errors, 0 warnings from svelte-check</td></tr>
+<tr><td><code>pnpm test</code>, all <code>tests/*.test.mjs</code></td><td>372 passed, 1 skipped, none failed</td><td>367 passed, 6 skipped, none failed</td></tr>
+<tr><td><code>pnpm test:rust</code></td><td>799 passed, 10 ignored</td><td>768 passed, 9 ignored</td></tr>
+<tr><td>CSS, install-failure and alpha-harness test files alone</td><td>33 passed, none skipped or failed</td><td>31 passed, 2 skipped, none failed</td></tr>
+<tr><td><code>pnpm build</code></td><td>Passed</td><td>Passed</td></tr>
+<tr><td><code>pnpm verify</code></td><td>Passed, including rustfmt and Clippy with warnings denied</td><td>The check, test, Rust test and build commands passed separately. No Windows Clippy run is recorded at this commit.</td></tr>
+</tbody>
+</table>
+<p>The new CSS test and the changed install-failure test passed in the complete suite and in the focused run on both
+machines. The build has <code>build/index.html</code> and <code>build/_app</code>, all 60 KaTeX fonts and no network
+address in its stylesheets. The comparison with the Vite 7 build found no lost standard CSS property on either machine;
+the control build at <code>174fc04</code> lost the search overlay's <code>backdrop-filter</code>.</p>
+<p>Both machines resolve esbuild 0.28.2 through Vite, and <code>transformWithEsbuild</code> executes.
+It is not a direct root dependency. <code>pnpm why cookie</code> finds only 2.0.1 through SvelteKit 3.1.0, with no
+override and no remaining dependency on 0.7.x.</p>
+<p><strong>Accepted messages.</strong> <code>config_option_deprecated_alias</code> appears on both machines for the
+temporary <code>$lib</code> alias. Windows also prints <code>tsconfig_invalid</code>: the dependency validator compares
+a native Windows path with a wildcard suffix using the other separator. Nicolas approved deferring this specific
+false positive to #246 on 2026-10-25. TypeScript and Svelte checking still pass; there is no warning filter or dependency
+patch. The known <code>transformWithEsbuild</code> deprecation and the large-chunk notice remain.</p>
+<p><strong>Windows and #221.</strong> The complete <code>pnpm test</code> at <code>9e8c37e</code> passes, including
+<code>tests/install-failure.test.mjs</code>, #221's last open item. The earlier package-helper skips and
+<code>damaged_config</code> Clippy fix landed through PR #245. There is no Windows Clippy evidence at <code>9e8c37e</code>:
+the current proof is <code>59a7d74</code> in <code>272-p-report.md</code>. The two parts of <code>pnpm lint:rust</code>
+ran separately there: rustfmt checking and Clippy over all targets with warnings denied; both passed. The complete
+Windows <code>pnpm test</code> there also passed, with 367 passed and 6 skipped. This is evidence from the combined
+candidate, not a Windows lint result measured on #244 alone.</p>
+<p>At <code>59a7d74</code>, Fedora's complete <code>pnpm verify</code> passed: 372 JavaScript tests passed and 1 skipped;
+823 Rust tests passed and 10 were ignored. Windows passed every component of <code>pnpm verify</code> separately:
+367 JavaScript tests passed and 6 skipped; 784 Rust tests passed and 9 were ignored. Neither suite failed.
+The older integrated #244 commit <code>3bf7ae66d39e99b15baabe980ec83f7815243ba4</code> also has an actual complete
+Windows <code>pnpm verify</code> pass recorded in <code>status.md</code>. It predates #243 and the CSS fix.</p>
+
+<h2>Packages</h2>
+<table>
+<thead><tr><th>Package</th><th>Bytes</th><th>SHA-256</th><th>Embedded commit and CLI</th></tr></thead>
+<tbody>
+<tr><td>#244 RPM</td><td>32,268,243</td><td><code>fa5a79ed4ee2a9ef768a1e0791e10d807b2b93a669e8b2ceb6276a576ef7668e</code></td><td><code>9e8c37e</code>, CLI 2.12.2</td></tr>
+<tr><td>#244 NSIS</td><td>21,327,303</td><td><code>83502e2ab2c35e6bd44c909bb8b10d2422cc1a50dececd8ddf02e7e089118871</code></td><td><code>9e8c37e</code>, CLI 2.12.2</td></tr>
+<tr><td>Combined RPM, installed for the later Fedora checks and gates</td><td>32,310,911</td><td><code>23b1f9ac3f3e7d232bd95a78dca7a2c5bbc33356dcaab13fd1185030950d355d</code></td><td><code>59a7d74</code>, CLI 2.12.6</td></tr>
+<tr><td>Combined NSIS, installed for Windows checks and gates</td><td>21,298,569</td><td><code>8e2f1b6577de2d5ae42fe8829b299c69369d020bffb4533b2e9bf8088b43e7fe</code></td><td><code>59a7d74</code>, CLI 2.12.6</td></tr>
+</tbody>
+</table>
+<p>The release and packaged executables contain each full candidate SHA; their only difference is the bundle marker.
+The direct #244 packages were built with the CLI version the issue requests. The combined packages use the later CLI
+from #235, so their installed checks do not prove the installed behavior of a CLI 2.12.2 build of <code>9e8c37e</code>.</p>
+
+<h2>Installed checks</h2>
+<p>Each row below corresponds to one point of issue #244's “How it is verified”. Commits belong to the results,
+including results carried from earlier or later candidates. The installed runs used synthetic vaults.</p>
+<table>
+<thead><tr><th>Issue point</th><th>Fedora 45</th><th>Windows 11</th></tr></thead>
+<tbody>
+<tr><td>Frozen install on a clean tree; Node at least 22.19.0; no peer or engine warning</td><td>Passed at <code>9e8c37e</code>, Node 26.15.1; fresh install. Also passed at <code>59a7d74</code>.</td><td>Passed at <code>9e8c37e</code>, Node 24.19.0. Also passed at <code>59a7d74</code>.</td></tr>
+<tr><td><code>pnpm check</code>, <code>pnpm test</code>, <code>pnpm build</code> and <code>pnpm verify</code></td><td>Passed at <code>9e8c37e</code> and <code>59a7d74</code>.</td><td>Check, test and build passed at <code>9e8c37e</code>. All verify components passed separately at <code>59a7d74</code>; the older complete verify is at <code>3bf7ae6</code>.</td></tr>
+<tr><td>esbuild still resolves for <code>transformWithEsbuild</code></td><td>Passed at <code>9e8c37e</code>; Vite's optional peer resolves and transforms TypeScript.</td><td>Passed at <code>9e8c37e</code>, with the same probe.</td></tr>
+<tr><td>Failures on main belong to #221; install-failure must pass here</td><td>No JavaScript failure at <code>9e8c37e</code>; install-failure passed.</td><td>No JavaScript failure at <code>9e8c37e</code>; install-failure passed. Clippy passed at <code>59a7d74</code>, as qualified above.</td></tr>
+<tr><td><code>pnpm tauri:dev</code> opens on port 5173 with HMR</td><td>Passed at <code>174fc04</code>: changed label appeared in the same app process without a reload.</td><td>Passed at <code>59a7d74</code>, in a separate clone: same process and document after the label change.</td></tr>
+<tr><td>Installed RPM and NSIS: full Gate 3 walkthrough and Gate 1 interrupted sync, driven by WebdriverIO 10</td><td><code>59a7d74</code>: Gate 3 passed, 23 of 23 steps. Gate 1 passed: 5,000 of 5,000 notes, no missing or changed note, duplicate ID, conflict copy or stray file; two backups before sync.</td><td><code>59a7d74</code>: Gate 3 passed, 24 of 24 steps. Gate 1 passed: interrupted at 888 of 5,000 notes, restarted after 4 seconds; all 5,000 notes arrived intact, with no duplicate ID, conflict copy or stray file; two backups before sync.</td></tr>
+<tr><td><code>perf-startup.mjs</code>, <code>perf-interactive.mjs</code> and <code>perf-summary.mjs</code> against <code>BUDGETS</code></td><td><code>174fc04</code>: startup passed; interactive stopped at the older semantic-selector fault, #273. At <code>59a7d74</code>, both unchanged scripts finished and every summary budget passed.</td><td><code>59a7d74</code>: both unchanged scripts finished and every summary budget passed.</td></tr>
+<tr><td>The Ask run, <code>scripts/ask-run.mjs</code></td><td>Ran to exit 0 at <code>174fc04</code> against a stand-in model. The result-file assertion discrepancy is described below.</td><td>The script was not run: it assumes the Fedora driver and SSH setup. Installed Ask passed against a stand-in at <code>59a7d74</code>; this is not a Windows run of the script.</td></tr>
+<tr><td>By hand on each machine: compact layout and external note viewer</td><td>Passed through scripted installed-app checks at <code>174fc04</code>, including the compact layout at 700 px and the read-only viewer.</td><td>Passed through scripted installed-app checks at <code>59a7d74</code>, including the compact layout at 700 px and the read-only viewer.</td></tr>
+</tbody>
+</table>
+<p>The Fedora <code>174fc04</code> results carry forward because the only later #244 changes are the overlay CSS fix,
+its test and the README correction. They do not verify the fixed blur. The direct CSS checks at <code>9e8c37e</code>
+and the installed Windows check at <code>59a7d74</code> do: the search and Ask panels retain the blur.</p>
+<p>Gate 1 at <code>59a7d74</code> ran once, from 02:47 to 04:00 UTC on 2026-12-26, and exited 0.
+The controller stopped Windows Syncthing by its exact PID at 03:00:14 UTC, after 888 notes had arrived.
+The app restarted after 4 seconds; both machines held all 5,000 notes at 04:00:19 UTC.
+The run waited for Syncthing's next scheduled clock-hour batch. The privacy scan found nothing, and neither machine's
+log named a certificate, a refused host or <code>rustls</code>. The restart produced a warning that the sync folder
+had not acknowledged its pause and the newer Syncthing process was left running. The same warning appears in a
+2026-10-21 run, before these changes. No gate process remained after teardown.</p>
+<p>The final teardown record in <code>final-w-report.md</code> confirms that Windows retained <code>59a7d74</code>
+and Fedora returned to its prior build, <code>dc41d70</code>, with package verification clean.
+Real configuration and window-state hashes were unchanged; the four AI keyring accounts were absent before and after.
+No run-owned process, task, driver port or lock remained. The Windows Ollama server retained its original process
+and had no model worker left. Retained run folders include private configuration copies and require review before
+sharing. The Windows clipboard contains a synthetic image; its previous content was not read or restored.</p>
+<p>The complete performance run comes from the next pull request, which includes #273's fix in <code>a895664</code>.
+On this branch, the unmodified <code>perf-interactive.mjs</code> still fails at its semantic step. That selector fault
+predates #244. The corrected copy used during the earlier Fedora run is not counted as a complete run of this branch's
+script. The later runs at <code>59a7d74</code> used 10,005 notes and stand-in embeddings; nothing was building beside
+the Fedora run, and nothing else ran beside the Windows performance phases. These budgets do not measure a live
+embedding service.</p>
+<p>The Fedora installed run at <code>174fc04</code> and Windows run at <code>59a7d74</code> also checked editing in rich
+and source modes, math, diagrams, exports, search, graph, settings, history, capture and offline work. Compared with
+the #243 build <code>1f25718</code>, saved Markdown differs only in the save time; no new console message was found.</p>
+<h3>The lost Windows sessions, #270</h3>
+<p>#270 is now closed: <code>270-repeat-report.md</code> identifies the crashes in the overlay program's
+<code>RTSSHooks64.dll</code>, and the published v0.1.0-alpha.1 release crashes the same way. This updates the #243 report's
+then-unknown cause; the original undumped loss cannot be proved to have that cause, and the app remaining open without
+its page is tracked separately in #275.</p>
+
+<h2>Review</h2>
+<table>
+<thead><tr><th>Round</th><th>Head and scope</th><th>Reviewer</th><th>Result</th><th>Fixes</th></tr></thead>
+<tbody>
+<tr><td>Older process</td><td><code>b8c96ac</code>, separate Spec and Standards sessions</td><td>Sol</td><td>Clean. The separate Windows validator finding still needed a decision.</td><td>No code fix. Nicolas approved the specific warning deferral to #246.</td></tr>
+<tr><td>1</td><td><code>174fc04</code>, whole branch</td><td>Claude Opus</td><td>P2: Vite 8 dropped the overlay's standard backdrop-filter. P3: README called upstream #16336 an issue.</td><td>Kiro, attempt 2: <code>e8b6eb9</code> fixes CSS, <code>70e9fbc</code> adds the regression test, <code>9e8c37e</code> corrects README.</td></tr>
+<tr><td>2</td><td><code>9e8c37e</code>, delta</td><td>Claude Opus</td><td>Clean</td><td>None</td></tr>
+<tr><td>3</td><td><code>9e8c37e</code>, whole branch, independent</td><td>Sol</td><td>Clean; publication still needed installed results and the report review.</td><td>None</td></tr>
+</tbody>
+</table>
+<p>Rounds 1 and 3 supply the two independent whole reviews. The older separate sessions do not replace them.
+The merge adds only the #243 report. This report is committed before its light review.
+The final review of the head that carries this report is recorded in the pull request.</p>
+
+<h2>Deviations and limits</h2>
+<ul>
+<li>Fedora 45 is outside the current supported-user-platform contract. No Fedora 44 installed result is claimed.</li>
+<li>The combined candidate and newer CLI are the stated substitutions for gates and Windows installed checks.
+They exercise #244 but cannot isolate it from the later changes. No installed run of <code>9e8c37e</code> alone is claimed.</li>
+<li>The SearchPanel CSS edit is the explicit exception to the issue's source-file restriction. The accepted alias
+message and the Windows validator deferral are exceptions to the original warning expectations.</li>
+<li>The requested compact-layout and viewer checks used scripts, real windows and key presses, rather than a separate
+by-hand session. The file-picker result for diagram export was supplied by the script.</li>
+<li>The Fedora Ask script at <code>174fc04</code> used a stand-in model and an SSH stub, not a live remote model.
+It exited 0, but its result row remained failed because the wrapper wrongly required every question to have an answer
+and treated literal text in the reply as active markup. The separate installed DOM check found no active element;
+the Ask-run HTML itself was not inspected. Windows did not run this script.</li>
+<li>On Windows at <code>59a7d74</code>, “offline” used dead proxies and a connection-list check while the network stayed
+enabled. Fedora blocked network calls with a loaded library at <code>174fc04</code> and used a network namespace at
+<code>59a7d74</code>.</li>
+<li>The Windows feature comparison at <code>59a7d74</code> saw <code>svelte state_unsafe_mutation</code> in both the
+candidate and #243, with no visible effect; its cause was not investigated and is tracked in #276.
+The capture window's dark theme under a
+light app theme was not compared with an older build.</li>
+<li>Gate 1 broke the isolation rule: the Windows app at <code>59a7d74</code> sent 2,295 embedding requests with
+synthetic fixture notes to the test PC's own Ollama. All returned HTTP 200. The gate's test profile kept the default
+address, and its sync command has no option to choose another port. The Fedora app tried its own default port,
+where no service was listening. Issue #277, “Gate 1 sends embedding requests to the machine's own Ollama”,
+tracks the harness fix. The successful sync result does not make this an isolated AI run.</li>
+<li>Some wrapper assertions failed before their scripts were corrected and rerun. The Windows folder assertion was
+corrected but not rerun; the retained listing supports the reported folder result. These are not clean first attempts.</li>
+<li>The earlier Fedora <code>174fc04</code> installed checks cannot show the later CSS repair. The built-CSS comparison
+at <code>9e8c37e</code> compares property presence, not every property value or every rendered pixel.</li>
+<li>No new tests, builds or installed checks ran while preparing this report; it records the cited runs.</li>
+</ul>
+</main>
+</html>

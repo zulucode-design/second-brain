@@ -2,5 +2,3 @@ allowBuilds:
   edgedriver: false
   esbuild: true
   geckodriver: false
-overrides:
-  cookie: 0.7.2
