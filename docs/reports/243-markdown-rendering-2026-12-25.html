@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Issue 243: markdown-it 15, KaTeX 0.19 and Mermaid 12 verification</title>
+<style>
+body { max-width: 68rem; margin: 2rem auto; padding: 0 1rem; font: 16px/1.55 system-ui, sans-serif; color: #20252b; }
+table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
+th, td { border: 1px solid #cbd2d9; padding: .55rem; text-align: left; vertical-align: top; }
+th { background: #edf1f5; }
+code { overflow-wrap: anywhere; }
+</style>
+<main>
+<h1>Issue 243: markdown-it 15, KaTeX 0.19 and Mermaid 12 verification</h1>
+<p>2026-12-25. The branch moves the three packages that draw notes and Ask answers: markdown-it 14.3.3 to 15.0.3,
+KaTeX 0.16.47 to 0.19.1 and Mermaid 11.17.2 to 12.2.0. Notes save the same text as in v0.1.0-alpha.1, Ask answers still
+hold only text and citations, and existing diagrams keep their look and layout.</p>
+<p>Tests, packages and the installed checks passed on Fedora 45 and Windows 11. The only failing test is the Windows
+one owned by #244. One event has no known cause: on Windows the candidate's app process ended by itself once in 34
+sessions (#270, described below).</p>
+
+<h2>Candidate and provenance</h2>
+<ul>
+<li>Candidate: <code>1f257188a754c9f8d19d6e1c6462b8862c6aa78b</code> on <code>fix/243-markdown-render</code>. The later merge
+of main <code>756a3f6</code> (<code>3a1700d</code>) changes no file, and the commit after it adds only this report.</li>
+<li>Kiro wrote the code in two attempts, imported with <code>cherry-pick -x</code>. The first: <code>b6e22a2</code>
+(citation types), <code>e2b27f6</code> (one parser function), <code>4dd90b0</code>, <code>30e821d</code> and
+<code>161a15c</code> (tests). The second, after the first review: <code>8f45ffd</code> (Mermaid options),
+<code>acf4725</code>, <code>3b1f006</code>, <code>6d6b285</code> (tests) and <code>c68ea9d</code> (comments).</li>
+<li>Sol changed the versions (<code>b03a9e4</code>) and regenerated the lockfile (<code>2f482f8</code>) at intake, and
+removed <code>@types/markdown-it</code> and <code>@types/katex</code>: both packages ship their own types now.</li>
+<li>Sol ran the tests, the package builds and the Fedora installed checks on the candidate. A Claude Opus agent ran the
+Windows installed checks.</li>
+</ul>
+
+<h2>What changed</h2>
+<ul>
+<li><strong>Ask</strong> (<code>src/lib/utils/ask.ts</code>). The citation rule checks <code>env.sourceCount</code> and
+<code>meta.numbers</code> before using them, without <code>any</code> or a type-check override. The disabled Markdown rules
+are the same as before.</li>
+<li><strong>Editor parser.</strong> <code>createEditorParser</code> in <code>src/lib/editor/markdown.ts</code> builds the parser
+with <code>new MarkdownIt</code>. <code>Editor.svelte</code> and the tests use the same function.</li>
+<li><strong>Mermaid options.</strong> Mermaid 12 changed its defaults: a new look, a new layout engine (ELK) and narrower
+labels. <code>mermaidOptions</code>, in the same file, sets the Mermaid 11 look, layouts and label widths. The layout is set
+per diagram type, because one top-level value would also move mindmaps and swimlanes off their own layouts. A diagram's
+own front matter still wins.</li>
+<li><strong>Dependencies.</strong> Mermaid 12 brings its own KaTeX 0.18.11 beside the app's 0.19.1. The lockfile gains 17
+package versions and drops 15.</li>
+</ul>
+
+<h2>Automated verification</h2>
+<p>At <code>1f25718</code>. Fedora 45 with Node 26.15.1, Windows 11 with Node 24.19.0; Rust 1.90.0 and pnpm 11.22.0 on both.
+The issue names Fedora 44; that machine now runs Fedora 45.</p>
+<table>
+<thead><tr><th>Check</th><th>Fedora</th><th>Windows</th></tr></thead>
+<tbody>
+<tr><td><code>pnpm check</code></td><td>0 errors, 0 warnings</td><td>0 errors, 0 warnings</td></tr>
+<tr><td><code>pnpm test</code></td><td>371 tests: 370 passed, 1 skipped</td><td>371 tests: 364 passed, 1 failed (#244), 6 skipped</td></tr>
+<tr><td>The Ask, round-trip and rendering files on their own</td><td>47 of 47 passed</td><td>47 of 47 passed</td></tr>
+<tr><td><code>pnpm test:rust</code></td><td>799 passed, 10 ignored</td><td>768 passed, 9 ignored</td></tr>
+<tr><td>rustfmt, Clippy</td><td>Passed, in a complete <code>pnpm verify</code></td><td>Not run separately</td></tr>
+<tr><td><code>pnpm build</code></td><td>Passed</td><td>Passed</td></tr>
+</tbody>
+</table>
+<p>The branch adds 24 tests: 9 in <code>tests/ask.test.mjs</code> and 15 in the new <code>tests/deps-rendering.test.mjs</code>.
+Each ran and passed by name on both machines. <code>tests/markdown-roundtrip.test.mjs</code> passes unchanged.</p>
+<p>The KaTeX fonts are in the build, one small font inlined in the stylesheet as on main, and no built stylesheet loads
+anything from a network address.</p>
+
+<h2>Packages</h2>
+<table>
+<thead><tr><th>Package</th><th>Bytes</th><th>SHA-256</th><th>Embedded commit</th></tr></thead>
+<tbody>
+<tr><td>Candidate RPM</td><td>32,318,977</td><td><code>426fc53fdc5f27d1f386bb5a3e70488657e5134c6b2b24c4c6eaaf29fd5190d6</code></td><td><code>1f25718</code></td></tr>
+<tr><td>Candidate NSIS</td><td>21,379,942</td><td><code>2e9d48539337f24d3c6d6b2bf89cae10f13004a6d3f162bc16ee23183235da4a</code></td><td><code>1f25718</code></td></tr>
+<tr><td>v0.1.0-alpha.1 RPM</td><td>30,027,694</td><td><code>7a4913a50b4b0b209e6c462281c88e50a2dcd1a57c04fb9be843e16a807f8726</code></td><td><code>a5c3670</code></td></tr>
+<tr><td>v0.1.0-alpha.1 NSIS</td><td>20,266,191</td><td><code>51d58292b38aaa967bae39f35ef780a5fd0eb1bd1df1d1af6b59487d42b47163</code></td><td><code>a5c3670</code></td></tr>
+</tbody>
+</table>
+
+<h2>Installed checks</h2>
+<p>Real installs on both machines, first v0.1.0-alpha.1 and then the candidate, on copies of one synthetic vault.</p>
+<table>
+<thead><tr><th>Check</th><th>Fedora</th><th>Windows</th></tr></thead>
+<tbody>
+<tr><td>A note with every supported Markdown feature, one letter typed, saved, reopened and saved again</td><td>Passed. Both releases save the same text; only the front matter's save time differs.</td><td>Passed, with the same rule.</td></tr>
+<tr><td>Inline and block math in the light and dark themes, valid and malformed</td><td>Passed. Fonts come from the app.</td><td>Passed. The screenshots of the two releases are pixel-identical.</td></tr>
+<tr><td>Diagrams drawn on click, a malformed one and Retry, Copy, Save as SVG and PNG</td><td>Passed. The saved and copied PNG files are byte-identical in both releases; the SVG drops a redundant <code>font-weight:normal</code>.</td><td>Passed. The copied PNG is byte-identical in both releases; the saved PNG differs by at most 1 of 255 in a colour value, as two runs of the old release also do. The SVG drops the same <code>font-weight:normal</code>.</td></tr>
+<tr><td>An Ask answer with an image, links, a script, an iframe, <code>[1]</code> and <code>[9]</code> while the app has one source</td><td>Passed. Text and one citation button, no request to any address in the answer.</td><td>Passed, with WebView2's own network log as evidence.</td></tr>
+<tr><td>The note, math and diagrams with no network</td><td>Passed</td><td>Passed. WebView2 ran behind a dead proxy for the app alone.</td></tr>
+</tbody>
+</table>
+<h3>Diagrams, v0.1.0-alpha.1 against the candidate</h3>
+<p>Flowchart and sequence diagrams were compared in the light and dark themes; class, state, ER, requirement, mindmap,
+swimlane, a flowchart with math labels and one that asks for <code>layout: elk</code> in the light theme. All 12
+keep their look, and all but the <code>layout: elk</code> one keep their layout, on both machines. On Windows, seven of
+the twelve pairs are pixel-identical. The remaining differences:</p>
+<ul>
+<li>circle nodes are a few pixels larger, in flowcharts and, on Windows, in the mindmap;</li>
+<li>cardinality labels in class diagrams are no longer cut off;</li>
+<li>mindmap nodes move by a few pixels;</li>
+<li>a diagram whose own front matter asks for <code>layout: elk</code> now gets ELK. Mermaid 11 drew it with dagre.</li>
+</ul>
+<p>Math labels inside flowcharts are drawn at the diagram's top-left corner on Fedora, in both releases, and in the right place on Windows, in both releases. That defect is older than this branch and is #269.</p>
+
+<h3>The session that ended by itself</h3>
+<p>In the first complete attempt on Windows, the candidate's WebDriver session was lost during a screenshot, just after the
+first flowchart was drawn, and the app process was gone. Nobody was using the PC. Windows recorded no application error
+and no dump, and the app's log simply stops, as it also does after a normal exit. The exit code was not recorded.</p>
+<p>The same steps then ran again with fresh profiles and with exit codes recorded: 28 candidate sessions and 8 of the old
+release completed, and every app process exited with code 0. The whole run counts 1 loss in 34 candidate sessions and none
+in 12 of the old release. That is too few to tell the releases apart, so the cause stays open and is followed in #270.</p>
+
+<h2>Review</h2>
+<table>
+<thead><tr><th>Round</th><th>Head and scope</th><th>Reviewer</th><th>Result</th><th>Fixes</th></tr></thead>
+<tbody>
+<tr><td>Older process</td><td><code>2f482f8</code>, separate Spec and Standards sessions</td><td>Sol</td><td>Clean</td><td>None</td></tr>
+<tr><td>1</td><td><code>d2f72b8</code>, whole branch</td><td>Claude Sonnet, <code>xhigh</code></td><td>One P2: Mermaid 12's new
+defaults redrew existing diagrams. One P3: a test comment claimed more than the tests check.</td><td>Kiro: <code>8f45ffd</code> to
+<code>c68ea9d</code></td></tr>
+<tr><td>2</td><td><code>c68ea9d</code>, the changes since round 1</td><td>Sol, <code>xhigh</code></td><td>Clean</td><td>None</td></tr>
+<tr><td>3</td><td><code>3a1700d</code>, whole branch</td><td>Sol, <code>xhigh</code></td><td>Clean</td><td>None</td></tr>
+</tbody>
+</table>
+<p>The older round missed the Mermaid change and does not count towards the two whole reviews the current rule asks for;
+rounds 1 and 3 are those two. The final review covers the head that carries this report and is recorded in the pull
+request.</p>
+
+<h2>Deviations and limits</h2>
+<ul>
+<li>The saved files of the two releases differ in the front matter's <code>modified</code> line, which holds the time of
+the save. Every other byte is equal, and that is what the check asks for.</li>
+<li>Copy and Save ran the app's real buttons and file writes; the answer of the system's file picker was supplied by the
+script, so the picker itself was not driven.</li>
+<li>On Windows, Sol's first two attempts stopped before any check: a fullscreen game, then a fullscreen overlay window, was
+open. A Claude Opus agent ran the checks in Sol's place at Nicolas's request.</li>
+<li>For the app's Rust process, the offline check on Windows rests on one list of open connections at the end of the
+session. The proxy covers WebView2 only.</li>
+<li>One top-level <code>layout: 'dagre'</code>, which the first review suggested, was not used: it takes mindmaps and swimlanes
+off their own layouts.</li>
+</ul>
+</main>
+</html>
