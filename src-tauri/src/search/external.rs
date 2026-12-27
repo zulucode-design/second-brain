@@ -237,6 +237,18 @@ fn apply(search: &SearchIndex, settled: Vec<PathBuf>) -> Result<AppliedChanges, 
     if let Err(error) = search.apply_note_changes(&removals, &upserts) {
         return Err(ApplyFailure::new(error, removals, upserts));
     }
+    // A path that was absent above may have been restored and indexed by the app before the
+    // removal went through, and the app's own writes are not reported again.
+    let restored: Vec<String> = removals
+        .iter()
+        .filter(|path| Path::new(path).is_file() && !is_ignored_at_flush(Path::new(path)))
+        .cloned()
+        .collect();
+    if !restored.is_empty() {
+        if let Err(error) = search.apply_note_changes(&[], &restored) {
+            return Err(ApplyFailure::new(error, removals, upserts));
+        }
+    }
     Ok(AppliedChanges { removals, upserts })
 }
 

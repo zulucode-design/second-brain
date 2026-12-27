@@ -5,7 +5,7 @@
 //! threads read, so a vault that gained 10,000 notes took over 20 seconds to open. Those
 //! notes are listed by name at open and read here, in the background.
 //!
-//! Three rules keep the result the same as reading them at open:
+//! These rules keep the result the same as reading them at open:
 //!
 //! **A note is filed before it is indexed**, so the index never records a path the note is
 //! about to move away from. Each move holds the note lock on its own, so saves fit between.
@@ -13,15 +13,18 @@
 //! **An older read never replaces a newer entry.** [`SearchIndex::put`] checks the file again
 //! under the writer lock.
 //!
+//! **A note is filed even if it is already indexed.** The watcher may index one first, so what
+//! is left to file is tracked apart from what is left to index.
+//!
 //! **The pass ends only when the vault has no note it has not tried.** Notes added, moved, or
 //! deleted meanwhile are found by comparing again. A pass that is cut short loses nothing:
 //! what it did not index is still missing from the index, so the next open continues.
 
-use super::{batches, Changes, SearchIndex, StaleNote};
+use super::{batches, is_gone, Changes, SearchIndex, StaleNote};
 use crate::state::AppState;
 use crate::vault::para;
 use crate::vault::repair::{RepairIssue, RepairStage};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -40,6 +43,11 @@ const READERS: usize = 4;
 /// How long indexed notes may wait before they become findable. A commit holds the writer
 /// lock for about 0.1 s, so committing every batch would slow both the pass and saves.
 const COMMIT_EVERY: Duration = Duration::from_secs(2);
+
+/// Another program, such as an antivirus or an editor, can hold a new note for a moment, so
+/// the notes that could not be read get this many more tries before they are reported.
+const RETRIES: usize = 3;
+const RETRY_AFTER: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Progress {
@@ -138,12 +146,9 @@ impl CatchUp {
             search,
             shared: shared.clone(),
             progress,
-            to_file: if file_notes {
-                backlog.paths()
-            } else {
-                HashSet::new()
-            },
-            issues: Vec::new(),
+            to_file: if file_notes { backlog.0 } else { Vec::new() },
+            left_out: HashSet::new(),
+            issues: HashMap::new(),
         };
         Self {
             shared,
@@ -223,11 +228,14 @@ struct Pass {
     shared: Arc<Shared>,
     progress: watch::Sender<Progress>,
     /// Notes whose category has not been checked since the vault opened.
-    to_file: HashSet<PathBuf>,
+    to_file: Vec<StaleNote>,
     tried: HashSet<String>,
     /// [`SearchIndex::rebuilds`] when `tried` was last valid.
     rebuilds: usize,
-    issues: Vec<RepairIssue>,
+    /// Notes whose last read failed.
+    left_out: HashSet<String>,
+    /// What went wrong filing a note, by its path.
+    issues: HashMap<String, RepairIssue>,
 }
 
 /// The vault was switched, so the pass has nothing left to do.
@@ -239,7 +247,7 @@ impl Pass {
     fn run_to_end(
         mut self,
         note_mutation: &Mutex<()>,
-        record: impl FnOnce(Result<(), String>, Vec<RepairIssue>),
+        record: impl FnOnce(Result<Vec<String>, String>, Vec<RepairIssue>),
     ) -> bool {
         let started = Instant::now();
         let (outcome, _mutation) = loop {
@@ -260,19 +268,28 @@ impl Pass {
         // on every note is read when it is listed.
         lock(&self.shared.unread).clear();
         match &outcome {
-            Ok(()) => log::info!("Read the vault's new notes in {:?}", started.elapsed()),
+            Ok(left_out) => log::info!(
+                "Read the vault's new notes in {:?}, all but {}",
+                started.elapsed(),
+                left_out.len()
+            ),
             Err(error) => log::error!("Could not index the vault's new notes: {error}"),
         }
-        record(outcome, std::mem::take(&mut self.issues));
+        record(
+            outcome,
+            self.issues.drain().map(|(_, issue)| issue).collect(),
+        );
         true
     }
 
     /// Index until the vault holds no note this pass has not tried, or it is cancelled.
-    fn run(&mut self, note_mutation: &Mutex<()>) -> Result<(), String> {
+    /// Returns the notes that could not be read.
+    fn run(&mut self, note_mutation: &Mutex<()>) -> Result<Vec<String>, String> {
         let readers = rayon::ThreadPoolBuilder::new()
             .num_threads(READERS)
             .build()
             .map_err(|error| error.to_string())?;
+        let mut retries = RETRIES;
         loop {
             let rebuilds = self.search.rebuilds.load(Ordering::SeqCst);
             if rebuilds != self.rebuilds {
@@ -280,14 +297,35 @@ impl Pass {
                 self.tried.clear();
             }
             let Changes { removals, upserts } = self.changes()?;
+            // A path seen as gone that is back by the next comparison is new again.
+            for path in &removals {
+                self.tried.remove(path);
+            }
+            let missing: HashSet<&str> = upserts.iter().map(|note| note.path.as_str()).collect();
+            let still_out = |path: &String| missing.contains(path.as_str());
+            let left_out: Vec<String> = self
+                .left_out
+                .iter()
+                .filter(|path| still_out(path))
+                .cloned()
+                .collect();
             // A note tried before and still different could not be read, or was edited since.
             // Whoever edited it indexes it: the save itself, or the watcher.
             let new: Vec<StaleNote> = upserts
                 .into_iter()
+                .chain(self.to_file.iter().cloned())
                 .filter(|note| self.tried.insert(note.path.clone()))
                 .collect();
             if new.is_empty() && removals.is_empty() {
-                return Ok(());
+                if left_out.is_empty() || retries == 0 || self.cancelled() {
+                    return Ok(left_out);
+                }
+                retries -= 1;
+                for path in &left_out {
+                    self.tried.remove(path);
+                }
+                std::thread::sleep(RETRY_AFTER);
+                continue;
             }
             self.search.stage(&removals, Vec::new())?;
             let mut committed = Instant::now();
@@ -302,7 +340,7 @@ impl Pass {
             }
             self.search.commit()?;
             if self.cancelled() {
-                return Ok(());
+                return Ok(Vec::new());
             }
         }
     }
@@ -330,43 +368,69 @@ impl Pass {
         if self.cancelled() {
             return Ok(Err(Cancelled));
         }
+        for note in batch {
+            self.left_out.remove(&note.path);
+            self.issues.remove(&note.path);
+        }
+        let to_file: HashSet<String> = {
+            let batch: HashSet<&str> = batch.iter().map(|note| note.path.as_str()).collect();
+            let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.to_file)
+                .into_iter()
+                .partition(|note| batch.contains(note.path.as_str()));
+            self.to_file = later;
+            now.into_iter().map(|note| note.path).collect()
+        };
         let (mut notes, unreadable) = readers.install(|| self.search.read_batch(batch));
         let mut misfiled = Vec::new();
         notes.retain(|note| {
-            let path = Path::new(&note.path);
-            let moves = self.to_file.contains(path)
-                && para::is_misfiled(&self.vault_path, path, note.category);
+            let moves = to_file.contains(&note.path)
+                && para::is_misfiled(&self.vault_path, Path::new(&note.path), note.category);
             if moves {
-                misfiled.push(path.to_path_buf());
+                misfiled.push(note.path.clone());
             }
             !moves
         });
-        for note in &unreadable {
-            if self.to_file.contains(Path::new(&note.path)) && Path::new(&note.path).exists() {
-                let issue = filing_issue(&self.vault_path, &note.path, &note.error);
-                self.issues.push(issue);
+        for note in unreadable {
+            if is_gone(&note.path) {
+                continue;
             }
+            if to_file.contains(&note.path) {
+                let issue = filing_issue(&self.vault_path, &note.path, &note.error);
+                self.issues.insert(note.path.clone(), issue);
+                // Its category is still unknown, so a later try has to check it.
+                self.to_file.extend(
+                    batch
+                        .iter()
+                        .filter(|again| again.path == note.path)
+                        .cloned(),
+                );
+            }
+            self.left_out.insert(note.path);
         }
         for path in misfiled {
-            match self.file(&path, note_mutation) {
+            match self.file(Path::new(&path), note_mutation) {
                 // The pause lets a save waiting for the note lock take it between two moves.
                 Ok(true) => std::thread::sleep(Duration::from_millis(1)),
                 // Left where it is, so index it there.
-                Ok(false) => notes.extend(self.search.read(&path.to_string_lossy()).ok()),
+                Ok(false) => match self.search.read(&path) {
+                    Ok(note) => notes.push(note),
+                    Err(_) => {
+                        self.left_out.insert(path);
+                    }
+                },
                 Err(Cancelled) => return Ok(Err(Cancelled)),
             }
         }
 
-        let unreadable: Vec<String> = unreadable.into_iter().map(|note| note.path).collect();
-        self.search.stage(&unreadable, notes)?;
+        let changed_and_unreadable = self.search.stage(&[], notes)?;
+        self.left_out.extend(changed_and_unreadable);
         let mut unread = lock(&self.shared.unread);
         for note in batch {
             unread.remove(Path::new(&note.path));
         }
         drop(unread);
         self.progress.send_modify(|progress| {
-            progress.done += batch.len();
-            progress.total = progress.total.max(progress.done);
+            progress.done = progress.total.min(progress.done + batch.len());
         });
         Ok(Ok(()))
     }
@@ -382,11 +446,9 @@ impl Pass {
             return Ok(false);
         }
         if let Err(error) = para::refile_note(&self.vault_path, path) {
-            self.issues.push(filing_issue(
-                &self.vault_path,
-                &path.to_string_lossy(),
-                &error,
-            ));
+            let path = path.to_string_lossy();
+            let issue = filing_issue(&self.vault_path, &path, &error);
+            self.issues.insert(path.to_string(), issue);
         }
         Ok(!path.exists())
     }
@@ -477,7 +539,7 @@ mod tests {
         notes: &Arc<Mutex<()>>,
         file_notes: bool,
         during: impl FnOnce(&CatchUp),
-    ) -> (Result<(), String>, Vec<RepairIssue>) {
+    ) -> (Result<Vec<String>, String>, Vec<RepairIssue>) {
         let (begin, begun) = mpsc::channel::<()>();
         let (send, outcome) = mpsc::channel();
         let notes = notes.clone();
@@ -530,7 +592,7 @@ mod tests {
 
         let (result, issues) = run(&root, &search, &Default::default(), true, |_| {});
 
-        assert_eq!((result, issues.len()), (Ok(()), 0));
+        assert_eq!((result, issues.len()), (Ok(Vec::new()), 0));
         assert!(root.join(".helixnotes/unfiled/none.md").is_file());
         let mut found = hits(&search, "marmalade");
         found.sort();
@@ -555,7 +617,7 @@ mod tests {
             assert!(pass.unread().is_empty());
         });
 
-        assert_eq!(result, Ok(()));
+        assert_eq!(result, Ok(Vec::new()));
         assert_eq!(hits(&search, "marmalade"), [note.to_str().unwrap()]);
         close(root, search);
     }
@@ -580,10 +642,45 @@ mod tests {
         write(&root.join("Areas/good.md"), Some("Areas"), "marmalade");
         let search = open(&root);
         let (result, issues) = run(&root, &search, &Default::default(), true, |_| {});
-        assert_eq!(result, Ok(()));
+        let bad = root.join("Areas/bad.md").to_str().unwrap().to_string();
+        assert_eq!(result, Ok(vec![bad]));
         assert_eq!(hits(&search, "marmalade").len(), 1);
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].key, "reconciliation:Areas/bad.md");
+        close(root, search);
+    }
+
+    #[test]
+    fn a_note_that_is_briefly_unreadable_is_filed_and_indexed_after_all() {
+        let root = vault("briefly");
+        let note = root.join("Areas/busy.md");
+        std::fs::write(&note, b"\xff\xfe").unwrap();
+        let search = open(&root);
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(RETRY_AFTER / 2);
+                write(&note, Some("Projects"), "marmalade");
+            });
+            run(&root, &search, &Default::default(), true, |_| {})
+        });
+        assert_eq!((result.0, result.1.len()), (Ok(Vec::new()), 0));
+        let filed = root.join("Projects/busy.md");
+        assert_eq!(hits(&search, "marmalade"), [filed.to_str().unwrap()]);
+        close(root, search);
+    }
+
+    #[test]
+    fn a_note_the_watcher_indexed_first_is_still_filed() {
+        let root = vault("watcher");
+        let note = root.join("Areas/wrong.md");
+        write(&note, Some("Projects"), "marmalade");
+        let search = open(&root);
+        let (result, _) = run(&root, &search, &Default::default(), true, |_| {
+            search.index_note(note.to_str().unwrap()).unwrap();
+        });
+        assert_eq!(result, Ok(Vec::new()));
+        let filed = root.join("Projects/wrong.md");
+        assert_eq!(hits(&search, "marmalade"), [filed.to_str().unwrap()]);
         close(root, search);
     }
 
@@ -640,7 +737,7 @@ mod tests {
             });
             run(&root, &search, &notes, true, |_| {}).0
         });
-        assert_eq!(result, Ok(()));
+        assert_eq!(result, Ok(Vec::new()));
 
         // What the outside program did after the last comparison is the watcher's to report.
         search.reconcile(root.to_str().unwrap()).unwrap();
@@ -680,7 +777,7 @@ mod tests {
                 pass.run_to_end(&notes, |result, _| ended.send(result).unwrap());
             },
         );
-        assert_eq!(outcome.recv().unwrap(), Ok(()));
+        assert_eq!(outcome.recv().unwrap(), Ok(Vec::new()));
         assert_eq!(hits(&search, "marmalade").len(), 1);
         pass.stop();
         close(root, search);

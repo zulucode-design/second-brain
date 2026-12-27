@@ -187,8 +187,9 @@ rewritten to match the folder. Reconciliation runs when a vault opens, so no oth
 can leave a note stored somewhere its category does not allow.
 
 Reconciliation has to read each note. When a vault opens with more than 200 notes that are
-new or changed since it was last open, those are read after the window is usable instead,
-because an antivirus that checks each new file makes 10,000 of them take over 20 seconds.
+new or changed since it was last open, the window does not wait for them: they are read in
+the background, because an antivirus that checks each new file makes 10,000 of them take over
+20 seconds.
 Until they are read:
 
 - The note list shows them by file name and file date, without tags or preview, and says how
@@ -200,6 +201,9 @@ Until they are read:
   restore, import, the Notion push, retrying repairs, rebuilding keyword search, and the
   search for unused attachments wait until every new note is read. Writing, creating, and
   deleting notes does not wait.
+
+A note that cannot be read is tried again a few times, then named in the repair banner as
+missing from search.
 
 Closing the app meanwhile loses nothing: the next open continues with the notes not yet read.
 

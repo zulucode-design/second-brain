@@ -273,6 +273,11 @@ fn is_missing(error: &walkdir::Error) -> bool {
         .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// Whether nothing is at `path`, as opposed to something that cannot be looked at now.
+fn is_gone(path: &str) -> bool {
+    matches!(Path::new(path).try_exists(), Ok(false))
+}
+
 /// Split `notes` so that one batch never holds more than [`BATCH_NOTES`] or, unless a single
 /// note is larger, [`BATCH_BYTES`].
 fn batches(notes: &[StaleNote]) -> Vec<&[StaleNote]> {
@@ -479,37 +484,42 @@ impl SearchIndex {
     ///
     /// Another writer may have held the lock since, so the file is checked again under it:
     /// an older read must not replace a newer entry, and a note deleted in between must not
-    /// come back.
-    fn put(&self, writer: &IndexWriter, note: ReadNote) -> Result<(), String> {
-        writer.delete_term(Term::from_field_text(self.path_field, &note.path));
-        let document = match fs::metadata(&note.path) {
-            Ok(metadata) if content_fingerprint(&metadata) == note.fingerprint => note.document,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            // An unreadable note keeps what was read. Its fingerprint no longer matches, so
-            // the next reconcile reads it again.
+    /// come back. False when the note changed and cannot be read now; its entry is kept.
+    fn put(&self, writer: &IndexWriter, note: ReadNote) -> Result<bool, String> {
+        let term = Term::from_field_text(self.path_field, &note.path);
+        let current = match fs::metadata(&note.path) {
+            Ok(metadata) if content_fingerprint(&metadata) == note.fingerprint => Some(note),
             _ => match self.read(&note.path) {
-                Ok(newer) => newer.document,
-                Err(_) if !Path::new(&note.path).exists() => return Ok(()),
-                Err(_) => note.document,
+                Ok(newer) => Some(newer),
+                Err(_) if is_gone(&note.path) => None,
+                Err(_) => return Ok(false),
             },
         };
-        writer
-            .add_document(document)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        writer.delete_term(term);
+        if let Some(note) = current {
+            writer
+                .add_document(note.document)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(true)
     }
 
-    /// Hand notes to the index without publishing them; [`Self::commit`] does that.
-    fn stage(&self, removals: &[String], notes: Vec<ReadNote>) -> Result<(), String> {
+    /// Hand notes to the index without publishing them; [`Self::commit`] does that. Returns
+    /// the notes that changed since and could not be read again.
+    fn stage(&self, removals: &[String], notes: Vec<ReadNote>) -> Result<Vec<String>, String> {
         let guard = self.writer.lock().map_err(|error| error.to_string())?;
         let writer = guard.as_ref().ok_or("Writer not available")?;
         for path in removals {
             writer.delete_term(Term::from_field_text(self.path_field, path));
         }
+        let mut left_out = Vec::new();
         for note in notes {
-            self.put(writer, note)?;
+            let path = note.path.clone();
+            if !self.put(writer, note)? {
+                left_out.push(path);
+            }
         }
-        Ok(())
+        Ok(left_out)
     }
 
     fn commit(&self) -> Result<(), String> {
@@ -517,8 +527,8 @@ impl SearchIndex {
         commit_index(guard.as_mut().ok_or("Writer not available")?)
     }
 
-    /// Read a batch in parallel. A note that cannot be read is left out, as in a rebuild:
-    /// one bad file must not keep every other note out of search.
+    /// Read a batch in parallel, keeping the notes that could not be read apart: one bad file
+    /// must not keep every other note out of search.
     fn read_batch(&self, batch: &[StaleNote]) -> (Vec<ReadNote>, Vec<UnreadableNote>) {
         batch
             .par_iter()
@@ -537,12 +547,29 @@ impl SearchIndex {
             })
     }
 
-    pub fn rebuild(&self, vault_path: &str) -> Result<(), String> {
+    /// Index `notes` without publishing them, and return those that could not be read.
+    fn index_all(&self, notes: &[StaleNote]) -> Result<Vec<String>, String> {
+        let mut left_out = Vec::new();
+        for batch in batches(notes) {
+            let (read, unreadable) = self.read_batch(batch);
+            let (gone, unreadable): (Vec<String>, Vec<String>) = unreadable
+                .into_iter()
+                .map(|note| note.path)
+                .partition(|path| is_gone(path));
+            left_out.extend(self.stage(&gone, read)?);
+            left_out.extend(unreadable);
+        }
+        Ok(left_out)
+    }
+
+    /// Index every note anew. Returns the notes that could not be read, which search leaves out.
+    pub fn rebuild(&self, vault_path: &str) -> Result<Vec<String>, String> {
         let mut writer_guard = self.writer.lock().map_err(|e| e.to_string())?;
         let writer = writer_guard.as_mut().ok_or("Writer not available")?;
 
         self.rebuilds.fetch_add(1, Ordering::SeqCst);
         writer.delete_all_documents().map_err(|e| e.to_string())?;
+        let mut left_out = Vec::new();
 
         let vault_root = Path::new(vault_path);
 
@@ -556,13 +583,17 @@ impl SearchIndex {
             })
         {
             let path_str = entry.path().to_string_lossy().to_string();
-            if let Ok(note) = self.read(&path_str) {
-                let _ = writer.add_document(note.document);
+            match self.read(&path_str) {
+                Ok(note) => {
+                    let _ = writer.add_document(note.document);
+                }
+                Err(_) if is_gone(&path_str) => {}
+                Err(_) => left_out.push(path_str),
             }
         }
 
         commit_index(writer)?;
-        Ok(())
+        Ok(left_out)
     }
 
     pub fn index_note(&self, path: &str) -> Result<(), String> {
@@ -571,7 +602,9 @@ impl SearchIndex {
         let mut writer_guard = self.writer.lock().map_err(|e| e.to_string())?;
         let writer = writer_guard.as_mut().ok_or("Writer not available")?;
 
-        self.put(writer, note)?;
+        if !self.put(writer, note)? {
+            return Err("The note changed and could not be read again".to_string());
+        }
 
         commit_index(writer)?;
         Ok(())
@@ -607,7 +640,9 @@ impl SearchIndex {
             writer.delete_term(Term::from_field_text(self.path_field, path));
         }
         for note in notes {
-            self.put(writer, note)?;
+            if !self.put(writer, note)? {
+                return Err("A note changed and could not be read again".to_string());
+            }
         }
         commit_index(writer)
     }
@@ -732,9 +767,11 @@ impl SearchIndex {
     ///
     /// Fails safe: any error scanning the vault or the index falls back to a full
     /// `rebuild`, the same way the incremental write paths already do.
-    pub fn reconcile(&self, vault_path: &str) -> Result<(), String> {
+    ///
+    /// Returns the notes that could not be read. They keep the entry they had, if any.
+    pub fn reconcile(&self, vault_path: &str) -> Result<Vec<String>, String> {
         match self.try_reconcile(vault_path) {
-            Ok(()) => Ok(()),
+            Ok(left_out) => Ok(left_out),
             Err(error) => {
                 log::warn!("Index reconciliation failed ({error}); falling back to a full rebuild");
                 self.rebuild(vault_path)
@@ -742,18 +779,21 @@ impl SearchIndex {
         }
     }
 
-    fn try_reconcile(&self, vault_path: &str) -> Result<(), String> {
+    fn try_reconcile(&self, vault_path: &str) -> Result<Vec<String>, String> {
         let changes = self.changes(vault_path)?;
         if changes.upserts.is_empty() && changes.removals.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         self.stage(&changes.removals, Vec::new())?;
-        for batch in batches(&changes.upserts) {
-            let (notes, unreadable) = self.read_batch(batch);
-            let unreadable: Vec<String> = unreadable.into_iter().map(|note| note.path).collect();
-            self.stage(&unreadable, notes)?;
+        let mut left_out = self.index_all(&changes.upserts)?;
+        if !left_out.is_empty() {
+            // Another program may only have held them for a moment.
+            let mut again = changes.upserts;
+            again.retain(|note| left_out.contains(&note.path));
+            left_out = self.index_all(&again)?;
         }
-        self.commit()
+        self.commit()?;
+        Ok(left_out)
     }
 
     /// Compare the vault with the index, reading only metadata.
@@ -920,6 +960,29 @@ mod tests {
         assert_eq!(sizes(&[1; BATCH_NOTES + 1]), [BATCH_NOTES, 1]);
         assert_eq!(sizes(&[BATCH_BYTES, 1]), [1, 1]);
         assert_eq!(sizes(&[1, BATCH_BYTES * 2, 1]), [1, 1, 1]);
+    }
+
+    #[test]
+    fn a_note_that_cannot_be_read_again_keeps_its_newer_entry_and_is_reported() {
+        let root = std::env::temp_dir().join(format!("search-unreadable-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let index = SearchIndex::new_in_memory().unwrap();
+        let note = root.join("note.md");
+        let path = note.to_str().unwrap();
+        std::fs::write(&note, "first version").unwrap();
+        let older = index.read(path).unwrap();
+        std::fs::write(&note, "second and longer version").unwrap();
+        index.index_note(path).unwrap();
+        std::fs::write(&note, b"\xff\xfe not text").unwrap();
+
+        assert_eq!(index.stage(&[], vec![older]).unwrap(), [path]);
+        index.commit().unwrap();
+        assert_eq!(index.search("second", 10).unwrap().len(), 1);
+        let vault = root.to_str().unwrap();
+        assert_eq!(index.reconcile(vault).unwrap(), [path]);
+        assert_eq!(index.search("second", 10).unwrap().len(), 1);
+        assert_eq!(index.rebuild(vault).unwrap(), [path]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -12,10 +12,7 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tauri_plugin_fs::FsExt;
 
-fn publish_repair_status(
-    state: &State<'_, AppState>,
-    status: repair::RepairStatus,
-) -> Result<(), String> {
+fn publish_repair_status(state: &AppState, status: repair::RepairStatus) -> Result<(), String> {
     *state
         .repair_status
         .lock()
@@ -32,7 +29,7 @@ fn publish_repair_status(
 }
 
 fn record_repair_issue(
-    state: &State<'_, AppState>,
+    state: &AppState,
     vault_path: &str,
     issue: repair::RepairIssue,
 ) -> Result<(), String> {
@@ -40,7 +37,7 @@ fn record_repair_issue(
 }
 
 fn update_repair_status(
-    state: &State<'_, AppState>,
+    state: &AppState,
     vault_path: &str,
     update: impl FnOnce(&mut repair::RepairStatus),
 ) -> Result<(), String> {
@@ -68,24 +65,52 @@ fn update_repair_status(
     publish_repair_status(state, status)
 }
 
+/// Record how bringing the search index up to date went, given the notes it left out.
+fn settle_search(
+    status: &mut repair::RepairStatus,
+    vault_path: &str,
+    outcome: Result<Vec<String>, String>,
+    failure: &str,
+) {
+    let (message, paths) = match outcome {
+        Ok(left_out) if left_out.is_empty() => {
+            status.clear_stage(repair::RepairStage::Search);
+            return;
+        }
+        Ok(mut left_out) => {
+            let message = format!(
+                "Notes that could not be read and are missing or out of date in search: {}",
+                left_out.len()
+            );
+            left_out.sort();
+            left_out.truncate(20);
+            (message, left_out)
+        }
+        Err(error) => (format!("{failure}: {error}"), vec![vault_path.to_string()]),
+    };
+    status.record(repair::RepairIssue {
+        key: "search:index".to_string(),
+        stage: repair::RepairStage::Search,
+        message,
+        paths,
+    });
+}
+
 /// Publish what the background pass over a vault's new notes found: the same issues opening
 /// the vault records for notes it reads itself.
 pub(crate) fn record_catch_up_outcome(
     state: &State<'_, AppState>,
     vault_path: &str,
-    outcome: Result<(), String>,
+    outcome: Result<Vec<String>, String>,
     filing_issues: Vec<repair::RepairIssue>,
 ) {
     let result = update_repair_status(state, vault_path, |status| {
-        match outcome {
-            Ok(()) => status.clear_stage(repair::RepairStage::Search),
-            Err(error) => status.record(repair::RepairIssue {
-                key: "search:index".to_string(),
-                stage: repair::RepairStage::Search,
-                message: format!("Indexing the vault's new notes failed: {error}"),
-                paths: vec![vault_path.to_string()],
-            }),
-        }
+        settle_search(
+            status,
+            vault_path,
+            outcome,
+            "Indexing the vault's new notes failed",
+        );
         for issue in filing_issues {
             status.record(issue);
         }
@@ -187,8 +212,14 @@ pub(crate) fn rebuild_after_failed_index_update(
     incremental_error: &str,
     paths: Vec<String>,
 ) -> Result<(), String> {
-    let Err(rebuild_error) = search.rebuild(vault_path) else {
-        return Ok(());
+    let rebuild_error = match search.rebuild(vault_path) {
+        Ok(left_out) if left_out.is_empty() => return Ok(()),
+        Ok(left_out) => {
+            return update_repair_status(state, vault_path, |status| {
+                settle_search(status, vault_path, Ok(left_out), "")
+            })
+        }
+        Err(error) => error,
     };
     record_repair_issue(
         state,
@@ -368,7 +399,12 @@ fn rebuild_search_now(
         .ok()
         .and_then(|guard| guard.clone());
     if let Some(search) = search {
-        if let Err(error) = search.rebuild(vault_path) {
+        let outcome = search.rebuild(vault_path);
+        if matches!(&outcome, Ok(left_out) if !left_out.is_empty()) {
+            update_repair_status(state, vault_path, |status| {
+                settle_search(status, vault_path, outcome, "")
+            })?;
+        } else if let Err(error) = outcome {
             record_repair_issue(
                 state,
                 vault_path,
@@ -558,15 +594,13 @@ fn open_vault_path(
     // backlog the background pass does it, and settles the search issue when it ends.
     if backlog.is_some() {
         log::info!("Reading the vault's new notes in the background");
-    } else if let Err(error) = search.reconcile(&path) {
-        repair_status.record(repair::RepairIssue {
-            key: "search:index".to_string(),
-            stage: repair::RepairStage::Search,
-            message: format!("Search index update while opening the vault failed: {error}"),
-            paths: vec![path.clone()],
-        });
     } else {
-        repair_status.clear_stage(repair::RepairStage::Search);
+        settle_search(
+            &mut repair_status,
+            &path,
+            search.reconcile(&path),
+            "Search index update while opening the vault failed",
+        );
     }
 
     repair::save(&path, &repair_status)?;
@@ -2564,7 +2598,10 @@ pub async fn reindex(state: State<'_, AppState>) -> Result<(), String> {
         .map_err(|error| error.to_string())?
         .clone()
         .ok_or("Search index not initialized")?;
-    search.rebuild(&vault_path)
+    let left_out = search.rebuild(&vault_path)?;
+    update_repair_status(&state, &vault_path, |status| {
+        settle_search(status, &vault_path, Ok(left_out), "")
+    })
 }
 
 #[tauri::command]
@@ -2622,8 +2659,8 @@ pub async fn retry_repairs(state: State<'_, AppState>) -> Result<repair::RepairS
             .map_err(|error| error.to_string())?
             .clone()
             .ok_or("Search index not initialized")?;
-        if search.rebuild(&vault_path).is_ok() {
-            status.clear_stage(repair::RepairStage::Search);
+        if let Ok(left_out) = search.rebuild(&vault_path) {
+            settle_search(&mut status, &vault_path, Ok(left_out), "");
         }
     }
 
@@ -2656,16 +2693,12 @@ pub async fn retry_repairs(state: State<'_, AppState>) -> Result<repair::RepairS
             .map_err(|error| error.to_string())?
             .clone()
             .ok_or("Search index not initialized")?;
-        if let Err(error) = search.rebuild(&vault_path) {
-            status.record(repair::RepairIssue {
-                key: "search:index".to_string(),
-                stage: repair::RepairStage::Search,
-                message: format!("Search rebuild after reconciliation failed: {error}"),
-                paths: vec![vault_path.clone()],
-            });
-        } else {
-            status.clear_stage(repair::RepairStage::Search);
-        }
+        settle_search(
+            &mut status,
+            &vault_path,
+            search.rebuild(&vault_path),
+            "Search rebuild after reconciliation failed",
+        );
     }
 
     repair::save(&vault_path, &status)?;
@@ -3342,7 +3375,13 @@ mod catch_up_outcome_tests {
             .unwrap()
             .has_stage(repair::RepairStage::Search));
 
-        record_catch_up_outcome(&state, path, Ok(()), vec![filing]);
+        let left_out = vec![vault.join("Areas/a.md").to_str().unwrap().to_string()];
+        record_catch_up_outcome(&state, path, Ok(left_out.clone()), Vec::new());
+        let saved = repair::load(path).unwrap();
+        assert_eq!(saved.issues.len(), 1);
+        assert_eq!(saved.issues[0].paths, left_out);
+
+        record_catch_up_outcome(&state, path, Ok(Vec::new()), vec![filing]);
         let saved = repair::load(path).unwrap();
         assert!(!saved.has_stage(repair::RepairStage::Search));
         assert!(saved.has_stage(repair::RepairStage::Reconciliation));
@@ -3518,7 +3557,12 @@ fn reconcile_settings_and_search(state: &AppState, vault_path: &str) -> Result<(
         .ok()
         .and_then(|guard| guard.clone())
     {
-        search.reconcile(vault_path)?;
+        let left_out = search.reconcile(vault_path)?;
+        if !left_out.is_empty() {
+            update_repair_status(state, vault_path, |status| {
+                settle_search(status, vault_path, Ok(left_out), "")
+            })?;
+        }
     }
     Ok(())
 }
