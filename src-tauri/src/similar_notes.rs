@@ -666,7 +666,7 @@ fn notes_still_settled(state: &AppState, leases: usize) -> Option<MutexGuard<'_,
 
 /// The open vault and its semantic index, one lock at a time: renaming a notebook holds `config`
 /// while it takes the index slot. The slot read again shows no vault switch came between the two.
-fn open_index(state: &AppState) -> Option<(Arc<SemanticIndex>, String)> {
+pub(crate) fn open_index(state: &AppState) -> Option<(Arc<SemanticIndex>, String)> {
     let index = state.semantic_index.lock().ok()?.clone()?;
     let vault = state.config.lock().ok()?.active_vault.clone()?;
     let still = state.semantic_index.lock().ok()?.clone()?;

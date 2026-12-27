@@ -275,7 +275,13 @@ pub(crate) fn is_missing(error: &walkdir::Error) -> bool {
 
 /// Whether nothing is at `path`, as opposed to something that cannot be looked at now.
 fn is_gone(path: &str) -> bool {
-    matches!(Path::new(path).try_exists(), Ok(false))
+    fs::metadata(path).is_err_and(|error| is_absent(&error))
+}
+
+/// Whether a path is known not to be there, rather than out of reach.
+pub(crate) fn is_absent(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(error.kind(), NotFound | NotADirectory)
 }
 
 /// Split `notes` so that one batch never holds more than [`BATCH_NOTES`] or, unless a single
@@ -327,14 +333,23 @@ fn content_fingerprint(metadata: &std::fs::Metadata) -> String {
 
 /// Whether walking the vault now would find `path` as a note, spelled exactly like this: on
 /// Windows a note renamed only in case still answers to its old name.
-fn is_note_now(path: &str, vault_root: &Path) -> bool {
+fn is_note_now(path: &str, vault_root: &Path) -> std::io::Result<bool> {
     let path = Path::new(path);
-    let walked = || {
-        let relative = path.strip_prefix(vault_root).ok()?;
-        let expected = fs::canonicalize(vault_root).ok()?.join(relative);
-        Some(fs::canonicalize(path).ok()? == expected)
+    let relative = match path.strip_prefix(vault_root) {
+        Ok(relative) if !is_ignored_by_index(path, vault_root) => relative,
+        _ => return Ok(false),
     };
-    !is_ignored_by_index(path, vault_root) && path.is_file() && walked() == Some(true)
+    let walked = || {
+        Ok(fs::metadata(path)?.is_file()
+            && fs::canonicalize(path)? == fs::canonicalize(vault_root)?.join(relative))
+    };
+    walked().or_else(|error| {
+        if is_absent(&error) {
+            Ok(false)
+        } else {
+            Err(error)
+        }
+    })
 }
 
 /// Whether `path` sits in a part of the vault the index ignores.
@@ -519,7 +534,8 @@ impl SearchIndex {
     /// Hand notes to the index without publishing them; [`Self::commit`] does that. Returns
     /// the notes that changed since and could not be read again.
     ///
-    /// A removal is checked again too: a note that is back since may have a newer entry.
+    /// A removal is checked again too: a note that is back since may have a newer entry. One
+    /// that cannot be checked keeps its entry and is returned.
     fn stage(
         &self,
         vault_path: &str,
@@ -528,12 +544,16 @@ impl SearchIndex {
     ) -> Result<Vec<String>, String> {
         let guard = self.writer.lock().map_err(|error| error.to_string())?;
         let writer = guard.as_ref().ok_or("Writer not available")?;
+        let mut left_out = Vec::new();
         for path in removals {
-            if !is_note_now(path, Path::new(vault_path)) {
-                writer.delete_term(Term::from_field_text(self.path_field, path));
+            match is_note_now(path, Path::new(vault_path)) {
+                Ok(true) => {}
+                Ok(false) => {
+                    writer.delete_term(Term::from_field_text(self.path_field, path));
+                }
+                Err(_) => left_out.push(path.clone()),
             }
         }
-        let mut left_out = Vec::new();
         for note in notes {
             let path = note.path.clone();
             if !self.put(writer, note)? {
@@ -816,7 +836,7 @@ impl SearchIndex {
         if changes.upserts.is_empty() && changes.removals.is_empty() {
             return Ok(Vec::new());
         }
-        self.stage(vault_path, &changes.removals, Vec::new())?;
+        let kept = self.stage(vault_path, &changes.removals, Vec::new())?;
         let mut left_out = self.index_all(vault_path, &changes.upserts)?;
         if !left_out.is_empty() {
             // Another program may only have held them for a moment.
@@ -825,6 +845,7 @@ impl SearchIndex {
             left_out = self.index_all(vault_path, &again)?;
         }
         self.commit()?;
+        left_out.extend(kept);
         Ok(left_out)
     }
 
@@ -1055,6 +1076,34 @@ mod tests {
         std::fs::set_permissions(&denied, mode(0o755)).unwrap();
         if denied_here {
             assert_eq!(left_out, [denied.to_str().unwrap()]);
+        }
+        assert_eq!(index.search("marmalade", 10).unwrap().len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_that_cannot_be_checked_keeps_its_entry_and_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("search-unchecked-{}", Uuid::new_v4()));
+        let folder = root.join("Projects");
+        std::fs::create_dir_all(&folder).unwrap();
+        let note = folder.join("note.md");
+        std::fs::write(&note, "marmalade").unwrap();
+        let path = note.to_str().unwrap();
+        let index = SearchIndex::new_in_memory().unwrap();
+        index.rebuild(root.to_str().unwrap()).unwrap();
+
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&folder, mode(0o000)).unwrap();
+        // Root reaches it anyway, so there is nothing to test then.
+        let denied = std::fs::metadata(&note).is_err();
+        let kept = index.stage(root.to_str().unwrap(), &[path.to_string()], Vec::new());
+        std::fs::set_permissions(&folder, mode(0o755)).unwrap();
+        index.commit().unwrap();
+
+        if denied {
+            assert_eq!(kept.unwrap(), [path]);
         }
         assert_eq!(index.search("marmalade", 10).unwrap().len(), 1);
         std::fs::remove_dir_all(root).unwrap();

@@ -30,7 +30,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Manager};
 use walkdir::WalkDir;
 
-use crate::search::{is_missing, SearchIndex};
+use crate::search::{is_absent, is_missing, SearchIndex};
 use crate::semantic_search::SemanticIndex;
 use crate::state::AppState;
 
@@ -262,9 +262,20 @@ fn apply(search: &SearchIndex, settled: Vec<PathBuf>) -> Result<AppliedChanges, 
     }
     // A path that was absent above may have been restored and indexed by the app before the
     // removal went through, and the app's own writes are not reported again.
-    let (restored, removals): (Vec<String>, Vec<String>) = removals
-        .into_iter()
-        .partition(|path| Path::new(path).is_file() && !is_ignored_at_flush(Path::new(path)));
+    let mut restored = Vec::new();
+    let mut gone = Vec::new();
+    for path in removals {
+        match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() && !is_ignored_at_flush(Path::new(&path)) => {
+                restored.push(path);
+            }
+            Err(error) if !is_absent(&error) => {
+                return Err(ApplyFailure::new(error.to_string(), vec![path], upserts));
+            }
+            _ => gone.push(path),
+        }
+    }
+    let removals = gone;
     if !restored.is_empty() {
         if let Err(error) = search.apply_note_changes(&[], &restored) {
             return Err(ApplyFailure::new(error, removals, restored));
@@ -326,13 +337,10 @@ impl ApplyFailure {
 }
 
 /// The semantic index of `vault_path`, or `None` once another vault is open: this thread can
-/// outlive its vault for a moment. Opening a vault replaces both under these two locks, taken
-/// in this order.
+/// outlive its vault for a moment.
 fn semantic_index(state: &AppState, vault_path: &str) -> Option<Arc<SemanticIndex>> {
-    let semantic = state.semantic_index.lock().ok()?;
-    let config = state.config.lock().ok()?;
-    let open = config.active_vault.as_deref() == Some(vault_path);
-    open.then(|| semantic.clone()).flatten()
+    let (index, open) = crate::similar_notes::open_index(state)?;
+    (open == vault_path).then_some(index)
 }
 
 /// Bring the index up to date after changes were held back. Nearly all of them are moves the

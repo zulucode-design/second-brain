@@ -162,7 +162,6 @@ impl CatchUp {
                 HashMap::new()
             },
             backlog: Some(backlog.0),
-            left_out: HashSet::new(),
             issues: HashMap::new(),
         };
         Self {
@@ -249,8 +248,6 @@ struct Pass {
     tried: HashSet<String>,
     /// [`SearchIndex::rebuilds`] when `tried` was last valid.
     rebuilds: usize,
-    /// Notes whose last read failed.
-    left_out: HashSet<String>,
     /// What went wrong filing a note of `to_file`, by its path.
     issues: HashMap<String, RepairIssue>,
 }
@@ -324,7 +321,10 @@ impl Pass {
             // A note tried before and still different could not be read, or another program
             // edited it since. The watcher holds such edits back, so they are read again here
             // before search counts as complete.
-            let different: HashSet<String> = upserts.iter().map(|note| note.path.clone()).collect();
+            let mut different: Vec<String> = upserts.iter().map(|note| note.path.clone()).collect();
+            let kept = self.search.stage(&self.vault_path, &removals, Vec::new())?;
+            let removed = removals.len() > kept.len();
+            different.extend(kept);
             let new: Vec<StaleNote> = upserts
                 .into_iter()
                 .chain(self.to_file.iter().map(|(path, len)| StaleNote {
@@ -333,10 +333,10 @@ impl Pass {
                 }))
                 .filter(|note| self.tried.insert(note.path.clone()))
                 .collect();
-            if new.is_empty() && removals.is_empty() {
+            if new.is_empty() && !removed {
                 let again = different.iter().chain(self.to_file.keys());
                 if again.clone().next().is_none() || retries == 0 || self.cancelled() {
-                    return Ok(self.left_out.intersection(&different).cloned().collect());
+                    return Ok(different);
                 }
                 retries -= 1;
                 for path in again {
@@ -345,7 +345,6 @@ impl Pass {
                 std::thread::sleep(RETRY_AFTER);
                 continue;
             }
-            self.search.stage(&self.vault_path, &removals, Vec::new())?;
             let mut committed = Instant::now();
             for batch in batches(&new) {
                 if self.index(&readers, batch, note_mutation)?.is_err() {
@@ -386,9 +385,6 @@ impl Pass {
         if self.cancelled() {
             return Ok(Err(Cancelled));
         }
-        for note in batch {
-            self.left_out.remove(&note.path);
-        }
         let (mut notes, unreadable) = readers.install(|| self.search.read_batch(batch));
         let mut misfiled = Vec::new();
         notes.retain(|note| {
@@ -411,7 +407,6 @@ impl Pass {
             if self.to_file.contains_key(&note.path) {
                 self.settle_filing(&note.path, Err(note.error));
             }
-            self.left_out.insert(note.path);
         }
         for (moves, path) in misfiled.into_iter().enumerate() {
             match self.file(&path, note_mutation) {
@@ -419,18 +414,13 @@ impl Pass {
                 Ok(true) if moves % 10 == 0 => std::thread::sleep(Duration::from_millis(1)),
                 Ok(true) => {}
                 // Left where it is, so index it there.
-                Ok(false) => match self.search.read(&path) {
-                    Ok(note) => notes.push(note),
-                    Err(_) => {
-                        self.left_out.insert(path);
-                    }
-                },
+                Ok(false) => notes.extend(self.search.read(&path).ok()),
                 Err(Cancelled) => return Ok(Err(Cancelled)),
             }
         }
 
-        let changed_and_unreadable = self.search.stage(&self.vault_path, &[], notes)?;
-        self.left_out.extend(changed_and_unreadable);
+        // The next comparison finds the notes left out here again.
+        self.search.stage(&self.vault_path, &[], notes)?;
         let mut unread = lock(&self.shared.unread);
         for note in batch {
             unread.remove(Path::new(&note.path));
@@ -682,6 +672,35 @@ mod tests {
         assert_eq!((result.0, result.1.len()), (Ok(Vec::new()), 0));
         let filed = root.join("Projects/busy.md");
         assert_eq!(hits(&search, "marmalade"), [filed.to_str().unwrap()]);
+        close(root, search);
+    }
+
+    /// Readable, but never the same twice: search must not count as complete with an old copy.
+    #[test]
+    fn a_note_edited_to_the_end_of_the_pass_is_reported() {
+        use std::io::Write;
+        let root = vault("edited");
+        let note = root.join("Areas/log.md");
+        write(&note, Some("Areas"), "marmalade");
+        let search = open(&root);
+        let (stop, stopped) = mpsc::channel::<()>();
+        let (result, _) = std::thread::scope(|scope| {
+            let mut log = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&note)
+                .unwrap();
+            scope.spawn(move || {
+                while stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                    log.write_all(b"x").unwrap();
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+            });
+            let result = run(&root, &search, &Default::default(), true, |_| {});
+            drop(stop);
+            result
+        });
+        assert_eq!(result, Ok(vec![note.to_str().unwrap().to_string()]));
+        assert_eq!(hits(&search, "marmalade").len(), 1);
         close(root, search);
     }
 
