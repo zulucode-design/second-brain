@@ -372,7 +372,7 @@ pub(crate) fn is_ignored_by_index(path: &Path, vault_path: &Path) -> bool {
     };
     relative.components().any(|component| {
         matches!(component, std::path::Component::Normal(name)
-            if crate::vault::operations::is_hidden(Path::new(name)))
+            if crate::vault::operations::is_hidden(Path::new(&*name.to_string_lossy())))
     })
 }
 
