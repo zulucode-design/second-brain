@@ -365,6 +365,16 @@
 		}
 	}
 
+	/**
+	 * Call when an action on a listed note failed: while new notes are read they are also filed
+	 * under their category, so the note may no longer be where the list shows it.
+	 */
+	export async function relistFiledNotes() {
+		if (!$catchUp) return;
+		showToast('That did not work. New notes are still being filed, so the list was refreshed.');
+		await refresh(true);
+	}
+
 	async function selectNote(note: NoteEntry) {
 		if ($activeNotePath === note.path) {
 			if (isCompact) $compactView = 'editor';
@@ -428,6 +438,7 @@
 			await selectNote(entry);
 		} catch (e) {
 			console.error('Failed to duplicate note:', e);
+			await relistFiledNotes();
 		}
 	}
 
@@ -480,6 +491,7 @@
 			}
 		} catch (e) {
 			console.error('Failed to delete:', e);
+			await relistFiledNotes();
 		}
 	}
 
@@ -557,6 +569,7 @@
 			);
 		} catch (e) {
 			console.error('Failed to toggle pin:', e);
+			await relistFiledNotes();
 		}
 	}
 
@@ -570,7 +583,8 @@
 					: (await readNote(note.path)).meta.tags;
 			} catch (e) {
 				console.error('Failed to read note tags:', e);
-				showToast('Could not read the note.');
+				if ($catchUp) await relistFiledNotes();
+				else showToast('Could not read the note.');
 				return;
 			}
 			if (contextMenu?.note.path !== note.path) return;
@@ -609,6 +623,7 @@
 			await refreshTags();
 		} catch (e) {
 			console.error('Failed to save tags:', e);
+			await relistFiledNotes();
 		}
 	}
 
@@ -650,6 +665,7 @@
 			await refreshTags();
 		} catch (e) {
 			console.error('Failed to add tag to batch:', e);
+			await relistFiledNotes();
 		}
 	}
 
@@ -678,6 +694,7 @@
 			await refreshTags();
 		} catch (e) {
 			console.error('Failed to remove tag from batch:', e);
+			await relistFiledNotes();
 		}
 	}
 
@@ -899,7 +916,12 @@
 			$activeNotePath = null;
 		}
 		clearSelection();
-		await Promise.all([...toDelete].map(p => deleteNote(p).catch(e => console.error('Failed to delete:', p, e))));
+		let failed = false;
+		await Promise.all([...toDelete].map(p => deleteNote(p).catch(e => {
+			failed = true;
+			console.error('Failed to delete:', p, e);
+		})));
+		if (failed) await relistFiledNotes();
 		onNoteMoved();
 	}
 

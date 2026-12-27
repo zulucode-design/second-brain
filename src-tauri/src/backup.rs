@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -95,6 +96,9 @@ fn create_backup_of_kind(
     include_attachments: bool,
     kind: BackupKind,
 ) -> Result<BackupEntry, String> {
+    // Archive names count in seconds, so two backups at once would write the same file.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
     let vault = Path::new(vault_path);
     if !vault.is_dir() {
         return Err("Vault directory does not exist".to_string());
@@ -1156,6 +1160,30 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn backups_started_together_leave_whole_archives() {
+        let (root, vault, backups, _) = restore_fixture("backups-together");
+        for name in 0..50 {
+            let noise: Vec<u8> = (0..500).flat_map(|_| *Uuid::new_v4().as_bytes()).collect();
+            let folder = [".helixnotes/attachments", "Areas"][name % 2];
+            fs::write(vault.join(folder).join(format!("{name}.bin")), noise).unwrap();
+        }
+        std::thread::scope(|scope| {
+            for turn in 0..8 {
+                let (vault, backups) = (vault.to_str().unwrap(), &backups);
+                scope.spawn(move || create_backup(vault, backups, turn % 2 == 0).unwrap());
+            }
+        });
+        for backup in list_backups(&backups).unwrap() {
+            let mut archive = ZipArchive::new(fs::File::open(&backup.path).unwrap()).unwrap();
+            for entry in 0..archive.len() {
+                let mut entry = archive.by_index(entry).unwrap();
+                std::io::copy(&mut entry, &mut std::io::sink()).unwrap();
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// A live vault and a backup that differ in notes, folders, and metadata, so a torn

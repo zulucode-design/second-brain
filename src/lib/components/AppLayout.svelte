@@ -487,6 +487,7 @@
 				content = holding ? await readUnfiledNote(path) : await readNote(path);
 			} catch (error) {
 				console.error('Failed to navigate to note:', error);
+				void noteList?.relistFiledNotes();
 				return 'not-found';
 			}
 			if (!isExpectedNote(content, expectedId)) return 'not-found';
@@ -520,6 +521,7 @@
 				return commitNote(path, content);
 			} catch (error) {
 				console.error('Failed to navigate history:', error);
+				void noteList?.relistFiledNotes();
 				return false;
 			}
 		});

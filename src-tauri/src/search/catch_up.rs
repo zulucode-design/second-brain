@@ -149,7 +149,7 @@ impl CatchUp {
         });
         let rebuilds = search.rebuilds.load(Ordering::SeqCst);
         let pass = Pass {
-            tried: HashSet::new(),
+            tries: HashMap::new(),
             rebuilds,
             vault_path,
             search,
@@ -246,8 +246,9 @@ struct Pass {
     backlog: Option<Changes>,
     /// Notes, with their size, that are not yet known to be where their category calls for.
     to_file: HashMap<String, u64>,
-    tried: HashSet<String>,
-    /// [`SearchIndex::rebuilds`] when `tried` was last valid.
+    /// How often each note was read.
+    tries: HashMap<String, usize>,
+    /// [`SearchIndex::rebuilds`] when `tries` was last valid.
     rebuilds: usize,
     /// What went wrong filing a note of `to_file`, by its path.
     issues: HashMap<String, RepairIssue>,
@@ -303,53 +304,52 @@ impl Pass {
     /// Index until the vault holds no note this pass has not tried, or it is cancelled.
     /// Returns the paths whose entry still differs from the vault.
     ///
-    /// Every round drops an entry, reads a path for the first time or uses up a retry, so this
-    /// always ends.
+    /// Every round drops an entry or uses up one of a note's few tries, so this always ends.
     fn run(&mut self, note_mutation: &Mutex<()>) -> Result<Vec<String>, String> {
         let readers = rayon::ThreadPoolBuilder::new()
             .num_threads(READERS)
             .build()
             .map_err(|error| error.to_string())?;
-        let mut retries = RETRIES;
         loop {
             let rebuilds = self.search.rebuilds.load(Ordering::SeqCst);
             if rebuilds != self.rebuilds {
                 self.rebuilds = rebuilds;
-                self.tried.clear();
+                self.tries.clear();
             }
             let Changes { removals, upserts } = match self.backlog.take() {
                 Some(backlog) => backlog,
                 None => self.changes()?,
             };
-            // A note tried before and still different could not be read, or another program
-            // edited it since. The watcher holds such edits back, so they are read again here
-            // before search counts as complete.
-            let mut different: Vec<String> = upserts.iter().map(|note| note.path.clone()).collect();
             let kept = self.search.stage(&self.vault_path, &removals, Vec::new())?;
             let dropped = removals.len() > kept.len();
-            different.extend(kept);
-            let new: Vec<StaleNote> = upserts
-                .into_iter()
-                .chain(self.to_file.iter().map(|(path, len)| StaleNote {
-                    path: path.clone(),
-                    len: *len,
-                }))
-                .filter(|note| self.tried.insert(note.path.clone()))
-                .collect();
-            if new.is_empty() && !dropped {
-                let again = different.iter().chain(self.to_file.keys());
-                if again.clone().next().is_none() || retries == 0 || self.cancelled() {
-                    return Ok(different);
-                }
-                retries -= 1;
-                for path in again {
-                    self.tried.remove(path);
+            let mut different = upserts;
+            different.extend(kept.into_iter().map(|path| StaleNote { path, len: 0 }));
+            // A note tried before and still different could not be read, or was edited since.
+            // The watcher holds such edits back, so they are read again here before search
+            // counts as complete. Tries are counted for each note, as someone may be writing
+            // in several.
+            let to_file = self.to_file.iter().map(|(path, len)| StaleNote {
+                path: path.clone(),
+                len: *len,
+            });
+            let mut left: Vec<StaleNote> = different.iter().cloned().chain(to_file).collect();
+            let untried = |note: &StaleNote| !self.tries.contains_key(&note.path);
+            if left.iter().any(untried) {
+                left.retain(untried);
+            } else {
+                left.retain(|note| self.tries[&note.path] <= RETRIES);
+                if left.is_empty() && !dropped {
+                    return Ok(different.into_iter().map(|note| note.path).collect());
                 }
                 std::thread::sleep(RETRY_AFTER);
-                continue;
+            }
+            let mut listed = HashSet::new();
+            left.retain(|note| listed.insert(note.path.clone()));
+            for note in &left {
+                *self.tries.entry(note.path.clone()).or_default() += 1;
             }
             let mut committed = Instant::now();
-            for batch in batches(&new) {
+            for batch in batches(&left) {
                 if self.index(&readers, batch, note_mutation)?.is_err() {
                     break;
                 }
