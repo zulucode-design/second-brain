@@ -40,9 +40,10 @@ const READ_AT_OPEN: usize = 200;
 /// thread pool free for the note list.
 const READERS: usize = 4;
 
-/// How long indexed notes may wait before they become findable. A commit holds the writer
-/// lock for about 0.1 s, so committing every batch would slow both the pass and saves.
-const COMMIT_EVERY: Duration = Duration::from_secs(2);
+/// How long indexed notes may wait before they become findable. The pass reads nothing during
+/// a commit, which takes about 0.1 s: committing every 2 s made search over 10,000 new notes
+/// complete 0.7 s later on Windows.
+const COMMIT_EVERY: Duration = Duration::from_secs(10);
 
 /// Another program, such as an antivirus or an editor, can hold a new note for a moment, so
 /// the notes that could not be read get this many more tries before they are reported.
