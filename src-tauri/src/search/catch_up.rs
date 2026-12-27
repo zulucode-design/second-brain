@@ -198,8 +198,8 @@ impl CatchUp {
     }
 
     /// End the pass and wait until it has released its index, so the same vault can be opened
-    /// again: only one writer may hold an index. The wait is a batch and a commit, or one
-    /// comparison of the vault with its index, which takes a second longer when it fails.
+    /// again: only one writer may hold an index. The wait is a batch and a commit, or a pause
+    /// between retries and one more comparison of the vault with its index.
     /// Safe to call with the note lock held, which the pass never waits for once cancelled.
     pub fn stop(self) {
         self.shared.cancelled.store(true, Ordering::SeqCst);
@@ -672,6 +672,38 @@ mod tests {
         assert_eq!((result.0, result.1.len()), (Ok(Vec::new()), 0));
         let filed = root.join("Projects/busy.md");
         assert_eq!(hits(&search, "marmalade"), [filed.to_str().unwrap()]);
+        close(root, search);
+    }
+
+    #[test]
+    fn a_restore_during_the_pass_is_refused_before_it_replaces_anything() {
+        let root = vault("restore");
+        write(&root.join("Areas/new.md"), Some("Areas"), "marmalade");
+        let search = open(&root);
+        let (end, ended) = mpsc::channel::<()>();
+        let state = crate::state::AppState::new(Default::default());
+        *state.catch_up.lock().unwrap() = Some(CatchUp::spawn(
+            root.to_str().unwrap().to_string(),
+            search.clone(),
+            backlog(&search, &root),
+            true,
+            move |_pass| ended.recv().unwrap_or_default(),
+        ));
+        let restore = || {
+            let mut ran = false;
+            crate::commands::restore_and_reconcile(&state, root.to_str().unwrap(), || {
+                ran = true;
+                Err("stopped here".into())
+            });
+            ran
+        };
+        assert!(!restore());
+        drop(end);
+        while crate::commands::catching_up(&state) {
+            std::thread::yield_now();
+        }
+        assert!(restore());
+        drop(state);
         close(root, search);
     }
 

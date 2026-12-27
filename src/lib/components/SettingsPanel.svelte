@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { showSettings, theme, resolvedTheme, appConfig, compactLayout, notebookSortMode, customThemes, aiStatus, hotkeyStatus } from '$lib/stores/app';
+	import { showSettings, theme, resolvedTheme, appConfig, compactLayout, notebookSortMode, customThemes, aiStatus, hotkeyStatus, catchUp } from '$lib/stores/app';
 	import { setTheme, setSystemThemes, setAccentColor, setFontSize, setFontFamily, setLineHeight, setUiScale, setContentWidth, setGeneralSettings, importObsidian, createBackup, listBackups, restoreBackup, deleteBackup, setBackupSettings, setAiSettings, testAiConnection, notionStatus, notionConnect, notionDisconnect, notionSetEnabled, notionVisiblePages, notionSetup, notionPublishNow, getAppConfig, saveCustomTheme, deleteCustomTheme, exportCustomTheme, importCustomThemes, getVaultStats, findOrphanedAttachments, trashOrphanedAttachments, refreshAiStatus, openHotkeySettings, getSemanticStatus, rebuildSemanticIndex, getSyncStatus, setSyncEnabled, pairSyncDevice, syncNow, listSyncConflicts, resolveSyncConflict, copyTextToClipboard, exportDiagnostics } from '$lib/api';
 	import type { AiProvider, AppConfig } from '$lib/types';
 	import { importOutcomeView, type ImportDonePayload } from '$lib/utils/import-outcome';
@@ -189,6 +189,11 @@
 
 	async function handleRestore(entry: BackupEntry) {
 		restoreConfirm = null;
+		// The restore refuses this too, but only after the open note is closed for it.
+		if ($catchUp) {
+			backupMessage = { type: 'error', text: 'Your new notes are still being read. Try again when that is done.' };
+			return;
+		}
 		if (onBeforeRestore && !(await onBeforeRestore())) {
 			backupMessage = { type: 'error', text: 'Restore cancelled because the open note could not be saved.' };
 			return;
