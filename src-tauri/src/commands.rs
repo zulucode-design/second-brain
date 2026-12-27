@@ -520,7 +520,7 @@ fn open_vault_path(
     let search = std::sync::Arc::new(SearchIndex::new(&path)?);
     // A vault that gained many notes since it was last open reads them in the background,
     // because reading them here kept a vault with 10,000 new notes closed for over 20 seconds.
-    let (backlog, mut compared) = Backlog::of(&search, &path);
+    let backlog = Backlog::of(&search, &path);
 
     // Put any note an external program misplaced back under its own category before the
     // search index is built, so the index never records a note at a path it is about to
@@ -533,10 +533,6 @@ fn open_vault_path(
         let deferred = backlog.as_ref().map(Backlog::paths).unwrap_or_default();
         match crate::vault::para::reconcile_vault_except(&path, &deferred) {
             Ok(report) => {
-                let moved = report.relocated + report.moved_to_holding;
-                if moved > 0 || !report.failures.is_empty() {
-                    compared = None;
-                }
                 if report.relocated > 0 {
                     log::info!("Moved {} notes back under their category", report.relocated);
                 }
@@ -593,7 +589,7 @@ fn open_vault_path(
         settle_search(
             &mut repair_status,
             vec![path.clone()],
-            search.reconcile_from(&path, compared),
+            search.reconcile(&path),
             "Search index update while opening the vault failed",
         );
     }

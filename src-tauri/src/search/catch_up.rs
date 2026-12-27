@@ -76,20 +76,18 @@ pub struct CatchUp {
     worker: std::thread::JoinHandle<()>,
 }
 
-/// The notes to leave for the background.
+/// The notes to leave for the background, or `None` when there are few enough to read now.
 pub struct Backlog(Changes);
 
 impl Backlog {
-    /// Compare the vault with its index. The comparison comes back on its own when there are
-    /// few enough notes to read now, so the ordinary reconcile need not repeat it.
-    pub fn of(search: &SearchIndex, vault_path: &str) -> (Option<Self>, Option<Changes>) {
+    pub fn of(search: &SearchIndex, vault_path: &str) -> Option<Self> {
         match search.changes(vault_path) {
-            Ok(changes) if changes.upserts.len() > READ_AT_OPEN => (Some(Self(changes)), None),
-            Ok(changes) => (None, Some(changes)),
+            Ok(changes) if changes.upserts.len() > READ_AT_OPEN => Some(Self(changes)),
+            Ok(_) => None,
             Err(error) => {
                 // The ordinary reconcile meets the same error and falls back to a rebuild.
                 log::warn!("Could not compare the search index with the vault: {error}");
-                (None, None)
+                None
             }
         }
     }
@@ -589,10 +587,10 @@ mod tests {
         }
         let search = open(&root);
         let path = root.to_str().unwrap();
-        assert!(Backlog::of(&search, path).0.is_none());
+        assert!(Backlog::of(&search, path).is_none());
         write(&root.join("Areas/one more.md"), Some("Areas"), "x");
         assert_eq!(
-            Backlog::of(&search, path).0.unwrap().paths().len(),
+            Backlog::of(&search, path).unwrap().paths().len(),
             READ_AT_OPEN + 1
         );
         close(root, search);
