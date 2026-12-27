@@ -193,19 +193,22 @@ the background, because an antivirus that checks each new file makes 10,000 of t
 Until they are read:
 
 - The note list shows them by file name and file date, without tags, pins, or preview, and
-  says how many are read. Keyword search says that its results may be incomplete, and searches again
-  when the last note is read. The Tags list counts only notes that are read.
+  says how many are read. Search says that its results may be incomplete, and keyword
+  search runs again when the last note is read. The Tags list counts only notes that are
+  read.
 - A misplaced note moves to its category's folder when it is read. A note the user has opened
   meanwhile stays where it is until the vault opens again, so it never moves under the editor.
   So does a note another program adds or renames after the vault opened.
 - Changes other programs make are shown when the last note is read, not one by one.
 - Renaming or moving notes and notebooks, deleting or restoring a notebook, resolving a sync
-  conflict, and restoring a backup are refused, with a message that says why. Sync, backup,
-  import, the Notion push, retrying repairs, rebuilding keyword search, and the search for
-  unused attachments wait. Writing, creating, and deleting notes works as always.
+  conflict, restoring a backup, sync, and the Notion push are refused, with a message that
+  says why. Scheduled sync and the scheduled push skip to their next turn. Backup, import,
+  retrying repairs, rebuilding keyword search, and the search for unused attachments wait.
+  Writing, creating, and deleting notes works as always.
 
 A note that cannot be read is tried again a few times, then named in the repair banner as
-missing from search. So is a folder that cannot be listed.
+missing from search. So is a folder that cannot be listed. A vault with such a folder has
+its search index built anew at each open, before the window shows the notes.
 
 Closing the app meanwhile loses nothing: the next open continues with the notes not yet read.
 

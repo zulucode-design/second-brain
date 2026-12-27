@@ -607,6 +607,11 @@ impl SearchIndex {
         Ok(left_out)
     }
 
+    /// Make a background pass that is still running compare the whole vault again.
+    pub(crate) fn compare_again(&self) {
+        self.rebuilds.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Index every note anew. Returns the notes, and the folders, that could not be read, which
     /// search leaves out. A vault that cannot be listed at all keeps its index.
     pub fn rebuild(&self, vault_path: &str) -> Result<Vec<String>, String> {
@@ -614,7 +619,9 @@ impl SearchIndex {
         let writer = writer_guard.as_mut().ok_or("Writer not available")?;
 
         fs::read_dir(vault_path).map_err(|error| error.to_string())?;
-        self.rebuilds.fetch_add(1, Ordering::SeqCst);
+        self.compare_again();
+        // Notes handed over but not committed yet would outlive the deletion and show twice.
+        commit_index(writer)?;
         writer.delete_all_documents().map_err(|e| e.to_string())?;
         let mut left_out = Vec::new();
 
@@ -1062,6 +1069,23 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
         assert!(index.rebuild(root.to_str().unwrap()).is_err());
         assert_eq!(index.search("marmalade", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_rebuild_replaces_notes_that_were_not_committed_yet() {
+        let root = std::env::temp_dir().join(format!("search-staged-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let note = root.join("note.md");
+        std::fs::write(&note, "marmalade").unwrap();
+        let vault = root.to_str().unwrap();
+        let index = SearchIndex::new_in_memory().unwrap();
+        let read = index.read(note.to_str().unwrap()).unwrap();
+        index.stage(vault, &[], vec![read]).unwrap();
+
+        index.rebuild(vault).unwrap();
+
+        assert_eq!(index.search("marmalade", 10).unwrap().len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

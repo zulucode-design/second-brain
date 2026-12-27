@@ -271,7 +271,7 @@
 				{/if}
 			</div>
 
-			{#if mode === 'keyword' && $catchUp}
+			{#if $catchUp}
 				<div class="search-notice">
 					<span role="status">Your new notes are still being read, so results may be incomplete.</span>
 					<span aria-hidden="true">{catchUpCount($catchUp)}</span>

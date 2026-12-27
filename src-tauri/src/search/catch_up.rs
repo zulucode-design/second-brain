@@ -221,8 +221,8 @@ impl Waiter {
         self.still_open()
     }
 
-    pub fn wait_blocking(self, stopped: impl Fn() -> bool) -> Result<(), String> {
-        while self.progress.has_changed().is_ok() && !stopped() {
+    pub fn wait_blocking(self) -> Result<(), String> {
+        while self.progress.has_changed().is_ok() {
             std::thread::sleep(Duration::from_millis(50));
         }
         self.still_open()
@@ -294,6 +294,9 @@ impl Pass {
             outcome,
             self.issues.drain().map(|(_, issue)| issue).collect(),
         );
+        // Ended before the note lock is free, so whoever takes it next no longer counts on
+        // this pass to compare the vault again.
+        drop(self);
         true
     }
 
@@ -940,13 +943,12 @@ mod tests {
                 move |_pass| ended.recv().unwrap(),
             );
             let (blocking, waiting) = (pass.waiter(), pass.waiter());
-            assert_eq!(pass.waiter().wait_blocking(|| true), Ok(()));
             assert!(pass.progress().is_some());
             end.send(()).unwrap();
             if switched {
                 pass.stop();
             }
-            assert_eq!(blocking.wait_blocking(|| false).is_err(), switched);
+            assert_eq!(blocking.wait_blocking().is_err(), switched);
             let result = tauri::async_runtime::block_on(waiting.wait());
             assert_eq!(result.is_err(), switched);
         }

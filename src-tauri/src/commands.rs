@@ -137,7 +137,7 @@ pub(crate) fn record_catch_up_outcome(
 /// Resolves once search covers the whole open vault, or fails if the vault was switched first.
 /// For work that reads every note, which would hold the note lock through a cold read of the
 /// same files the pass is already reading.
-pub(crate) async fn vault_caught_up(state: &AppState) -> Result<(), String> {
+async fn vault_caught_up(state: &AppState) -> Result<(), String> {
     let waiter = state
         .catch_up
         .lock()
@@ -150,19 +150,15 @@ pub(crate) async fn vault_caught_up(state: &AppState) -> Result<(), String> {
     }
 }
 
-/// [`vault_caught_up`] for a background thread, before it backs up or changes the vault as a
-/// whole. Returns early once `stopped` says so.
-pub(crate) fn wait_until_caught_up(
-    state: &AppState,
-    stopped: impl Fn() -> bool,
-) -> Result<(), String> {
+/// [`vault_caught_up`] for a background thread, before it backs up the vault or imports to it.
+fn wait_until_caught_up(state: &AppState) -> Result<(), String> {
     let waiter = state
         .catch_up
         .lock()
         .map_err(|error| error.to_string())?
         .as_ref()
         .map(CatchUp::waiter);
-    waiter.map_or(Ok(()), |waiter| waiter.wait_blocking(stopped))
+    waiter.map_or(Ok(()), |waiter| waiter.wait_blocking())
 }
 
 /// Whether the background pass is still reading the vault's new notes.
@@ -235,9 +231,8 @@ fn record_transaction_repair_if_needed(
 /// is recoverable by rebuilding, so only a failed *rebuild* is worth telling the user
 /// about. `attempt` names the operation that failed, for the repair message.
 ///
-/// Shared with the external-change indexer, which runs on its own thread and holds its own
-/// handle to the index rather than reading it back out of `AppState`.
-pub(crate) fn rebuild_after_failed_index_update(
+/// The caller holds the note lock.
+fn rebuild_after_failed_index_update(
     state: &State<'_, AppState>,
     vault_path: &str,
     search: &SearchIndex,
@@ -246,13 +241,24 @@ pub(crate) fn rebuild_after_failed_index_update(
     paths: Vec<String>,
 ) -> Result<(), String> {
     let failure = format!("{attempt} failed ({incremental_error}); full rebuild also failed");
-    publish_search_outcome(
-        state,
-        vault_path,
-        paths,
-        search.rebuild(vault_path),
-        &failure,
-    )
+    rebuild_or_compare_again(state, vault_path, search, paths, &failure)
+}
+
+/// Rebuild the index with the note lock held, unless the background pass is running: that
+/// compares the whole vault again before it ends, without keeping a save waiting.
+fn rebuild_or_compare_again(
+    state: &State<'_, AppState>,
+    vault_path: &str,
+    search: &SearchIndex,
+    paths: Vec<String>,
+    failure: &str,
+) -> Result<(), String> {
+    if catching_up(state) {
+        search.compare_again();
+        return Ok(());
+    }
+    let outcome = search.rebuild(vault_path);
+    publish_search_outcome(state, vault_path, paths, outcome, failure)
 }
 
 fn record_projection_warning(
@@ -421,11 +427,11 @@ fn rebuild_search_now(
     let Some(search) = search else {
         return Ok(());
     };
-    publish_search_outcome(
+    rebuild_or_compare_again(
         state,
         vault_path,
+        &search,
         paths,
-        search.rebuild(vault_path),
         "Full search rebuild failed",
     )
 }
@@ -3199,7 +3205,7 @@ fn do_import_obsidian(
     vault_path: &str,
 ) -> (Option<ImportResult>, BulkMutationTerminal) {
     let state = app.state::<AppState>();
-    if let Err(error) = wait_until_caught_up(&state, || false) {
+    if let Err(error) = wait_until_caught_up(&state) {
         return (None, BulkMutationTerminal::failure(error));
     }
     let _lease = match state
@@ -4001,7 +4007,7 @@ pub fn create_backup(app: AppHandle) -> Result<(), String> {
 
     std::thread::spawn(move || {
         use tauri::Emitter;
-        let backup = wait_until_caught_up(&app.state::<AppState>(), || false).and_then(|()| {
+        let backup = wait_until_caught_up(&app.state::<AppState>()).and_then(|()| {
             crate::backup::create_backup(&vault_path, &backup_dir, include_attachments)
         });
         match backup {

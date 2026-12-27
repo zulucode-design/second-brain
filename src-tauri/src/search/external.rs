@@ -354,8 +354,25 @@ fn semantic_index(state: &AppState, vault_path: &str) -> Option<Arc<SemanticInde
 /// Bring the index up to date after changes were held back. Nearly all of them are moves the
 /// pass made and indexed itself, so this reads only the notes whose entry is out of date.
 fn compare(app: &AppHandle, vault_path: &str, search: &Arc<SearchIndex>) {
+    publish(
+        app,
+        vault_path,
+        vec![vault_path.to_string()],
+        search.reconcile(vault_path),
+        "Indexing changes made outside the app failed",
+    );
+}
+
+/// Publish the outcome for the whole index, unless another vault is open by now, and compare the
+/// semantic index as well.
+fn publish(
+    app: &AppHandle,
+    vault_path: &str,
+    paths: Vec<String>,
+    outcome: Result<Vec<String>, String>,
+    failure: &str,
+) {
     let state = app.state::<AppState>();
-    let outcome = search.reconcile(vault_path);
     // An opening vault holds the note lock, so under it the vault cannot change before the
     // outcome is published.
     let mutation = state.note_mutation.lock();
@@ -363,13 +380,9 @@ fn compare(app: &AppHandle, vault_path: &str, search: &Arc<SearchIndex>) {
     if active.is_none_or(|config| config.active_vault.as_deref() != Some(vault_path)) {
         return;
     }
-    if let Err(error) = crate::commands::publish_search_outcome(
-        &state,
-        vault_path,
-        vec![vault_path.to_string()],
-        outcome,
-        "Indexing changes made outside the app failed",
-    ) {
+    if let Err(error) =
+        crate::commands::publish_search_outcome(&state, vault_path, paths, outcome, failure)
+    {
         log::error!("Could not publish the repair status: {error}");
     }
     drop(mutation);
@@ -385,27 +398,12 @@ fn flush(app: &AppHandle, vault_path: &str, search: &Arc<SearchIndex>, settled: 
     let semantic = semantic_index(&app.state::<AppState>(), vault_path);
     let applied = match apply(search, Path::new(vault_path), settled) {
         Ok(applied) => applied,
-        Err(ApplyFailure {
-            error: incremental_error,
-            paths,
-        }) => {
+        Err(ApplyFailure { error, paths }) => {
             // Same recovery policy the app's own write paths use.
-            let state = app.state::<AppState>();
-            let _ = crate::commands::rebuild_after_failed_index_update(
-                &state,
-                vault_path,
-                search,
-                "Indexing changes made outside the app",
-                &incremental_error,
-                paths,
+            let failure = format!(
+                "Indexing changes made outside the app failed ({error}); full rebuild also failed"
             );
-            if let Some(semantic) = semantic {
-                if let Err(error) = semantic.reconcile_from_notes(Path::new(vault_path)) {
-                    log::error!(
-                        "Could not reconcile semantic changes made outside the app: {error}"
-                    );
-                }
-            }
+            publish(app, vault_path, paths, search.rebuild(vault_path), &failure);
             return;
         }
     };

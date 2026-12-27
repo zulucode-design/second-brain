@@ -1773,28 +1773,27 @@ fn run_sync(
             .map(|shutdown| shutdown.sync_stop())
             .unwrap_or((true, u64::MAX))
     };
-    let refuse = |error: String| {
-        publish_sync_terminal(
-            &app,
-            crate::bulk_mutation::BulkMutationTerminal::failure(error),
-        );
-    };
     let (closing, started_under) = shutdown_stop();
+    if closing {
+        if trigger == SyncTrigger::SyncNow {
+            publish_sync_terminal(
+                &app,
+                crate::bulk_mutation::BulkMutationTerminal::failure(SHUTDOWN_STOPPED),
+            );
+        }
+        return;
+    }
     let stopped = || {
         let (closing, generation) = shutdown_stop();
         closing || generation != started_under
     };
-    if !closing {
-        if let Err(error) = crate::commands::wait_until_caught_up(&state, stopped) {
-            if trigger == SyncTrigger::SyncNow {
-                refuse(error);
-            }
-            return;
-        }
-    }
-    if closing || stopped() {
+    // A scheduled batch skips its window, as when the lease is held.
+    if let Err(error) = crate::commands::refuse_while_catching_up(&state) {
         if trigger == SyncTrigger::SyncNow {
-            refuse(SHUTDOWN_STOPPED.to_string());
+            publish_sync_terminal(
+                &app,
+                crate::bulk_mutation::BulkMutationTerminal::failure(error),
+            );
         }
         return;
     }

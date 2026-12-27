@@ -358,6 +358,9 @@ async fn create_or_adopt(
 #[tauri::command]
 pub fn notion_publish_now(app: AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
+    // The background pass still moves notes, and a note read mid-move looks deleted. The poll
+    // timer tries again.
+    crate::commands::refuse_while_catching_up(&state)?;
     // A manual push, the poll timer, and a push at startup can all collide.
     if state.notion_publishing.swap(true, Ordering::SeqCst) {
         return Ok(());
@@ -399,11 +402,7 @@ pub fn notion_publish_now(app: AppHandle) -> Result<(), String> {
     }
 
     tauri::async_runtime::spawn(async move {
-        // The background pass still moves notes, and a note read mid-move looks deleted.
-        let outcome = match crate::commands::vault_caught_up(&app.state::<AppState>()).await {
-            Ok(()) => publish_once(&app, &client, &vault).await,
-            Err(error) => Err(NotionError::Local(error)),
-        };
+        let outcome = publish_once(&app, &client, &vault).await;
 
         let state = app.state::<AppState>();
         state.notion_publishing.store(false, Ordering::SeqCst);
