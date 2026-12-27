@@ -186,6 +186,23 @@ somewhere that contradicts it — **the file moves to match the note**. The note
 rewritten to match the folder. Reconciliation runs when a vault opens, so no other program
 can leave a note stored somewhere its category does not allow.
 
+Reconciliation has to read each note. When a vault opens with more than 200 notes that are
+new or changed since it was last open, those are read after the window is usable instead,
+because an antivirus that checks each new file makes 10,000 of them take over 20 seconds.
+Until they are read:
+
+- The note list shows them by file name and file date, without tags or preview, and says how
+  many are read. Keyword search says that its results may be incomplete, and searches again
+  when the last note is read. The Tags list counts only notes that are read.
+- A misplaced note moves to its category's folder when it is read. A note the user has opened
+  meanwhile stays where it is until the vault opens again, so it never moves under the editor.
+- Renaming or moving notes and notebooks, deleting or restoring a notebook, sync, backup,
+  restore, import, the Notion push, retrying repairs, rebuilding keyword search, and the
+  search for unused attachments wait until every new note is read. Writing, creating, and
+  deleting notes does not wait.
+
+Closing the app meanwhile loses nothing: the next open continues with the notes not yet read.
+
 Moving a note between categories *inside the app* is the opposite case: that is the user
 saying what the note now is, so the note's category is updated and the file follows.
 
@@ -559,6 +576,7 @@ A note arriving from the other machine is, to this app, an external filesystem c
 vault watcher drives search-index updates for such changes, through the same path the app's
 own writes use — otherwise a synced-in note would appear in the tree but be invisible to
 search. This also covers editing a note in another editor or restoring one by hand.
+Changes made while the app was closed are found when the vault opens (§4).
 
 Sync introduces a state the app has not had before: a file that is **correctly absent and
 will arrive later**. This is never presented as broken or missing.

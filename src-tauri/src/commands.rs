@@ -3319,6 +3319,40 @@ mod import_outcome_tests {
 }
 
 #[cfg(test)]
+mod catch_up_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_pass_leaves_a_search_issue_that_a_finished_one_clears() {
+        let vault = std::env::temp_dir().join(format!("sb-catch-up-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(vault.join(".helixnotes")).unwrap();
+        let path = vault.to_str().unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(AppState::new(AppConfig::default()));
+        let state = app.state::<AppState>();
+        let filing = repair::RepairIssue {
+            key: "reconciliation:Areas/a.md".to_string(),
+            stage: repair::RepairStage::Reconciliation,
+            message: "denied".to_string(),
+            paths: vec!["Areas/a.md".to_string()],
+        };
+
+        record_catch_up_outcome(&state, path, Err("disk full".to_string()), Vec::new());
+        assert!(repair::load(path)
+            .unwrap()
+            .has_stage(repair::RepairStage::Search));
+
+        record_catch_up_outcome(&state, path, Ok(()), vec![filing]);
+        let saved = repair::load(path).unwrap();
+        assert!(!saved.has_stage(repair::RepairStage::Search));
+        assert!(saved.has_stage(repair::RepairStage::Reconciliation));
+        let shown = state.repair_status.lock().unwrap().issues.len();
+        assert_eq!(shown, 1);
+        std::fs::remove_dir_all(&vault).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod restore_outcome_tests {
     use super::restore_and_reconcile;
     use crate::backup::RestoreError;

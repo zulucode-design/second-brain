@@ -561,6 +561,30 @@ mod tests {
     }
 
     #[test]
+    fn deferred_notes_are_left_alone_until_they_are_refiled() {
+        let (root, _) = reconcile_fixture("deferred");
+        let deferred = root.join("Areas/deferred.md");
+        write_note(&deferred, Some("Projects"), "body");
+        write_note(&root.join("Areas/checked.md"), Some("Projects"), "body");
+        let vault = root.to_str().unwrap();
+
+        let report = reconcile_vault_except(vault, &HashSet::from([deferred.clone()])).unwrap();
+        assert_eq!(report.relocated, 1);
+        assert!(deferred.is_file());
+
+        assert!(is_misfiled(vault, &deferred, Some(ParaCategory::Projects)));
+        refile_note(vault, &deferred).unwrap();
+        assert!(!deferred.exists());
+        let filed = root.join("Projects/deferred.md");
+        assert!(filed.is_file());
+        // Read again under the lock: already filed, then gone.
+        refile_note(vault, &filed).unwrap();
+        assert!(filed.is_file());
+        refile_note(vault, &deferred).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn notes_left_unresolved_are_reported_again_on_the_next_pass() {
         // The user is reminded until they act, not only on the run that set the note aside.
         let (vault, _unfiled) = reconcile_fixture("still-waiting");

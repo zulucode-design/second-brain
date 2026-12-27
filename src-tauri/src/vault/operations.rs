@@ -3728,6 +3728,38 @@ mod tests {
     }
 
     #[test]
+    fn an_unread_note_is_listed_from_its_name_and_folder_without_its_contents() {
+        let vault = scaffolded_vault("unread-entries");
+        let vault_str = vault.to_string_lossy().to_string();
+        let text = "---\ntitle: \"Real title\"\ntags: [alpha]\ncategory: Areas\n---\nbody\n";
+        let (read, unread) = (vault.join("Areas/read.md"), vault.join("Areas/un-read.md"));
+        fs::write(&read, text).unwrap();
+        fs::write(&unread, text).unwrap();
+        // Unread but deleted since: listed neither from the set nor from the disk.
+        let skip = std::collections::HashSet::from([unread.clone(), vault.join("Areas/gone.md")]);
+
+        let areas = vault.join("Areas");
+        for scope in [None, areas.to_str()] {
+            let notes = super::scan_notes(&vault_str, scope, &skip).unwrap();
+            assert_eq!(notes.len(), 2);
+            let entry = |path: &std::path::Path| {
+                let path = path.to_str().unwrap();
+                notes.iter().find(|note| note.path == path).unwrap()
+            };
+            assert_eq!(entry(&read).meta.title, "Real title");
+            assert!(!entry(&read).unread);
+            let listed = entry(&unread);
+            assert!(listed.unread);
+            assert_eq!(listed.meta.title, "un read");
+            assert_eq!(listed.meta.category, Some(ParaCategory::Areas));
+            assert!(listed.meta.tags.is_empty() && listed.preview.is_empty());
+        }
+        let tags = super::get_all_tags(&vault_str, &skip).unwrap();
+        assert_eq!(tags, [("alpha".to_string(), 1)]);
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
     fn conflict_copies_are_not_notes_or_para_counts() {
         let vault = scaffolded_vault("conflict-copy-isolation");
         let vault_str = vault.to_string_lossy().to_string();
