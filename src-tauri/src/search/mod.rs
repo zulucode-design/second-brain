@@ -267,7 +267,7 @@ struct Changes {
 const BATCH_NOTES: usize = 256;
 const BATCH_BYTES: u64 = 16 * 1024 * 1024;
 
-fn is_missing(error: &walkdir::Error) -> bool {
+pub(crate) fn is_missing(error: &walkdir::Error) -> bool {
     error
         .io_error()
         .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
@@ -562,11 +562,13 @@ impl SearchIndex {
         Ok(left_out)
     }
 
-    /// Index every note anew. Returns the notes that could not be read, which search leaves out.
+    /// Index every note anew. Returns the notes, and the folders, that could not be read, which
+    /// search leaves out. A vault that cannot be listed at all keeps its index.
     pub fn rebuild(&self, vault_path: &str) -> Result<Vec<String>, String> {
         let mut writer_guard = self.writer.lock().map_err(|e| e.to_string())?;
         let writer = writer_guard.as_mut().ok_or("Writer not available")?;
 
+        fs::read_dir(vault_path).map_err(|error| error.to_string())?;
         self.rebuilds.fetch_add(1, Ordering::SeqCst);
         writer.delete_all_documents().map_err(|e| e.to_string())?;
         let mut left_out = Vec::new();
@@ -576,12 +578,21 @@ impl SearchIndex {
         for entry in WalkDir::new(vault_path)
             .into_iter()
             .filter_entry(|e| !is_ignored_by_index(e.path(), vault_root))
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.file_type().is_file()
-                    && e.path().extension().and_then(|x| x.to_str()) == Some("md")
-            })
         {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if is_missing(&error) => continue,
+                Err(error) => {
+                    let folder = error.path().unwrap_or(vault_root);
+                    left_out.push(folder.to_string_lossy().to_string());
+                    continue;
+                }
+            };
+            if !entry.file_type().is_file()
+                || entry.path().extension().and_then(|x| x.to_str()) != Some("md")
+            {
+                continue;
+            }
             let path_str = entry.path().to_string_lossy().to_string();
             match self.read(&path_str) {
                 Ok(note) => {
@@ -721,7 +732,7 @@ impl SearchIndex {
                 .get_first(self.path_field)
                 .and_then(|value| value.as_str())
             {
-                if !Path::new(value).exists() {
+                if is_gone(value) {
                     missing.push(value.to_string());
                 }
             }
@@ -960,6 +971,40 @@ mod tests {
         assert_eq!(sizes(&[1; BATCH_NOTES + 1]), [BATCH_NOTES, 1]);
         assert_eq!(sizes(&[BATCH_BYTES, 1]), [1, 1]);
         assert_eq!(sizes(&[1, BATCH_BYTES * 2, 1]), [1, 1, 1]);
+    }
+
+    #[test]
+    fn a_rebuild_keeps_the_index_of_a_vault_it_cannot_list() {
+        let root = std::env::temp_dir().join(format!("search-unlisted-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("note.md"), "marmalade").unwrap();
+        let index = SearchIndex::new_in_memory().unwrap();
+        index.rebuild(root.to_str().unwrap()).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(index.rebuild(root.to_str().unwrap()).is_err());
+        assert_eq!(index.search("marmalade", 10).unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rebuild_names_a_folder_it_cannot_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("search-denied-{}", Uuid::new_v4()));
+        let denied = root.join("Denied");
+        std::fs::create_dir_all(&denied).unwrap();
+        std::fs::write(root.join("note.md"), "marmalade").unwrap();
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&denied, mode(0o000)).unwrap();
+        // Root lists it anyway, so there is nothing to test then.
+        let denied_here = std::fs::read_dir(&denied).is_err();
+        let index = SearchIndex::new_in_memory().unwrap();
+        let left_out = index.rebuild(root.to_str().unwrap()).unwrap();
+        std::fs::set_permissions(&denied, mode(0o755)).unwrap();
+        if denied_here {
+            assert_eq!(left_out, [denied.to_str().unwrap()]);
+        }
+        assert_eq!(index.search("marmalade", 10).unwrap().len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

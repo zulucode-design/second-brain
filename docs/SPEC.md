@@ -203,7 +203,7 @@ Until they are read:
   deleting notes does not wait.
 
 A note that cannot be read is tried again a few times, then named in the repair banner as
-missing from search.
+missing from search. So is a folder that cannot be listed.
 
 Closing the app meanwhile loses nothing: the next open continues with the notes not yet read.
 

@@ -30,7 +30,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Manager};
 use walkdir::WalkDir;
 
-use crate::search::SearchIndex;
+use crate::search::{is_missing, SearchIndex};
 use crate::state::AppState;
 
 /// How long a path must be quiet, and unchanged, before it is indexed.
@@ -186,7 +186,13 @@ fn apply(search: &SearchIndex, settled: Vec<PathBuf>) -> Result<AppliedChanges, 
             // Linux reports a child event per note and this would be redundant, but
             // Windows reports only the folder, so without walking it the notes inside
             // would leave the index at their old path and never return at the new one.
-            upserts.extend(notes_within(&path));
+            match notes_within(&path) {
+                Ok(notes) => upserts.extend(notes),
+                Err(error) => return Err(ApplyFailure::new(error, gone, vec![text])),
+            }
+        } else if path.try_exists().is_err() {
+            // Out of reach is not gone: reading it fails below, and the failure is reported.
+            upserts.push(text);
         } else {
             gone.push(text);
         }
@@ -198,10 +204,7 @@ fn apply(search: &SearchIndex, settled: Vec<PathBuf>) -> Result<AppliedChanges, 
     // flush thousands of full index scans.
     let mut removals: HashSet<String> = match search.indexed_paths_under_any(&gone) {
         Ok(descendants) => descendants.into_iter().collect(),
-        Err(error) => {
-            log::warn!("Could not list indexed notes under removed paths: {error}");
-            HashSet::new()
-        }
+        Err(error) => return Err(ApplyFailure::new(error, gone, upserts)),
     };
     removals.extend(gone);
 
@@ -213,7 +216,13 @@ fn apply(search: &SearchIndex, settled: Vec<PathBuf>) -> Result<AppliedChanges, 
     if folder_arrived {
         match search.indexed_paths_missing_on_disk() {
             Ok(stale) => removals.extend(stale),
-            Err(error) => log::warn!("Could not check the index for stale notes: {error}"),
+            Err(error) => {
+                return Err(ApplyFailure::new(
+                    error,
+                    removals.into_iter().collect(),
+                    upserts,
+                ))
+            }
         }
     }
 
@@ -256,16 +265,17 @@ fn apply(search: &SearchIndex, settled: Vec<PathBuf>) -> Result<AppliedChanges, 
 ///
 /// Bounded by the folder that moved rather than the vault, and only reached on a directory
 /// event, so this does not run during ordinary note edits.
-fn notes_within(directory: &Path) -> Vec<String> {
+fn notes_within(directory: &Path) -> Result<Vec<String>, String> {
     WalkDir::new(directory)
         .into_iter()
         .filter_entry(|entry| !is_ignored_at_flush(entry.path()))
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| {
-            entry.file_type().is_file()
-                && entry.path().extension().and_then(|value| value.to_str()) == Some("md")
+        .filter_map(|entry| match entry {
+            Ok(entry) => (entry.file_type().is_file()
+                && entry.path().extension().and_then(|value| value.to_str()) == Some("md"))
+            .then(|| Ok(entry.path().to_string_lossy().to_string())),
+            Err(error) if is_missing(&error) => None,
+            Err(error) => Some(Err(error.to_string())),
         })
-        .map(|entry| entry.path().to_string_lossy().to_string())
         .collect()
 }
 
@@ -411,6 +421,32 @@ mod tests {
 
         apply(&index, vec![path.clone()]).unwrap();
 
+        assert_eq!(hits(&index, "zylophonic"), vec![path.to_string_lossy()]);
+        std::fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_listed_fails_the_batch_and_keeps_its_notes_findable() {
+        use std::os::unix::fs::PermissionsExt;
+        let (vault, index) = indexed_vault("unlistable");
+        let folder = vault.join("Projects").join("Denied");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = note(&folder, "Inside.md", "zylophonic");
+        apply(&index, vec![path.clone()]).unwrap();
+
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&folder, mode(0o000)).unwrap();
+        // Root lists it anyway, so there is nothing to test then.
+        let denied = std::fs::read_dir(&folder).is_err();
+        let listed = apply(&index, vec![folder.clone()]);
+        let reported_note = apply(&index, vec![path.clone()]);
+        std::fs::set_permissions(&folder, mode(0o755)).unwrap();
+
+        if denied {
+            assert!(listed.is_err());
+            assert!(reported_note.is_err());
+        }
         assert_eq!(hits(&index, "zylophonic"), vec![path.to_string_lossy()]);
         std::fs::remove_dir_all(vault).unwrap();
     }

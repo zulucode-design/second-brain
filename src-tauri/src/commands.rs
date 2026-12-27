@@ -80,7 +80,7 @@ fn settle_search(
         }
         Ok(mut left_out) => {
             let message = format!(
-                "Notes that could not be read and are missing or out of date in search: {}",
+                "Notes or folders that could not be read and are missing or out of date in search: {}",
                 left_out.len()
             );
             left_out.sort();

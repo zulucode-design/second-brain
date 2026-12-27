@@ -809,7 +809,10 @@ mod tests {
             true,
             move |mut pass| {
                 pass.run(&notes).unwrap();
-                pass.search.rebuild("/no/such/vault").unwrap();
+                // Stands in for one that failed after it emptied the index.
+                let empty = vault("rebuild-empty");
+                pass.search.rebuild(empty.to_str().unwrap()).unwrap();
+                std::fs::remove_dir_all(empty).unwrap();
                 assert!(hits(&pass.search, "marmalade").is_empty());
                 pass.run_to_end(&notes, |result, _| ended.send(result).unwrap());
             },
