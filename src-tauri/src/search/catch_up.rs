@@ -297,7 +297,9 @@ impl Pass {
     }
 
     /// Index until the vault holds no note this pass has not tried, or it is cancelled.
-    /// Returns the notes that could not be read.
+    /// Returns the paths whose entry still differs from the vault.
+    ///
+    /// Every round reads a path for the first time or uses up a retry, so this always ends.
     fn run(&mut self, note_mutation: &Mutex<()>) -> Result<Vec<String>, String> {
         let readers = rayon::ThreadPoolBuilder::new()
             .num_threads(READERS)
@@ -314,16 +316,11 @@ impl Pass {
                 Some(backlog) => backlog,
                 None => self.changes()?,
             };
-            // A path seen as gone that is back by the next comparison is new again.
-            for path in &removals {
-                self.tried.remove(path);
-            }
             // A note tried before and still different could not be read, or another program
             // edited it since. The watcher holds such edits back, so they are read again here
             // before search counts as complete.
             let mut different: Vec<String> = upserts.iter().map(|note| note.path.clone()).collect();
             let kept = self.search.stage(&self.vault_path, &removals, Vec::new())?;
-            let removed = removals.len() > kept.len();
             different.extend(kept);
             let new: Vec<StaleNote> = upserts
                 .into_iter()
@@ -333,9 +330,13 @@ impl Pass {
                 }))
                 .filter(|note| self.tried.insert(note.path.clone()))
                 .collect();
-            if new.is_empty() && !removed {
+            if new.is_empty() {
+                if !removals.is_empty() {
+                    self.search.commit()?;
+                }
                 let again = different.iter().chain(self.to_file.keys());
-                if again.clone().next().is_none() || retries == 0 || self.cancelled() {
+                let settled = removals.is_empty() && again.clone().next().is_none();
+                if settled || retries == 0 || self.cancelled() {
                     return Ok(different);
                 }
                 retries -= 1;
@@ -672,6 +673,27 @@ mod tests {
         assert_eq!((result.0, result.1.len()), (Ok(Vec::new()), 0));
         let filed = root.join("Projects/busy.md");
         assert_eq!(hits(&search, "marmalade"), [filed.to_str().unwrap()]);
+        close(root, search);
+    }
+
+    /// The watcher can index a file that is no note, and a link that leads nowhere is none either.
+    #[test]
+    fn the_pass_ends_and_drops_entries_the_vault_has_no_note_for() {
+        let root = vault("no-note");
+        let list = root.join("Areas/list.txt");
+        let linked = root.join("Areas/linked.md");
+        write(&list, None, "marmalade");
+        write(&linked, Some("Areas"), "marmalade");
+        let search = open(&root);
+        search.index_note(list.to_str().unwrap()).unwrap();
+        search.index_note(linked.to_str().unwrap()).unwrap();
+        assert_eq!(hits(&search, "marmalade").len(), 2);
+        std::fs::remove_file(&linked).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("linked.md", &linked).unwrap();
+        let (result, issues) = run(&root, &search, &Default::default(), true, |_| {});
+        assert_eq!((result, issues.len()), (Ok(Vec::new()), 0));
+        assert!(hits(&search, "marmalade").is_empty());
         close(root, search);
     }
 

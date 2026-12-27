@@ -278,7 +278,8 @@ fn is_gone(path: &str) -> bool {
     fs::metadata(path).is_err_and(|error| is_absent(&error))
 }
 
-/// Whether a path is known not to be there, rather than out of reach.
+/// Whether `error`, from reaching a path, says nothing is there: the entry is missing, or what
+/// is above it is no longer a folder. One test, so all who ask agree on what is gone.
 pub(crate) fn is_absent(error: &std::io::Error) -> bool {
     use std::io::ErrorKind::{NotADirectory, NotFound};
     matches!(error.kind(), NotFound | NotADirectory)
@@ -336,11 +337,16 @@ fn content_fingerprint(metadata: &std::fs::Metadata) -> String {
 fn is_note_now(path: &str, vault_root: &Path) -> std::io::Result<bool> {
     let path = Path::new(path);
     let relative = match path.strip_prefix(vault_root) {
-        Ok(relative) if !is_ignored_by_index(path, vault_root) => relative,
+        Ok(relative)
+            if path.extension().and_then(|x| x.to_str()) == Some("md")
+                && !is_ignored_by_index(path, vault_root) =>
+        {
+            relative
+        }
         _ => return Ok(false),
     };
     let walked = || {
-        Ok(fs::metadata(path)?.is_file()
+        Ok(fs::symlink_metadata(path)?.is_file()
             && fs::canonicalize(path)? == fs::canonicalize(vault_root)?.join(relative))
     };
     walked().or_else(|error| {

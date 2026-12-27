@@ -204,7 +204,7 @@ fn apply(search: &SearchIndex, settled: Vec<PathBuf>) -> Result<AppliedChanges, 
                 Ok(notes) => upserts.extend(notes),
                 Err(error) => return Err(ApplyFailure::new(error, gone, vec![text])),
             }
-        } else if path.try_exists().is_err() {
+        } else if std::fs::metadata(&path).is_err_and(|error| !is_absent(&error)) {
             // Out of reach is not gone: reading it fails below, and the failure is reported.
             upserts.push(text);
         } else {
