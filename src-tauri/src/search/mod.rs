@@ -258,7 +258,7 @@ struct StaleNote {
 
 /// What separates the index from the vault.
 #[derive(Default)]
-struct Changes {
+pub(crate) struct Changes {
     removals: Vec<String>,
     upserts: Vec<StaleNote>,
 }
@@ -781,7 +781,17 @@ impl SearchIndex {
     ///
     /// Returns the notes that could not be read. They keep the entry they had, if any.
     pub fn reconcile(&self, vault_path: &str) -> Result<Vec<String>, String> {
-        match self.try_reconcile(vault_path) {
+        self.reconcile_from(vault_path, None)
+    }
+
+    /// [`Self::reconcile`], given a comparison made since the last change to the vault.
+    pub(crate) fn reconcile_from(
+        &self,
+        vault_path: &str,
+        compared: Option<Changes>,
+    ) -> Result<Vec<String>, String> {
+        let changes = compared.map_or_else(|| self.changes(vault_path), Ok);
+        match changes.and_then(|changes| self.apply(changes)) {
             Ok(left_out) => Ok(left_out),
             Err(error) => {
                 log::warn!("Index reconciliation failed ({error}); falling back to a full rebuild");
@@ -790,8 +800,7 @@ impl SearchIndex {
         }
     }
 
-    fn try_reconcile(&self, vault_path: &str) -> Result<Vec<String>, String> {
-        let changes = self.changes(vault_path)?;
+    fn apply(&self, changes: Changes) -> Result<Vec<String>, String> {
         if changes.upserts.is_empty() && changes.removals.is_empty() {
             return Ok(Vec::new());
         }
@@ -808,7 +817,7 @@ impl SearchIndex {
     }
 
     /// Compare the vault with the index, reading only metadata.
-    fn changes(&self, vault_path: &str) -> Result<Changes, String> {
+    pub(crate) fn changes(&self, vault_path: &str) -> Result<Changes, String> {
         let indexed = self.indexed_fingerprints()?;
         let mut seen = HashSet::with_capacity(indexed.len());
         let vault_root = Path::new(vault_path);
@@ -1275,7 +1284,7 @@ mod tests {
     }
 
     /// The actual performance claim, proven rather than timed: an unchanged note's bytes
-    /// are never read. `try_reconcile` (not the public `reconcile`, which would silently
+    /// are never read. `changes` and `apply` (not the public `reconcile`, which would silently
     /// mask this by falling back to a full rebuild) must succeed even though this file
     /// cannot be opened — the only way that happens is if its fingerprint matched and the
     /// read was never attempted.
@@ -1293,12 +1302,37 @@ mod tests {
         permissions.set_mode(0o000);
         fs::set_permissions(&note, permissions.clone()).unwrap();
 
-        let result = index.try_reconcile(&root.to_string_lossy());
+        let result = index
+            .changes(&root.to_string_lossy())
+            .and_then(|changes| index.apply(changes));
 
         permissions.set_mode(0o644);
         fs::set_permissions(&note, permissions).unwrap();
         result.unwrap();
         assert_eq!(index.search("zylophonic", 10).unwrap().len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reconcile_applies_a_comparison_it_is_given() {
+        let root = reconcile_vault("compared");
+        let vault = root.to_string_lossy().to_string();
+        let old = write_note(&root, "Old.md", "zylophonic old");
+        let index = SearchIndex::new_in_memory().unwrap();
+        index.reconcile(&vault).unwrap();
+        fs::remove_file(old).unwrap();
+        let new = write_note(&root, "New.md", "zylophonic new");
+
+        let compared = index.changes(&vault).unwrap();
+        assert!(index
+            .reconcile_from(&vault, Some(compared))
+            .unwrap()
+            .is_empty());
+
+        let hits = index.search("zylophonic", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(Path::new(&hits[0].path), new);
+        assert!(index.changes(&vault).unwrap().upserts.is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 
