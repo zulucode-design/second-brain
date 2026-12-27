@@ -200,8 +200,8 @@ Until they are read:
   meanwhile stays where it is until the vault opens again, so it never moves under the editor.
   So does a note another program adds or renames after the vault opened.
 - Changes other programs make are shown when the last note is read, not one by one. So are
-  the moves of misplaced notes: the list can still show a note at its old place. An action on
-  such a note fails, refreshes the list, and says that the note may have moved.
+  the moves of misplaced notes: the list can still show a note at its old place. Opening or
+  changing such a note fails, refreshes the list, and says that the note may have moved.
 - Renaming or moving notes and notebooks, deleting or restoring a notebook, resolving a sync
   conflict, restoring a backup, sync, and the Notion push are refused, with a message that
   says why. Scheduled sync and the scheduled push skip to their next turn. Backup, import,

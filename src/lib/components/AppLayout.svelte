@@ -611,17 +611,21 @@
 		persistState();
 	}
 
+	// A list that was off the page, collapsed or in focus mode, missed every refresh meanwhile.
+	// Startup fills the first ones itself.
+	$effect(() => {
+		if (noteList && restorationSettled) void untrack(() => noteList?.refresh());
+	});
+	$effect(() => {
+		if (sidebar && restorationSettled) void untrack(() => sidebar?.refresh());
+	});
+
 	function revealNoteList() {
 		$notelistCollapsed = false;
-		tick().then(() => noteList?.refresh());
 	}
 
 	function toggleNoteList() {
-		const nextCollapsed = !$notelistCollapsed;
-		$notelistCollapsed = nextCollapsed;
-		if (!nextCollapsed) {
-			tick().then(() => noteList?.refresh());
-		}
+		$notelistCollapsed = !$notelistCollapsed;
 	}
 
 	// Tasks view: the editor pane shows a placeholder until a task is opened from the list.
@@ -655,7 +659,7 @@
 		taskNoteOpened = false;
 		// Picking a notebook/tag/Tasks/etc. in the sidebar is a request to browse that view's
 		// notes - so if the notes list was hidden, bring it back rather than navigating blindly
-		// into a panel the user can't see. revealNoteList() re-mounts the list and refreshes it.
+		// into a panel the user can't see. The list refreshes itself when it is back.
 		if ($notelistCollapsed) {
 			revealNoteList();
 		} else {
