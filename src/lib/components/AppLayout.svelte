@@ -611,21 +611,25 @@
 		persistState();
 	}
 
-	// A list that was off the page, collapsed or in focus mode, missed every refresh meanwhile.
-	// Startup fills the first ones itself.
+	// Focus mode takes both lists off the page, so they miss every refresh until it ends.
 	$effect(() => {
-		if (noteList && restorationSettled) void untrack(() => noteList?.refresh());
-	});
-	$effect(() => {
-		if (sidebar && restorationSettled) void untrack(() => sidebar?.refresh());
+		if (!$focusMode) return;
+		return () => {
+			tick().then(() => Promise.all([sidebar?.refresh(), noteList?.refresh()]));
+		};
 	});
 
 	function revealNoteList() {
 		$notelistCollapsed = false;
+		tick().then(() => noteList?.refresh());
 	}
 
 	function toggleNoteList() {
-		$notelistCollapsed = !$notelistCollapsed;
+		const nextCollapsed = !$notelistCollapsed;
+		$notelistCollapsed = nextCollapsed;
+		if (!nextCollapsed) {
+			tick().then(() => noteList?.refresh());
+		}
 	}
 
 	// Tasks view: the editor pane shows a placeholder until a task is opened from the list.
@@ -659,7 +663,7 @@
 		taskNoteOpened = false;
 		// Picking a notebook/tag/Tasks/etc. in the sidebar is a request to browse that view's
 		// notes - so if the notes list was hidden, bring it back rather than navigating blindly
-		// into a panel the user can't see. The list refreshes itself when it is back.
+		// into a panel the user can't see. revealNoteList() re-mounts the list and refreshes it.
 		if ($notelistCollapsed) {
 			revealNoteList();
 		} else {
@@ -689,7 +693,7 @@
 
 	function requestNoteCreation() {
 		if ($shutdownPending || $viewMode === 'quickaccess' || $viewMode === 'trash' || $viewMode === 'unfiled') return;
-		if (!isCompact && $notelistCollapsed) $notelistCollapsed = false;
+		if (!isCompact && $notelistCollapsed) revealNoteList();
 		noteCreationTitle = 'Untitled';
 		noteCreationSource = 'list';
 		openNoteCreationDialog();
@@ -718,7 +722,7 @@
 
 	function requestWebClip() {
 		if ($shutdownPending || $viewMode === 'quickaccess' || $viewMode === 'trash' || $viewMode === 'unfiled') return;
-		if (!isCompact && $notelistCollapsed) $notelistCollapsed = false;
+		if (!isCompact && $notelistCollapsed) revealNoteList();
 		suggestedWebClipNotebook = suggestedNotebookForCreation(
 			$viewMode,
 			$activeNotebook?.relative_path
