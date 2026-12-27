@@ -30,7 +30,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Manager};
 use walkdir::WalkDir;
 
-use crate::search::{is_absent, is_missing, SearchIndex};
+use crate::search::{is_absent, is_ignored_by_index, is_missing, SearchIndex};
 use crate::semantic_search::SemanticIndex;
 use crate::state::AppState;
 
@@ -178,7 +178,11 @@ fn take_settled(pending: &mut HashMap<PathBuf, Seen>, now: Instant) -> Vec<PathB
 ///
 /// This is where "resolve intent at flush time" happens: the event that queued a path is
 /// never consulted, only whether the path is a file right now.
-fn apply(search: &SearchIndex, settled: Vec<PathBuf>) -> Result<AppliedChanges, ApplyFailure> {
+fn apply(
+    search: &SearchIndex,
+    vault: &Path,
+    settled: Vec<PathBuf>,
+) -> Result<AppliedChanges, ApplyFailure> {
     let mut upserts: Vec<String> = Vec::new();
     let mut gone = Vec::new();
     let mut folder_arrived = false;
@@ -186,7 +190,7 @@ fn apply(search: &SearchIndex, settled: Vec<PathBuf>) -> Result<AppliedChanges, 
     for path in settled {
         let text = path.to_string_lossy().to_string();
         if path.is_file() {
-            if !is_note_name(&path) {
+            if !is_note_name(&path, vault) {
                 // A path can change identity between the notify event and this settled
                 // read (Syncthing publishes conflict copies through renames). Treat a file
                 // that is no note as absent here so a stale document is also retired.
@@ -200,7 +204,7 @@ fn apply(search: &SearchIndex, settled: Vec<PathBuf>) -> Result<AppliedChanges, 
             // Linux reports a child event per note and this would be redundant, but
             // Windows reports only the folder, so without walking it the notes inside
             // would leave the index at their old path and never return at the new one.
-            match notes_within(&path) {
+            match notes_within(&path, vault) {
                 Ok(notes) => upserts.extend(notes),
                 Err(error) => return Err(ApplyFailure::new(error, gone, vec![text])),
             }
@@ -266,7 +270,7 @@ fn apply(search: &SearchIndex, settled: Vec<PathBuf>) -> Result<AppliedChanges, 
     let mut gone = Vec::new();
     for path in removals {
         let note = Path::new(&path);
-        if note.is_file() && is_note_name(note) {
+        if note.is_file() && is_note_name(note, vault) {
             restored.push(path);
         } else if let Some(error) = out_of_reach(note) {
             return Err(ApplyFailure::new(error.to_string(), vec![path], upserts));
@@ -289,10 +293,10 @@ fn apply(search: &SearchIndex, settled: Vec<PathBuf>) -> Result<AppliedChanges, 
 ///
 /// Bounded by the folder that moved rather than the vault, and only reached on a directory
 /// event, so this does not run during ordinary note edits.
-fn notes_within(directory: &Path) -> Result<Vec<String>, String> {
+fn notes_within(directory: &Path, vault: &Path) -> Result<Vec<String>, String> {
     WalkDir::new(directory)
         .into_iter()
-        .filter_entry(|entry| !is_ignored_at_flush(entry.path()))
+        .filter_entry(|entry| !is_ignored_by_index(entry.path(), vault))
         .filter_map(|entry| match entry {
             Ok(entry) => (entry.file_type().is_file()
                 && entry.path().extension().and_then(|value| value.to_str()) == Some("md"))
@@ -303,8 +307,10 @@ fn notes_within(directory: &Path) -> Result<Vec<String>, String> {
         .collect()
 }
 
-fn is_note_name(path: &Path) -> bool {
-    path.extension().and_then(|value| value.to_str()) == Some("md") && !is_ignored_at_flush(path)
+/// Recheck the complete path at flush time rather than trusting its earlier event name.
+fn is_note_name(path: &Path, vault: &Path) -> bool {
+    path.extension().and_then(|value| value.to_str()) == Some("md")
+        && !is_ignored_by_index(path, vault)
 }
 
 /// Why it is unknown whether anything is at `path`; `None` when it is known. A link that leads
@@ -312,14 +318,6 @@ fn is_note_name(path: &Path) -> bool {
 fn out_of_reach(path: &Path) -> Option<std::io::Error> {
     let error = std::fs::symlink_metadata(path).err()?;
     (!is_absent(&error)).then_some(error)
-}
-
-/// Recheck the complete path at flush time rather than trusting its earlier event name.
-fn is_ignored_at_flush(path: &Path) -> bool {
-    path.components().any(|component| {
-        matches!(component, std::path::Component::Normal(name)
-            if crate::vault::operations::is_hidden(Path::new(name)))
-    })
 }
 
 /// A failed batch, carrying the paths involved so a repair issue can name them.
@@ -385,7 +383,7 @@ fn compare(app: &AppHandle, vault_path: &str, search: &Arc<SearchIndex>) {
 
 fn flush(app: &AppHandle, vault_path: &str, search: &Arc<SearchIndex>, settled: Vec<PathBuf>) {
     let semantic = semantic_index(&app.state::<AppState>(), vault_path);
-    let applied = match apply(search, settled) {
+    let applied = match apply(search, Path::new(vault_path), settled) {
         Ok(applied) => applied,
         Err(ApplyFailure {
             error: incremental_error,
@@ -482,7 +480,7 @@ mod tests {
         );
         assert!(hits(&index, "zylophonic").is_empty());
 
-        apply(&index, vec![path.clone()]).unwrap();
+        apply(&index, &vault, vec![path.clone()]).unwrap();
 
         assert_eq!(hits(&index, "zylophonic"), vec![path.to_string_lossy()]);
         std::fs::remove_dir_all(vault).unwrap();
@@ -496,14 +494,14 @@ mod tests {
         let folder = vault.join("Projects").join("Denied");
         std::fs::create_dir_all(&folder).unwrap();
         let path = note(&folder, "Inside.md", "zylophonic");
-        apply(&index, vec![path.clone()]).unwrap();
+        apply(&index, &vault, vec![path.clone()]).unwrap();
 
         let mode = |mode| std::fs::Permissions::from_mode(mode);
         std::fs::set_permissions(&folder, mode(0o000)).unwrap();
         // Root lists it anyway, so there is nothing to test then.
         let denied = std::fs::read_dir(&folder).is_err();
-        let listed = apply(&index, vec![folder.clone()]);
-        let reported_note = apply(&index, vec![path.clone()]);
+        let listed = apply(&index, &vault, vec![folder.clone()]);
+        let reported_note = apply(&index, &vault, vec![path.clone()]);
         std::fs::set_permissions(&folder, mode(0o755)).unwrap();
 
         if denied {
@@ -515,16 +513,34 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_above_the_vault_does_not_hide_its_notes() {
+        let (outer, _) = indexed_vault("inside-assets");
+        let vault = outer.join("assets").join("Vault");
+        let hidden = vault.join("assets");
+        std::fs::create_dir_all(&hidden).unwrap();
+        let path = note(&vault, "Inside.md", "zylophonic");
+        let resource = note(&hidden, "Resource.md", "zylophonic");
+        let index = SearchIndex::new_in_memory().unwrap();
+
+        index.rebuild(vault.to_str().unwrap()).unwrap();
+        assert_eq!(hits(&index, "zylophonic"), vec![path.to_string_lossy()]);
+        apply(&index, &vault, vec![path.clone(), resource]).unwrap();
+
+        assert_eq!(hits(&index, "zylophonic"), vec![path.to_string_lossy()]);
+        std::fs::remove_dir_all(outer).unwrap();
+    }
+
+    #[test]
     fn a_folder_replaced_by_a_file_takes_its_notes_out_and_adds_nothing() {
         let (vault, index) = indexed_vault("replaced");
         let folder = vault.join("Projects").join("Sub");
         std::fs::create_dir_all(&folder).unwrap();
         let path = note(&folder, "Inside.md", "zylophonic");
-        apply(&index, vec![path.clone()]).unwrap();
+        apply(&index, &vault, vec![path.clone()]).unwrap();
         std::fs::remove_dir_all(&folder).unwrap();
         std::fs::write(&folder, "zylophonic").unwrap();
 
-        let applied = apply(&index, vec![path.clone(), folder]).unwrap();
+        let applied = apply(&index, &vault, vec![path.clone(), folder]).unwrap();
 
         assert!(applied.removals.contains(&path.to_string_lossy().into()));
         assert!(applied.upserts.is_empty());
@@ -537,11 +553,11 @@ mod tests {
     fn a_note_replaced_by_a_link_to_itself_is_gone() {
         let (vault, index) = indexed_vault("looping");
         let path = note(&vault.join("Projects"), "Loop.md", "zylophonic");
-        apply(&index, vec![path.clone()]).unwrap();
+        apply(&index, &vault, vec![path.clone()]).unwrap();
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("Loop.md", &path).unwrap();
 
-        apply(&index, vec![path]).unwrap();
+        apply(&index, &vault, vec![path]).unwrap();
 
         assert!(hits(&index, "zylophonic").is_empty());
         std::fs::remove_dir_all(vault).unwrap();
@@ -556,7 +572,7 @@ mod tests {
             "conflict-only-zylophonic",
         );
 
-        apply(&index, vec![conflict]).unwrap();
+        apply(&index, &vault, vec![conflict]).unwrap();
 
         assert!(hits(&index, "conflict-only-zylophonic").is_empty());
         std::fs::remove_dir_all(vault).unwrap();
@@ -570,11 +586,11 @@ mod tests {
             "Edit.md",
             "the original quixotrope text",
         );
-        apply(&index, vec![path.clone()]).unwrap();
+        apply(&index, &vault, vec![path.clone()]).unwrap();
         assert_eq!(hits(&index, "quixotrope").len(), 1);
 
         std::fs::write(&path, "replaced with zylophonic text").unwrap();
-        apply(&index, vec![path.clone()]).unwrap();
+        apply(&index, &vault, vec![path.clone()]).unwrap();
 
         assert_eq!(
             hits(&index, "zylophonic").len(),
@@ -592,11 +608,11 @@ mod tests {
     fn a_note_deleted_outside_the_app_disappears_from_search() {
         let (vault, index) = indexed_vault("deleted");
         let path = note(&vault.join("Projects"), "Doomed.md", "zylophonic");
-        apply(&index, vec![path.clone()]).unwrap();
+        apply(&index, &vault, vec![path.clone()]).unwrap();
         assert_eq!(hits(&index, "zylophonic").len(), 1);
 
         std::fs::remove_file(&path).unwrap();
-        apply(&index, vec![path]).unwrap();
+        apply(&index, &vault, vec![path]).unwrap();
 
         assert!(hits(&index, "zylophonic").is_empty());
         std::fs::remove_dir_all(vault).unwrap();
@@ -608,11 +624,11 @@ mod tests {
     fn a_note_moved_between_categories_is_found_once_at_its_new_home() {
         let (vault, index) = indexed_vault("moved");
         let source = note(&vault.join("Projects"), "Move.md", "zylophonic content");
-        apply(&index, vec![source.clone()]).unwrap();
+        apply(&index, &vault, vec![source.clone()]).unwrap();
 
         let destination = vault.join("Archives").join("Move.md");
         std::fs::rename(&source, &destination).unwrap();
-        apply(&index, vec![destination.clone(), source.clone()]).unwrap();
+        apply(&index, &vault, vec![destination.clone(), source.clone()]).unwrap();
 
         assert_eq!(
             hits(&index, "zylophonic"),
@@ -634,11 +650,16 @@ mod tests {
             note(&notebook, "Two.md", "zylophonic two"),
         ];
         let outside = note(&vault.join("Projects"), "Keep.md", "zylophonic keeper");
-        apply(&index, [inside.clone(), vec![outside.clone()]].concat()).unwrap();
+        apply(
+            &index,
+            &vault,
+            [inside.clone(), vec![outside.clone()]].concat(),
+        )
+        .unwrap();
         assert_eq!(hits(&index, "zylophonic").len(), 3);
 
         std::fs::remove_dir_all(&notebook).unwrap();
-        apply(&index, vec![notebook]).unwrap();
+        apply(&index, &vault, vec![notebook]).unwrap();
 
         assert_eq!(
             hits(&index, "zylophonic"),
@@ -662,7 +683,12 @@ mod tests {
         for name in names {
             note(&source, name, "zylophonic inside");
         }
-        apply(&index, names.iter().map(|n| source.join(n)).collect()).unwrap();
+        apply(
+            &index,
+            &vault,
+            names.iter().map(|n| source.join(n)).collect(),
+        )
+        .unwrap();
         assert_eq!(hits(&index, "zylophonic").len(), 2);
 
         let destination = vault.join("Archives").join("Launch");
@@ -670,7 +696,7 @@ mod tests {
 
         // Only the destination: Windows reports the folder's new path and never the old
         // one, so nothing here identifies what to retire.
-        apply(&index, vec![destination.clone()]).unwrap();
+        apply(&index, &vault, vec![destination.clone()]).unwrap();
 
         let mut found = hits(&index, "zylophonic");
         found.sort();
@@ -699,6 +725,7 @@ mod tests {
 
         apply(
             &index,
+            &vault,
             vec![notebook.clone(), note_path.clone(), note_path.clone()],
         )
         .unwrap();
@@ -725,13 +752,13 @@ mod tests {
         let keeper = note(&vault.join("Projects"), "Keep.md", "zylophonic keeper");
         let mut everything: Vec<PathBuf> = removed.iter().map(|dir| dir.join("Note.md")).collect();
         everything.push(keeper.clone());
-        apply(&index, everything).unwrap();
+        apply(&index, &vault, everything).unwrap();
         assert_eq!(hits(&index, "zylophonic").len(), 4);
 
         for notebook in &removed {
             std::fs::remove_dir_all(notebook).unwrap();
         }
-        apply(&index, removed).unwrap();
+        apply(&index, &vault, removed).unwrap();
 
         assert_eq!(
             hits(&index, "zylophonic"),
@@ -760,7 +787,7 @@ mod tests {
 
         let settled = take_settled(&mut pending, now);
         assert_eq!(settled.len(), 50);
-        apply(&index, settled).unwrap();
+        apply(&index, &vault, settled).unwrap();
 
         let mut found = hits(&index, "zylophonic");
         found.sort();

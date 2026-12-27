@@ -364,17 +364,16 @@ fn is_note_now(path: &str, vault_root: &Path) -> std::io::Result<bool> {
 /// name is a scratch file, an editor lock, or a folder the user hid on purpose. Both the
 /// full rebuild and the watcher consult this, because if they disagreed a note indexed
 /// live would silently vanish at the next open — the index would depend on which route
-/// last touched it.
+/// last touched it. The folders above the vault say nothing about its notes.
 pub(crate) fn is_ignored_by_index(path: &Path, vault_path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(vault_path) else {
         // Outside the vault entirely; nothing in the index can describe it.
         return true;
     };
-    crate::vault::operations::is_hidden(path)
-        || relative.components().any(|component| {
-            matches!(component, std::path::Component::Normal(name)
-            if name.to_string_lossy().starts_with('.'))
-        })
+    relative.components().any(|component| {
+        matches!(component, std::path::Component::Normal(name)
+            if crate::vault::operations::is_hidden(Path::new(name)))
+    })
 }
 
 fn build_search_schema() -> SearchSchema {
