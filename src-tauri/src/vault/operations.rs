@@ -3727,11 +3727,15 @@ mod tests {
         let vault = scaffolded_vault("unread-entries");
         let vault_str = vault.to_string_lossy().to_string();
         let text = "---\ntitle: \"Real title\"\ntags: [alpha]\ncategory: Areas\n---\nbody\n";
-        let (read, unread) = (vault.join("Areas/read.md"), vault.join("Areas/un-read.md"));
+        let (read, unread) = (
+            vault.join("Areas").join("read.md"),
+            vault.join("Areas").join("un-read.md"),
+        );
         fs::write(&read, text).unwrap();
         fs::write(&unread, text).unwrap();
         // Unread but deleted since: listed neither from the set nor from the disk.
-        let skip = std::collections::HashSet::from([unread.clone(), vault.join("Areas/gone.md")]);
+        let skip =
+            std::collections::HashSet::from([unread.clone(), vault.join("Areas").join("gone.md")]);
 
         let areas = vault.join("Areas");
         for scope in [None, areas.to_str()] {

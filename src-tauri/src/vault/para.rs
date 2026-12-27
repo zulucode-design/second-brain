@@ -563,9 +563,13 @@ mod tests {
     #[test]
     fn deferred_notes_are_left_alone_until_they_are_refiled() {
         let (root, _) = reconcile_fixture("deferred");
-        let deferred = root.join("Areas/deferred.md");
+        let deferred = root.join("Areas").join("deferred.md");
         write_note(&deferred, Some("Projects"), "body");
-        write_note(&root.join("Areas/checked.md"), Some("Projects"), "body");
+        write_note(
+            &root.join("Areas").join("checked.md"),
+            Some("Projects"),
+            "body",
+        );
         let vault = root.to_str().unwrap();
 
         let report = reconcile_vault_except(vault, &HashSet::from([deferred.clone()])).unwrap();
@@ -575,7 +579,7 @@ mod tests {
         assert!(is_misfiled(vault, &deferred, Some(ParaCategory::Projects)));
         refile_note(vault, &deferred).unwrap();
         assert!(!deferred.exists());
-        let filed = root.join("Projects/deferred.md");
+        let filed = root.join("Projects").join("deferred.md");
         assert!(filed.is_file());
         // Read again under the lock: already filed, then gone.
         refile_note(vault, &filed).unwrap();

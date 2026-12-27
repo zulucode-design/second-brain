@@ -578,12 +578,16 @@ mod tests {
     fn a_vault_with_few_new_notes_is_read_while_it_opens() {
         let root = vault("threshold");
         for index in 0..READ_AT_OPEN {
-            write(&root.join(format!("Areas/{index}.md")), Some("Areas"), "x");
+            write(
+                &root.join("Areas").join(format!("{index}.md")),
+                Some("Areas"),
+                "x",
+            );
         }
         let search = open(&root);
         let path = root.to_str().unwrap();
         assert!(Backlog::of(&search, path).is_none());
-        write(&root.join("Areas/one more.md"), Some("Areas"), "x");
+        write(&root.join("Areas").join("one more.md"), Some("Areas"), "x");
         assert_eq!(
             Backlog::of(&search, path).unwrap().paths().len(),
             READ_AT_OPEN + 1
@@ -594,21 +598,36 @@ mod tests {
     #[test]
     fn new_notes_are_filed_before_they_are_indexed() {
         let root = vault("filing");
-        write(&root.join("Areas/right.md"), Some("Areas"), "marmalade");
-        write(&root.join("Areas/wrong.md"), Some("Projects"), "marmalade");
-        write(&root.join("Areas/none.md"), None, "marmalade");
+        write(
+            &root.join("Areas").join("right.md"),
+            Some("Areas"),
+            "marmalade",
+        );
+        write(
+            &root.join("Areas").join("wrong.md"),
+            Some("Projects"),
+            "marmalade",
+        );
+        write(&root.join("Areas").join("none.md"), None, "marmalade");
         let search = open(&root);
 
         let (result, issues) = run(&root, &search, &Default::default(), true, |_| {});
 
         assert_eq!((result, issues.len()), (Ok(Vec::new()), 0));
-        assert!(root.join(".helixnotes/unfiled/none.md").is_file());
+        assert!(root
+            .join(".helixnotes")
+            .join("unfiled")
+            .join("none.md")
+            .is_file());
         let mut found = hits(&search, "marmalade");
         found.sort();
-        let expected = ["Areas/right.md", "Projects/wrong.md"];
+        let expected = [("Areas", "right.md"), ("Projects", "wrong.md")];
         assert_eq!(
             found,
-            expected.map(|path| root.join(path).to_str().unwrap().to_string())
+            expected.map(|(folder, name)| {
+                let path = root.join(folder).join(name);
+                path.to_str().unwrap().to_string()
+            })
         );
         close(root, search);
     }
@@ -616,7 +635,7 @@ mod tests {
     #[test]
     fn a_note_the_user_opened_is_indexed_where_it_is() {
         let root = vault("opened");
-        let note = root.join("Areas/wrong.md");
+        let note = root.join("Areas").join("wrong.md");
         write(&note, Some("Projects"), "marmalade");
         let search = open(&root);
 
@@ -634,24 +653,33 @@ mod tests {
     #[test]
     fn no_note_moves_while_a_notebook_move_needs_repair() {
         let root = vault("blocked");
-        write(&root.join("Areas/none.md"), None, "marmalade");
+        write(&root.join("Areas").join("none.md"), None, "marmalade");
         let search = open(&root);
         run(&root, &search, &Default::default(), false, |_| {})
             .0
             .unwrap();
         assert_eq!(hits(&search, "marmalade").len(), 1);
-        assert!(root.join("Areas/none.md").is_file());
+        assert!(root.join("Areas").join("none.md").is_file());
         close(root, search);
     }
 
     #[test]
     fn an_unreadable_note_is_reported_and_leaves_the_rest_searchable() {
         let root = vault("unreadable");
-        std::fs::write(root.join("Areas/bad.md"), b"\xff\xfe").unwrap();
-        write(&root.join("Areas/good.md"), Some("Areas"), "marmalade");
+        std::fs::write(root.join("Areas").join("bad.md"), b"\xff\xfe").unwrap();
+        write(
+            &root.join("Areas").join("good.md"),
+            Some("Areas"),
+            "marmalade",
+        );
         let search = open(&root);
         let (result, issues) = run(&root, &search, &Default::default(), true, |_| {});
-        let bad = root.join("Areas/bad.md").to_str().unwrap().to_string();
+        let bad = root
+            .join("Areas")
+            .join("bad.md")
+            .to_str()
+            .unwrap()
+            .to_string();
         assert_eq!(result, Ok(vec![bad]));
         assert_eq!(hits(&search, "marmalade").len(), 1);
         assert_eq!(issues.len(), 1);
@@ -662,7 +690,7 @@ mod tests {
     #[test]
     fn a_note_that_is_briefly_unreadable_is_filed_and_indexed_after_all() {
         let root = vault("briefly");
-        let note = root.join("Areas/busy.md");
+        let note = root.join("Areas").join("busy.md");
         std::fs::write(&note, b"\xff\xfe").unwrap();
         let search = open(&root);
         let result = std::thread::scope(|scope| {
@@ -673,7 +701,7 @@ mod tests {
             run(&root, &search, &Default::default(), true, |_| {})
         });
         assert_eq!((result.0, result.1.len()), (Ok(Vec::new()), 0));
-        let filed = root.join("Projects/busy.md");
+        let filed = root.join("Projects").join("busy.md");
         assert_eq!(hits(&search, "marmalade"), [filed.to_str().unwrap()]);
         close(root, search);
     }
@@ -681,7 +709,11 @@ mod tests {
     #[test]
     fn a_restore_during_the_pass_is_refused_before_it_replaces_anything() {
         let root = vault("restore");
-        write(&root.join("Areas/new.md"), Some("Areas"), "marmalade");
+        write(
+            &root.join("Areas").join("new.md"),
+            Some("Areas"),
+            "marmalade",
+        );
         let search = open(&root);
         let (end, ended) = mpsc::channel::<()>();
         let state = crate::state::AppState::new(Default::default());
@@ -714,8 +746,8 @@ mod tests {
     #[test]
     fn the_pass_ends_and_drops_entries_the_vault_has_no_note_for() {
         let root = vault("no-note");
-        let list = root.join("Areas/list.txt");
-        let linked = root.join("Areas/linked.md");
+        let list = root.join("Areas").join("list.txt");
+        let linked = root.join("Areas").join("linked.md");
         write(&list, None, "marmalade");
         write(&linked, Some("Areas"), "marmalade");
         let search = open(&root);
@@ -736,7 +768,7 @@ mod tests {
     fn a_note_edited_to_the_end_of_the_pass_is_reported() {
         use std::io::Write;
         let root = vault("edited");
-        let note = root.join("Areas/log.md");
+        let note = root.join("Areas").join("log.md");
         write(&note, Some("Areas"), "marmalade");
         let search = open(&root);
         let (stop, stopped) = mpsc::channel::<()>();
@@ -764,7 +796,7 @@ mod tests {
     #[test]
     fn a_note_that_could_not_be_moved_is_filed_by_a_retry_even_when_indexed() {
         let root = vault("blocked-move");
-        let note = root.join("Areas/wrong.md");
+        let note = root.join("Areas").join("wrong.md");
         write(&note, Some("Projects"), "marmalade");
         std::fs::remove_dir(root.join("Projects")).unwrap();
         std::fs::write(root.join("Projects"), "in the way").unwrap();
@@ -779,7 +811,7 @@ mod tests {
             run(&root, &search, &Default::default(), true, |_| {})
         });
         assert_eq!((result, issues.len()), (Ok(Vec::new()), 0));
-        let filed = root.join("Projects/wrong.md");
+        let filed = root.join("Projects").join("wrong.md");
         assert_eq!(hits(&search, "marmalade"), [filed.to_str().unwrap()]);
         close(root, search);
     }
@@ -787,14 +819,14 @@ mod tests {
     #[test]
     fn a_note_the_watcher_indexed_first_is_still_filed() {
         let root = vault("watcher");
-        let note = root.join("Areas/wrong.md");
+        let note = root.join("Areas").join("wrong.md");
         write(&note, Some("Projects"), "marmalade");
         let search = open(&root);
         let (result, _) = run(&root, &search, &Default::default(), true, |_| {
             search.index_note(note.to_str().unwrap()).unwrap();
         });
         assert_eq!(result, Ok(Vec::new()));
-        let filed = root.join("Projects/wrong.md");
+        let filed = root.join("Projects").join("wrong.md");
         assert_eq!(hits(&search, "marmalade"), [filed.to_str().unwrap()]);
         close(root, search);
     }
@@ -804,7 +836,7 @@ mod tests {
     #[test]
     fn changes_made_during_the_pass_leave_the_index_matching_the_vault() {
         let root = vault("changes");
-        let path = |index: usize| root.join(format!("Areas/{index}.md"));
+        let path = |index: usize| root.join("Areas").join(format!("{index}.md"));
         for index in 0..3_000 {
             write(&path(index), Some("Areas"), "original");
         }
@@ -876,7 +908,7 @@ mod tests {
     #[test]
     fn a_note_edited_after_it_was_read_is_current_when_the_pass_ends() {
         let root = vault("edited");
-        let note = root.join("Areas/a.md");
+        let note = root.join("Areas").join("a.md");
         write(&note, Some("Areas"), "marmalade");
         let search = open(&root);
         let notes = Mutex::new(());
@@ -904,7 +936,7 @@ mod tests {
     #[test]
     fn a_failed_rebuild_during_the_pass_is_repaired_by_it() {
         let root = vault("rebuild");
-        write(&root.join("Areas/a.md"), Some("Areas"), "marmalade");
+        write(&root.join("Areas").join("a.md"), Some("Areas"), "marmalade");
         let search = open(&root);
         let notes = Mutex::new(());
         let (ended, outcome) = mpsc::channel();
@@ -959,7 +991,11 @@ mod tests {
     fn a_stopped_pass_releases_the_index_and_the_next_open_finishes_the_work() {
         let root = vault("stopped");
         for index in 0..2_000 {
-            write(&root.join(format!("Areas/{index}.md")), None, "marmalade");
+            write(
+                &root.join("Areas").join(format!("{index}.md")),
+                None,
+                "marmalade",
+            );
         }
         let search = open(&root);
         let backlog = backlog(&search, &root);
@@ -975,7 +1011,7 @@ mod tests {
                 assert!(!recorded);
             },
         );
-        while !root.join(".helixnotes/unfiled").is_dir() {
+        while !root.join(".helixnotes").join("unfiled").is_dir() {
             std::thread::yield_now();
         }
         // As opening another vault does: the lock is held, and the pass wants it to move a note.
@@ -985,7 +1021,7 @@ mod tests {
 
         let search = open(&root);
         run(&root, &search, &notes, true, |_| {}).0.unwrap();
-        let unfiled = std::fs::read_dir(root.join(".helixnotes/unfiled")).unwrap();
+        let unfiled = std::fs::read_dir(root.join(".helixnotes").join("unfiled")).unwrap();
         assert_eq!(unfiled.count(), 2_000);
         assert!(hits(&search, "marmalade").is_empty());
         close(root, search);
@@ -994,7 +1030,7 @@ mod tests {
     #[test]
     fn a_panic_is_reported_instead_of_passing_for_a_finished_pass() {
         let root = vault("panic");
-        write(&root.join("Areas/a.md"), Some("Areas"), "x");
+        write(&root.join("Areas").join("a.md"), Some("Areas"), "x");
         let search = open(&root);
         let poisoned = search.clone();
         let _ = std::thread::spawn(move || {

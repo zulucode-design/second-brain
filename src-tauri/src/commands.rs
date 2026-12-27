@@ -169,8 +169,8 @@ pub(crate) fn catching_up(state: &AppState) -> bool {
         .is_ok_and(|pass| pass.as_ref().is_some_and(|pass| pass.progress().is_some()))
 }
 
-/// For a change to where notes are stored. The window locks the open note until such a change
-/// ends, so it is refused rather than left waiting for the pass.
+/// For work that is refused rather than left waiting for the pass: a change to where notes are
+/// stored, as the window locks the open note until it ends, sync, and the Notion push.
 pub(crate) fn refuse_while_catching_up(state: &AppState) -> Result<(), String> {
     if catching_up(state) {
         return Err(
@@ -3392,7 +3392,12 @@ mod catch_up_outcome_tests {
             .unwrap()
             .has_stage(repair::RepairStage::Search));
 
-        let left_out = vec![vault.join("Areas/a.md").to_str().unwrap().to_string()];
+        let left_out = vec![vault
+            .join("Areas")
+            .join("a.md")
+            .to_str()
+            .unwrap()
+            .to_string()];
         record_catch_up_outcome(&state, path, Ok(left_out.clone()), Vec::new());
         let saved = repair::load(path).unwrap();
         assert_eq!(saved.issues.len(), 1);
