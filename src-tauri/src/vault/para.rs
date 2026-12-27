@@ -11,8 +11,9 @@
 //! cannot be filed at all, so it goes to a holding area for the user to resolve.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ParaCategory {
@@ -141,6 +142,15 @@ impl ReconcileReport {
 /// manager — cannot sit in a folder that contradicts it. The note is never rewritten:
 /// only its location changes, because the note is what is true.
 pub fn reconcile_vault(vault_path: &str) -> Result<ReconcileReport, String> {
+    reconcile_vault_except(vault_path, &HashSet::new())
+}
+
+/// [`reconcile_vault`] without opening the notes in `deferred`, for a caller that checks those
+/// with [`refile_note`] once it reads them.
+pub fn reconcile_vault_except(
+    vault_path: &str,
+    deferred: &HashSet<PathBuf>,
+) -> Result<ReconcileReport, String> {
     let root = Path::new(vault_path);
     let unfiled_dir = ensure_holding_area(root)?;
     let mut report = ReconcileReport::default();
@@ -155,9 +165,10 @@ pub fn reconcile_vault(vault_path: &str) -> Result<ReconcileReport, String> {
     {
         match entry {
             Ok(entry) => {
-                let path = entry.into_path();
-                if path.is_file() && path.extension().and_then(|x| x.to_str()) == Some("md") {
-                    walked.push(Ok(path));
+                if crate::vault::operations::is_markdown_file(&entry)
+                    && !deferred.contains(entry.path())
+                {
+                    walked.push(Ok(entry.into_path()));
                 }
             }
             Err(error) => walked.push(Err(ReconcileFailure {
@@ -199,16 +210,10 @@ pub fn reconcile_vault(vault_path: &str) -> Result<ReconcileReport, String> {
                 continue;
             }
         };
-        let destination_dir = match category {
-            Some(category) => root.join(category.folder_name()),
-            None => unfiled_dir.clone(),
-        };
-
-        // Already where it belongs: anywhere inside the right category, including a
-        // sub-folder the user made for their own organisation.
-        if category.is_some() && path.starts_with(&destination_dir) {
+        let Some(destination_dir) = misfiled_destination(root, &unfiled_dir, &path, category)
+        else {
             continue;
-        }
+        };
 
         match relocate_note(root, &path, &destination_dir) {
             Ok(_) if category.is_some() => report.relocated += 1,
@@ -231,6 +236,49 @@ pub fn reconcile_vault(vault_path: &str) -> Result<ReconcileReport, String> {
     }
 
     Ok(report)
+}
+
+/// The folder a note's category calls for, or `None` when it is already where it belongs:
+/// anywhere inside the right category, including a sub-folder the user made for their own
+/// organisation.
+fn misfiled_destination(
+    root: &Path,
+    unfiled_dir: &Path,
+    path: &Path,
+    category: Option<ParaCategory>,
+) -> Option<PathBuf> {
+    let Some(category) = category else {
+        return Some(unfiled_dir.to_path_buf());
+    };
+    let destination = root.join(category.folder_name());
+    (!path.starts_with(&destination)).then_some(destination)
+}
+
+/// Whether a note at `path` with this `category` is somewhere its category does not allow.
+pub fn is_misfiled(vault_path: &str, path: &Path, category: Option<ParaCategory>) -> bool {
+    misfiled_destination(Path::new(vault_path), Path::new(""), path, category).is_some()
+}
+
+/// Move one note to the folder its category calls for, as [`reconcile_vault`] does.
+///
+/// Reads the note again, so call it with note changes locked out: what the caller read
+/// earlier may have been edited, moved, or deleted since. A note that is gone or already
+/// where it belongs is left alone.
+pub fn refile_note(vault_path: &str, path: &Path) -> Result<(), String> {
+    let root = Path::new(vault_path);
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let filename = path.file_name().unwrap_or_default().to_string_lossy();
+    let category = crate::vault::frontmatter::parse_note(&raw, &filename)
+        .0
+        .category;
+    match misfiled_destination(root, &ensure_holding_area(root)?, path, category) {
+        Some(destination) => relocate_note(root, path, &destination).map(|_| ()),
+        None => Ok(()),
+    }
 }
 
 fn ensure_holding_area(root: &Path) -> Result<std::path::PathBuf, String> {

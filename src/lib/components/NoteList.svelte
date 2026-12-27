@@ -19,7 +19,8 @@
 		tags,
 		compactView,
 		unfiledNotes,
-		holdingPreview
+		holdingPreview,
+		catchUp
 	} from '$lib/stores/app';
 	import {
 		getNotes,
@@ -49,6 +50,7 @@
 	import { noteRowPolicy } from '$lib/utils/note-row-policy';
 	import { noteListWindow } from '$lib/utils/note-list-virtualization';
 	import { showToast } from '$lib/utils/toast';
+	import { catchUpCount } from '$lib/utils/catch-up';
 	import type { NoteEntry, TrashNotebookEntry, SortMode, TaskItem, ParaCategory, NoteMeta, RelocationOutcome } from '$lib/types';
 	import { PARA_CATEGORIES } from '$lib/types';
 	import TasksView from './TasksView.svelte';
@@ -556,9 +558,23 @@
 		}
 	}
 
-	function openTagEdit(note: NoteEntry) {
+	async function openTagEdit(note: NoteEntry) {
+		let current = note.meta.tags;
+		if (note.unread) {
+			// Saving tags replaces the whole list, and the list does not know these yet.
+			try {
+				current = $activeNotePath === note.path && $activeNote
+					? $activeNote.meta.tags
+					: (await readNote(note.path)).meta.tags;
+			} catch (e) {
+				console.error('Failed to read note tags:', e);
+				showToast('Could not read the note.');
+				return;
+			}
+			if (contextMenu?.note.path !== note.path) return;
+		}
 		tagEditNote = note;
-		tagEditTags = [...note.meta.tags];
+		tagEditTags = [...current];
 		refreshTags();
 	}
 
@@ -1110,6 +1126,13 @@
 					{/if}
 				</div>
 			</div>
+		</div>
+	{/if}
+
+	{#if $catchUp && $viewMode !== 'trash'}
+		<div class="catch-up-notice">
+			<span role="status">Reading your new notes. Tags and previews appear when done.</span>
+			<span aria-hidden="true">{catchUpCount($catchUp)}</span>
 		</div>
 	{/if}
 
@@ -1728,6 +1751,18 @@
 		background: color-mix(in srgb, var(--accent) 10%, var(--bg-primary));
 		border-bottom: 1px solid var(--border-light);
 		flex-shrink: 0;
+	}
+
+	.catch-up-notice {
+		display: flex;
+		justify-content: space-between;
+		gap: 12px;
+		padding: 6px 12px;
+		border-bottom: 1px solid var(--border-light);
+		flex-shrink: 0;
+		font-size: 12px;
+		font-variant-numeric: tabular-nums;
+		color: var(--text-secondary);
 	}
 
 	.selection-count {

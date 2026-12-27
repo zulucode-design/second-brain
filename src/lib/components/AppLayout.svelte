@@ -59,6 +59,7 @@
 		noteOrder,
 		compactLayout,
 		unfiledNotes,
+		catchUp,
 		aiStatus,
 		hotkeyStatus,
 	} from '$lib/stores/app';
@@ -72,9 +73,10 @@
 	import { PARA_CATEGORIES } from '$lib/types';
 
 	const appWindow = getCurrentWindow();
-	import { loadVaultState, saveVaultState, readNote, readExternalNote, readUnfiledNote, deleteNote, createBackup, getPendingOpenFile, addQuickAccess, removeQuickAccess, getQuickAccess, setTheme, notionStatus, notionPublishNow, setTaskDone, setTaskPriority, setTaskDue, findOrphanedAttachments, trashOrphanedAttachments, listUnfiledNotes, getAiStatus, getHotkeyStatus, getRepairStatus, retryRepairs, dismissRestoreNotice, clipWebPage, beginVaultSwitch, endVaultSwitch } from '$lib/api';
+	import { loadVaultState, saveVaultState, readNote, readExternalNote, readUnfiledNote, deleteNote, createBackup, getPendingOpenFile, addQuickAccess, removeQuickAccess, getQuickAccess, setTheme, notionStatus, notionPublishNow, setTaskDone, setTaskPriority, setTaskDue, findOrphanedAttachments, trashOrphanedAttachments, listUnfiledNotes, getAiStatus, getHotkeyStatus, getRepairStatus, getCatchUpProgress, retryRepairs, dismissRestoreNotice, clipWebPage, beginVaultSwitch, endVaultSwitch } from '$lib/api';
 	import { isDarkTheme } from '$lib/theme';
 	import { debounce } from '$lib/utils/debounce';
+	import { followCatchUp } from '$lib/utils/catch-up';
 	import { openNoteWindow, closeSecondaryWindowsForVaultSwitch } from '$lib/utils/window';
 	import { normalizeStartupView, resolveStartupTarget } from '$lib/utils/startup-view';
 	import { NAVIGATE_NOTE_EVENT, isExpectedNote, type NavigateNoteRequest, type NoteNavigationResult } from '$lib/utils/navigation';
@@ -1085,6 +1087,12 @@
 		});
 		if (!alive()) { unlistenSyncDone(); unlistenSyncDone = null; return; }
 
+		// Asked before anything is listed: whatever is listed while a pass runs is refreshed when
+		// it ends, once startup has settled.
+		$catchUp = await getCatchUpProgress().catch(() => null);
+		if (!alive()) return;
+		const followNewNotes = $catchUp !== null;
+
 		let lastNotePath: string | null = null;
 		let lastViewMode = '';
 		let lastNotebook: string | null = null;
@@ -1195,6 +1203,17 @@
 		restorationSettled = true;
 		persistState();
 		void markStartupReady();
+		if (followNewNotes) {
+			void followCatchUp({
+				read: getCatchUpProgress,
+				show: (progress) => { $catchUp = progress; },
+				refresh: refreshAfterSync,
+				alive
+			}).catch((error) => {
+				$catchUp = null;
+				console.error('Failed to follow the indexing of new notes:', error);
+			});
+		}
 		void sidebar?.refreshTags();
 		void installEditorKeyProbe();
 

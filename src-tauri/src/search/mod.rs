@@ -1,10 +1,16 @@
+pub mod catch_up;
 pub mod external;
 
 use crate::types::SearchResult;
 use crate::vault::frontmatter;
 use crate::vault::operations::helixnotes_dir;
+use crate::vault::para::ParaCategory;
+use rayon::iter::Either;
+use rayon::prelude::*;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 #[cfg(any(windows, test))]
 use std::time::Duration;
@@ -217,6 +223,9 @@ impl Tokenizer for CjkTokenizer {
 pub struct SearchIndex {
     index: Index,
     writer: Mutex<Option<IndexWriter>>,
+    /// Rebuilds begun so far. One that failed may have emptied the index, so whoever is
+    /// filling it must start over.
+    rebuilds: AtomicUsize,
     #[allow(dead_code)]
     schema: Schema,
     path_field: Field,
@@ -224,6 +233,64 @@ pub struct SearchIndex {
     body_field: Field,
     tags_field: Field,
     fingerprint_field: Field,
+}
+
+/// A note read for indexing, with the fingerprint its file had just before the read.
+struct ReadNote {
+    path: String,
+    category: Option<ParaCategory>,
+    fingerprint: String,
+    document: TantivyDocument,
+}
+
+/// A note that is on disk but could not be read.
+struct UnreadableNote {
+    path: String,
+    error: String,
+}
+
+/// A note whose indexed entry is missing or no longer matches the file.
+#[derive(Clone)]
+struct StaleNote {
+    path: String,
+    len: u64,
+}
+
+/// What separates the index from the vault.
+#[derive(Default)]
+struct Changes {
+    removals: Vec<String>,
+    upserts: Vec<StaleNote>,
+}
+
+/// Most notes, and most bytes, read into memory before they are handed to the index.
+const BATCH_NOTES: usize = 256;
+const BATCH_BYTES: u64 = 16 * 1024 * 1024;
+
+fn is_missing(error: &walkdir::Error) -> bool {
+    error
+        .io_error()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Split `notes` so that one batch never holds more than [`BATCH_NOTES`] or, unless a single
+/// note is larger, [`BATCH_BYTES`].
+fn batches(notes: &[StaleNote]) -> Vec<&[StaleNote]> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0;
+    for (index, note) in notes.iter().enumerate() {
+        if index > start && (index - start == BATCH_NOTES || bytes + note.len > BATCH_BYTES) {
+            batches.push(&notes[start..index]);
+            start = index;
+            bytes = 0;
+        }
+        bytes += note.len;
+    }
+    if start < notes.len() {
+        batches.push(&notes[start..]);
+    }
+    batches
 }
 
 struct SearchSchema {
@@ -358,6 +425,7 @@ impl SearchIndex {
         Ok(Self {
             index,
             writer: Mutex::new(Some(writer)),
+            rebuilds: AtomicUsize::new(0),
             schema: fields.schema,
             path_field: fields.path_field,
             title_field: fields.title_field,
@@ -375,35 +443,105 @@ impl SearchIndex {
         Self::from_index(index, fields)
     }
 
-    /// Build the document for `path`, reading and parsing it fresh. Every write path goes
-    /// through here, so the fingerprint that makes reconciliation possible is never
-    /// something a caller could forget to set.
-    fn build_document(&self, path: &str) -> Result<TantivyDocument, String> {
+    /// Read `path` and build its document. Every write path goes through here, so the
+    /// fingerprint that makes reconciliation possible is never something a caller could
+    /// forget to set.
+    fn read(&self, path: &str) -> Result<ReadNote, String> {
         // Metadata read before content, not after: if the file changes in the gap between
         // the two calls, this ordering records a fingerprint for bytes at least as old as
         // what gets indexed, so the mismatch is self-correcting on the next reconcile. The
         // other order could record a fingerprint newer than what was actually read, which
         // would look settled forever even though the index holds stale content.
         let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
+        let fingerprint = content_fingerprint(&metadata);
         let raw = fs::read_to_string(path).map_err(|error| error.to_string())?;
         let filename = Path::new(path)
             .file_name()
             .unwrap_or_default()
             .to_string_lossy();
         let (meta, content) = frontmatter::parse_note(&raw, &filename);
+
         let mut document = TantivyDocument::new();
         document.add_text(self.path_field, path);
         document.add_text(self.title_field, &meta.title);
         document.add_text(self.body_field, &content);
         document.add_text(self.tags_field, meta.tags.join(" "));
-        document.add_text(self.fingerprint_field, content_fingerprint(&metadata));
-        Ok(document)
+        document.add_text(self.fingerprint_field, &fingerprint);
+        Ok(ReadNote {
+            path: path.to_string(),
+            category: meta.category,
+            fingerprint,
+            document,
+        })
+    }
+
+    /// Replace the entry for a note that was read before the writer lock was taken.
+    ///
+    /// Another writer may have held the lock since, so the file is checked again under it:
+    /// an older read must not replace a newer entry, and a note deleted in between must not
+    /// come back.
+    fn put(&self, writer: &IndexWriter, note: ReadNote) -> Result<(), String> {
+        writer.delete_term(Term::from_field_text(self.path_field, &note.path));
+        let document = match fs::metadata(&note.path) {
+            Ok(metadata) if content_fingerprint(&metadata) == note.fingerprint => note.document,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            // An unreadable note keeps what was read. Its fingerprint no longer matches, so
+            // the next reconcile reads it again.
+            _ => match self.read(&note.path) {
+                Ok(newer) => newer.document,
+                Err(_) if !Path::new(&note.path).exists() => return Ok(()),
+                Err(_) => note.document,
+            },
+        };
+        writer
+            .add_document(document)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Hand notes to the index without publishing them; [`Self::commit`] does that.
+    fn stage(&self, removals: &[String], notes: Vec<ReadNote>) -> Result<(), String> {
+        let guard = self.writer.lock().map_err(|error| error.to_string())?;
+        let writer = guard.as_ref().ok_or("Writer not available")?;
+        for path in removals {
+            writer.delete_term(Term::from_field_text(self.path_field, path));
+        }
+        for note in notes {
+            self.put(writer, note)?;
+        }
+        Ok(())
+    }
+
+    fn commit(&self) -> Result<(), String> {
+        let mut guard = self.writer.lock().map_err(|error| error.to_string())?;
+        commit_index(guard.as_mut().ok_or("Writer not available")?)
+    }
+
+    /// Read a batch in parallel. A note that cannot be read is left out, as in a rebuild:
+    /// one bad file must not keep every other note out of search.
+    fn read_batch(&self, batch: &[StaleNote]) -> (Vec<ReadNote>, Vec<UnreadableNote>) {
+        batch
+            .par_iter()
+            .map(|note| {
+                self.read(&note.path).map_err(|error| {
+                    log::warn!("A note could not be read for the search index: {error}");
+                    UnreadableNote {
+                        path: note.path.clone(),
+                        error,
+                    }
+                })
+            })
+            .partition_map(|read| match read {
+                Ok(note) => Either::Left(note),
+                Err(unreadable) => Either::Right(unreadable),
+            })
     }
 
     pub fn rebuild(&self, vault_path: &str) -> Result<(), String> {
         let mut writer_guard = self.writer.lock().map_err(|e| e.to_string())?;
         let writer = writer_guard.as_mut().ok_or("Writer not available")?;
 
+        self.rebuilds.fetch_add(1, Ordering::SeqCst);
         writer.delete_all_documents().map_err(|e| e.to_string())?;
 
         let vault_root = Path::new(vault_path);
@@ -418,8 +556,8 @@ impl SearchIndex {
             })
         {
             let path_str = entry.path().to_string_lossy().to_string();
-            if let Ok(document) = self.build_document(&path_str) {
-                let _ = writer.add_document(document);
+            if let Ok(note) = self.read(&path_str) {
+                let _ = writer.add_document(note.document);
             }
         }
 
@@ -428,17 +566,12 @@ impl SearchIndex {
     }
 
     pub fn index_note(&self, path: &str) -> Result<(), String> {
-        let document = self.build_document(path)?;
+        let note = self.read(path)?;
 
         let mut writer_guard = self.writer.lock().map_err(|e| e.to_string())?;
         let writer = writer_guard.as_mut().ok_or("Writer not available")?;
 
-        // Delete old entry
-        let term = tantivy::Term::from_field_text(self.path_field, path);
-        writer.delete_term(term);
-
-        // Add updated
-        let _ = writer.add_document(document);
+        self.put(writer, note)?;
 
         commit_index(writer)?;
         Ok(())
@@ -463,20 +596,18 @@ impl SearchIndex {
         remove_paths: &[String],
         upsert_paths: &[String],
     ) -> Result<(), String> {
-        let mut documents = Vec::with_capacity(upsert_paths.len());
+        let mut notes = Vec::with_capacity(upsert_paths.len());
         for path in upsert_paths {
-            documents.push(self.build_document(path)?);
+            notes.push(self.read(path)?);
         }
 
         let mut writer_guard = self.writer.lock().map_err(|error| error.to_string())?;
         let writer = writer_guard.as_mut().ok_or("Writer not available")?;
-        for path in remove_paths.iter().chain(upsert_paths) {
+        for path in remove_paths {
             writer.delete_term(Term::from_field_text(self.path_field, path));
         }
-        for document in documents {
-            writer
-                .add_document(document)
-                .map_err(|error| error.to_string())?;
+        for note in notes {
+            self.put(writer, note)?;
         }
         commit_index(writer)
     }
@@ -591,7 +722,7 @@ impl SearchIndex {
     /// on-disk note (cheap — no file content is touched), read every stored fingerprint
     /// back out of the index (one pass over the store, also no content), and only for a
     /// path whose fingerprint differs — new, edited, or absent from one side — do the
-    /// actual read-and-parse that `build_document` requires.
+    /// actual read-and-parse that `read` requires.
     ///
     /// A document with no fingerprint at all (written by a binary built before this
     /// existed) compares unequal to anything and so is always treated as changed; the
@@ -612,27 +743,54 @@ impl SearchIndex {
     }
 
     fn try_reconcile(&self, vault_path: &str) -> Result<(), String> {
-        let indexed = self.indexed_fingerprints()?;
-        let mut seen = std::collections::HashSet::with_capacity(indexed.len());
-        let vault_root = Path::new(vault_path);
+        let changes = self.changes(vault_path)?;
+        if changes.upserts.is_empty() && changes.removals.is_empty() {
+            return Ok(());
+        }
+        self.stage(&changes.removals, Vec::new())?;
+        for batch in batches(&changes.upserts) {
+            let (notes, unreadable) = self.read_batch(batch);
+            let unreadable: Vec<String> = unreadable.into_iter().map(|note| note.path).collect();
+            self.stage(&unreadable, notes)?;
+        }
+        self.commit()
+    }
 
+    /// Compare the vault with the index, reading only metadata.
+    fn changes(&self, vault_path: &str) -> Result<Changes, String> {
+        let indexed = self.indexed_fingerprints()?;
+        let mut seen = HashSet::with_capacity(indexed.len());
+        let vault_root = Path::new(vault_path);
         let mut upserts = Vec::new();
+
         for entry in WalkDir::new(vault_path)
             .into_iter()
             .filter_entry(|e| !is_ignored_by_index(e.path(), vault_root))
         {
-            let entry = entry.map_err(|error| error.to_string())?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                // Deleted or moved while the walk was on its way there.
+                Err(error) if error.depth() > 0 && is_missing(&error) => continue,
+                Err(error) => return Err(error.to_string()),
+            };
             if !entry.file_type().is_file()
                 || entry.path().extension().and_then(|x| x.to_str()) != Some("md")
             {
                 continue;
             }
-            let metadata = entry.metadata().map_err(|error| error.to_string())?;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if is_missing(&error) => continue,
+                Err(error) => return Err(error.to_string()),
+            };
             let path = entry.path().to_string_lossy().to_string();
             seen.insert(path.clone());
             let current = content_fingerprint(&metadata);
             if indexed.get(&path) != Some(&current) {
-                upserts.push(path);
+                upserts.push(StaleNote {
+                    path,
+                    len: metadata.len(),
+                });
             }
         }
 
@@ -640,11 +798,7 @@ impl SearchIndex {
             .into_keys()
             .filter(|path| !seen.contains(path))
             .collect();
-
-        if upserts.is_empty() && removals.is_empty() {
-            return Ok(());
-        }
-        self.apply_note_changes(&removals, &upserts)
+        Ok(Changes { removals, upserts })
     }
 
     pub fn search(&self, query_str: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
@@ -747,6 +901,49 @@ mod tests {
 
     fn commit_error(kind: std::io::ErrorKind) -> tantivy::TantivyError {
         std::io::Error::from(kind).into()
+    }
+
+    fn stale(len: u64) -> StaleNote {
+        StaleNote {
+            path: String::new(),
+            len,
+        }
+    }
+
+    #[test]
+    fn a_batch_is_bounded_in_notes_and_in_bytes() {
+        let sizes = |lens: &[u64]| -> Vec<usize> {
+            let notes: Vec<_> = lens.iter().map(|len| stale(*len)).collect();
+            batches(&notes).iter().map(|batch| batch.len()).collect()
+        };
+        assert!(sizes(&[]).is_empty());
+        assert_eq!(sizes(&[1; BATCH_NOTES + 1]), [BATCH_NOTES, 1]);
+        assert_eq!(sizes(&[BATCH_BYTES, 1]), [1, 1]);
+        assert_eq!(sizes(&[1, BATCH_BYTES * 2, 1]), [1, 1, 1]);
+    }
+
+    #[test]
+    fn an_older_read_neither_replaces_newer_text_nor_brings_back_a_deleted_note() {
+        let root = std::env::temp_dir().join(format!("search-older-read-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let index = SearchIndex::new_in_memory().unwrap();
+        let (edited, deleted) = (root.join("edited.md"), root.join("deleted.md"));
+        std::fs::write(&edited, "first version").unwrap();
+        std::fs::write(&deleted, "deleted text").unwrap();
+        let read = |path: &Path| index.read(path.to_str().unwrap()).unwrap();
+        let older = vec![read(&edited), read(&deleted)];
+
+        std::fs::write(&edited, "second and longer version").unwrap();
+        index.index_note(edited.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&deleted).unwrap();
+        index.remove_note(deleted.to_str().unwrap()).unwrap();
+        index.stage(&[], older).unwrap();
+        index.commit().unwrap();
+
+        assert_eq!(index.search("second", 10).unwrap().len(), 1);
+        assert!(index.search("first", 10).unwrap().is_empty());
+        assert!(index.search("deleted", 10).unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

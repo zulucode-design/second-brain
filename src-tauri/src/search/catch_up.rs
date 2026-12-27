@@ -1,0 +1,767 @@
+//! Reading many new notes after a vault opens, instead of while it opens.
+//!
+//! Opening a vault needs every note read once: to file it under its category and to index
+//! it. Where an antivirus checks each new file, that is about 2 ms a note however many
+//! threads read, so a vault that gained 10,000 notes took over 20 seconds to open. Those
+//! notes are listed by name at open and read here, in the background.
+//!
+//! Three rules keep the result the same as reading them at open:
+//!
+//! **A note is filed before it is indexed**, so the index never records a path the note is
+//! about to move away from. Each move holds the note lock on its own, so saves fit between.
+//!
+//! **An older read never replaces a newer entry.** [`SearchIndex::put`] checks the file again
+//! under the writer lock.
+//!
+//! **The pass ends only when the vault has no note it has not tried.** Notes added, moved, or
+//! deleted meanwhile are found by comparing again. A pass that is cut short loses nothing:
+//! what it did not index is still missing from the index, so the next open continues.
+
+use super::{batches, Changes, SearchIndex, StaleNote};
+use crate::state::AppState;
+use crate::vault::para;
+use crate::vault::repair::{RepairIssue, RepairStage};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Manager};
+use tokio::sync::watch;
+
+/// Up to this many new notes are read while the vault opens, which takes under half a second
+/// even with an antivirus checking each file, and spares the user a list that fills in later.
+const READ_AT_OPEN: usize = 200;
+
+/// Reading more files at once gains nothing against an antivirus, and leaves the shared
+/// thread pool free for the note list.
+const READERS: usize = 4;
+
+/// How long indexed notes may wait before they become findable. A commit holds the writer
+/// lock for about 0.1 s, so committing every batch would slow both the pass and saves.
+const COMMIT_EVERY: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Progress {
+    pub done: usize,
+    pub total: usize,
+}
+
+/// What the pass and the commands that ask about it share.
+#[derive(Default)]
+struct Shared {
+    /// New notes nothing has read yet.
+    unread: Mutex<HashSet<PathBuf>>,
+    /// Notes opened since the vault opened. The pass leaves them where they are, because
+    /// moving a note out from under the editor would fail its next save; the next open files
+    /// them instead.
+    opened: Mutex<HashSet<PathBuf>>,
+    cancelled: AtomicBool,
+}
+
+/// The background pass of the open vault.
+pub struct CatchUp {
+    shared: Arc<Shared>,
+    /// Closed when the pass ends, however it ends.
+    progress: watch::Receiver<Progress>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+/// The notes to leave for the background, or `None` when there are few enough to read now.
+pub struct Backlog(Vec<StaleNote>);
+
+impl Backlog {
+    pub fn of(search: &SearchIndex, vault_path: &str) -> Option<Self> {
+        match search.changes(vault_path) {
+            Ok(changes) if changes.upserts.len() > READ_AT_OPEN => Some(Self(changes.upserts)),
+            Ok(_) => None,
+            Err(error) => {
+                // The ordinary reconcile meets the same error and falls back to a rebuild.
+                log::warn!("Could not compare the search index with the vault: {error}");
+                None
+            }
+        }
+    }
+
+    pub fn paths(&self) -> HashSet<PathBuf> {
+        self.0
+            .iter()
+            .map(|note| PathBuf::from(&note.path))
+            .collect()
+    }
+}
+
+impl CatchUp {
+    /// Start reading `backlog`. `file_notes` is false while an interrupted notebook move
+    /// needs repair, when no note may be moved. `then` runs after the pass, unless the vault
+    /// was switched first.
+    pub fn start(
+        app: AppHandle,
+        vault_path: String,
+        search: Arc<SearchIndex>,
+        backlog: Backlog,
+        file_notes: bool,
+        then: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        Self::spawn(vault_path, search, backlog, file_notes, move |pass| {
+            let state = app.state::<AppState>();
+            let vault_path = pass.vault_path.clone();
+            let ended = pass.run_to_end(&state.note_mutation, |outcome, issues| {
+                crate::commands::record_catch_up_outcome(&state, &vault_path, outcome, issues)
+            });
+            if ended {
+                std::thread::spawn(then);
+            }
+        })
+    }
+
+    fn spawn(
+        vault_path: String,
+        search: Arc<SearchIndex>,
+        backlog: Backlog,
+        file_notes: bool,
+        work: impl FnOnce(Pass) + Send + 'static,
+    ) -> Self {
+        let shared = Arc::new(Shared {
+            unread: Mutex::new(backlog.paths()),
+            ..Default::default()
+        });
+        let (progress, receiver) = watch::channel(Progress {
+            done: 0,
+            total: backlog.0.len(),
+        });
+        let rebuilds = search.rebuilds.load(Ordering::SeqCst);
+        let pass = Pass {
+            tried: HashSet::new(),
+            rebuilds,
+            vault_path,
+            search,
+            shared: shared.clone(),
+            progress,
+            to_file: if file_notes {
+                backlog.paths()
+            } else {
+                HashSet::new()
+            },
+            issues: Vec::new(),
+        };
+        Self {
+            shared,
+            progress: receiver,
+            worker: std::thread::spawn(move || work(pass)),
+        }
+    }
+
+    /// How far the pass is, or `None` once search covers the whole vault.
+    pub fn progress(&self) -> Option<Progress> {
+        self.progress
+            .has_changed()
+            .is_ok()
+            .then(|| *self.progress.borrow())
+    }
+
+    /// New notes nothing has read yet.
+    pub fn unread(&self) -> HashSet<PathBuf> {
+        lock(&self.shared.unread).clone()
+    }
+
+    /// Record that the app is about to read `path` for the user.
+    pub fn note_opened(&self, path: &Path) {
+        lock(&self.shared.opened).insert(path.to_path_buf());
+        lock(&self.shared.unread).remove(path);
+    }
+
+    pub fn waiter(&self) -> Waiter {
+        Waiter {
+            shared: self.shared.clone(),
+            progress: self.progress.clone(),
+        }
+    }
+
+    /// End the pass and wait until it has released its index, so the same vault can be opened
+    /// again: only one writer may hold an index. The wait is at most one batch and a commit.
+    /// Safe to call with the note lock held, which the pass never waits for once cancelled.
+    pub fn stop(self) {
+        self.shared.cancelled.store(true, Ordering::SeqCst);
+        if self.worker.join().is_err() {
+            log::error!("The background indexing pass ended unexpectedly");
+        }
+    }
+}
+
+/// Waits for a pass to end without holding on to it.
+pub struct Waiter {
+    shared: Arc<Shared>,
+    progress: watch::Receiver<Progress>,
+}
+
+impl Waiter {
+    pub async fn wait(mut self) -> Result<(), String> {
+        while self.progress.changed().await.is_ok() {}
+        self.still_open()
+    }
+
+    pub fn wait_blocking(self, stopped: impl Fn() -> bool) -> Result<(), String> {
+        while self.progress.has_changed().is_ok() && !stopped() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.still_open()
+    }
+
+    /// The caller waited on behalf of one vault, so it must not go on in another.
+    fn still_open(&self) -> Result<(), String> {
+        if self.shared.cancelled.load(Ordering::SeqCst) {
+            return Err("Another vault was opened before this could start".to_string());
+        }
+        Ok(())
+    }
+}
+
+struct Pass {
+    vault_path: String,
+    search: Arc<SearchIndex>,
+    shared: Arc<Shared>,
+    progress: watch::Sender<Progress>,
+    /// Notes whose category has not been checked since the vault opened.
+    to_file: HashSet<PathBuf>,
+    tried: HashSet<String>,
+    /// [`SearchIndex::rebuilds`] when `tried` was last valid.
+    rebuilds: usize,
+    issues: Vec<RepairIssue>,
+}
+
+/// The vault was switched, so the pass has nothing left to do.
+struct Cancelled;
+
+impl Pass {
+    /// Run, then hand the outcome to `record` with the note lock held. False when the vault was
+    /// switched first, and nothing was recorded.
+    fn run_to_end(
+        mut self,
+        note_mutation: &Mutex<()>,
+        record: impl FnOnce(Result<(), String>, Vec<RepairIssue>),
+    ) -> bool {
+        let started = Instant::now();
+        let (outcome, _mutation) = loop {
+            // A panic would otherwise end the pass looking finished.
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(note_mutation)))
+                    .unwrap_or_else(|_| Err("indexing stopped unexpectedly".to_string()));
+            // An opening vault holds the note lock, so with it held and the pass not cancelled
+            // this is still the open vault.
+            let Ok(mutation) = self.lock_notes(note_mutation) else {
+                return false;
+            };
+            if outcome.is_err() || self.rebuilds == self.search.rebuilds.load(Ordering::SeqCst) {
+                break (outcome, mutation);
+            }
+        };
+        // Notes deleted or moved before their turn, and all the rest after a failure: from here
+        // on every note is read when it is listed.
+        lock(&self.shared.unread).clear();
+        match &outcome {
+            Ok(()) => log::info!("Read the vault's new notes in {:?}", started.elapsed()),
+            Err(error) => log::error!("Could not index the vault's new notes: {error}"),
+        }
+        record(outcome, std::mem::take(&mut self.issues));
+        true
+    }
+
+    /// Index until the vault holds no note this pass has not tried, or it is cancelled.
+    fn run(&mut self, note_mutation: &Mutex<()>) -> Result<(), String> {
+        let readers = rayon::ThreadPoolBuilder::new()
+            .num_threads(READERS)
+            .build()
+            .map_err(|error| error.to_string())?;
+        loop {
+            let rebuilds = self.search.rebuilds.load(Ordering::SeqCst);
+            if rebuilds != self.rebuilds {
+                self.rebuilds = rebuilds;
+                self.tried.clear();
+            }
+            let Changes { removals, upserts } = self.changes()?;
+            // A note tried before and still different could not be read, or was edited since.
+            // Whoever edited it indexes it: the save itself, or the watcher.
+            let new: Vec<StaleNote> = upserts
+                .into_iter()
+                .filter(|note| self.tried.insert(note.path.clone()))
+                .collect();
+            if new.is_empty() && removals.is_empty() {
+                return Ok(());
+            }
+            self.search.stage(&removals, Vec::new())?;
+            let mut committed = Instant::now();
+            for batch in batches(&new) {
+                if self.index(&readers, batch, note_mutation)?.is_err() {
+                    break;
+                }
+                if committed.elapsed() >= COMMIT_EVERY {
+                    self.search.commit()?;
+                    committed = Instant::now();
+                }
+            }
+            self.search.commit()?;
+            if self.cancelled() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// On Windows a folder being deleted refuses to be listed for a moment, so one failed
+    /// comparison is not yet an error.
+    fn changes(&self) -> Result<Changes, String> {
+        const ATTEMPTS: usize = 5;
+        for _ in 1..ATTEMPTS {
+            match self.search.changes(&self.vault_path) {
+                Ok(changes) => return Ok(changes),
+                Err(error) => log::warn!("Comparing the search index again: {error}"),
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        self.search.changes(&self.vault_path)
+    }
+
+    fn index(
+        &mut self,
+        readers: &rayon::ThreadPool,
+        batch: &[StaleNote],
+        note_mutation: &Mutex<()>,
+    ) -> Result<Result<(), Cancelled>, String> {
+        if self.cancelled() {
+            return Ok(Err(Cancelled));
+        }
+        let (mut notes, unreadable) = readers.install(|| self.search.read_batch(batch));
+        let mut misfiled = Vec::new();
+        notes.retain(|note| {
+            let path = Path::new(&note.path);
+            let moves = self.to_file.contains(path)
+                && para::is_misfiled(&self.vault_path, path, note.category);
+            if moves {
+                misfiled.push(path.to_path_buf());
+            }
+            !moves
+        });
+        for note in &unreadable {
+            if self.to_file.contains(Path::new(&note.path)) && Path::new(&note.path).exists() {
+                let issue = filing_issue(&self.vault_path, &note.path, &note.error);
+                self.issues.push(issue);
+            }
+        }
+        for path in misfiled {
+            match self.file(&path, note_mutation) {
+                // The pause lets a save waiting for the note lock take it between two moves.
+                Ok(true) => std::thread::sleep(Duration::from_millis(1)),
+                // Left where it is, so index it there.
+                Ok(false) => notes.extend(self.search.read(&path.to_string_lossy()).ok()),
+                Err(Cancelled) => return Ok(Err(Cancelled)),
+            }
+        }
+
+        let unreadable: Vec<String> = unreadable.into_iter().map(|note| note.path).collect();
+        self.search.stage(&unreadable, notes)?;
+        let mut unread = lock(&self.shared.unread);
+        for note in batch {
+            unread.remove(Path::new(&note.path));
+        }
+        drop(unread);
+        self.progress.send_modify(|progress| {
+            progress.done += batch.len();
+            progress.total = progress.total.max(progress.done);
+        });
+        Ok(Ok(()))
+    }
+
+    /// Move a note to the folder its category calls for. False when it stays where it is; a
+    /// moved note is indexed at its new path by the next comparison.
+    fn file(&mut self, path: &Path, note_mutation: &Mutex<()>) -> Result<bool, Cancelled> {
+        let shared = self.shared.clone();
+        let _mutation = self.lock_notes(note_mutation)?;
+        // Held across the move, so a note cannot be opened between the check and the move.
+        let opened = lock(&shared.opened);
+        if opened.contains(path) {
+            return Ok(false);
+        }
+        if let Err(error) = para::refile_note(&self.vault_path, path) {
+            self.issues.push(filing_issue(
+                &self.vault_path,
+                &path.to_string_lossy(),
+                &error,
+            ));
+        }
+        Ok(!path.exists())
+    }
+
+    fn cancelled(&self) -> bool {
+        self.shared.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Take the note lock, giving up once cancelled: whoever cancels may hold it and be
+    /// waiting for this thread.
+    fn lock_notes<'a>(
+        &self,
+        note_mutation: &'a Mutex<()>,
+    ) -> Result<MutexGuard<'a, ()>, Cancelled> {
+        loop {
+            if self.cancelled() {
+                return Err(Cancelled);
+            }
+            match note_mutation.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+}
+
+/// The issue opening a vault records for a note it could not file.
+fn filing_issue(vault_path: &str, path: &str, error: &str) -> RepairIssue {
+    let relative = Path::new(path)
+        .strip_prefix(vault_path)
+        .unwrap_or(Path::new(path));
+    let relative = crate::vault::path::to_portable_string(relative);
+    RepairIssue {
+        key: format!("reconciliation:{relative}"),
+        stage: RepairStage::Reconciliation,
+        message: error.to_string(),
+        paths: vec![relative],
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn vault(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("catch-up-{label}-{}", uuid::Uuid::new_v4()));
+        for folder in ["Projects", "Areas", "Resources", "Archives", ".helixnotes"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        root
+    }
+
+    fn write(path: &Path, category: Option<&str>, body: &str) {
+        let category = category.map_or(String::new(), |name| format!("category: {name}\n"));
+        std::fs::write(path, format!("---\ntitle: \"t\"\n{category}---\n{body}\n")).unwrap();
+    }
+
+    fn open(root: &Path) -> Arc<SearchIndex> {
+        Arc::new(SearchIndex::new(root.to_str().unwrap()).unwrap())
+    }
+
+    fn backlog(search: &SearchIndex, root: &Path) -> Backlog {
+        Backlog(search.changes(root.to_str().unwrap()).unwrap().upserts)
+    }
+
+    fn hits(search: &SearchIndex, query: &str) -> Vec<String> {
+        let found = search.search(query, 5_000).unwrap();
+        found.into_iter().map(|hit| hit.path).collect()
+    }
+
+    fn close(root: PathBuf, search: Arc<SearchIndex>) {
+        drop(search);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Run a pass over everything not indexed yet, with `during` called on the running pass.
+    fn run(
+        root: &Path,
+        search: &Arc<SearchIndex>,
+        notes: &Arc<Mutex<()>>,
+        file_notes: bool,
+        during: impl FnOnce(&CatchUp),
+    ) -> (Result<(), String>, Vec<RepairIssue>) {
+        let (begin, begun) = mpsc::channel::<()>();
+        let (send, outcome) = mpsc::channel();
+        let notes = notes.clone();
+        let pass = CatchUp::spawn(
+            root.to_str().unwrap().to_string(),
+            search.clone(),
+            backlog(search, root),
+            file_notes,
+            move |pass| {
+                let _ = begun.recv();
+                pass.run_to_end(&notes, |result, issues| {
+                    send.send((result, issues)).unwrap()
+                });
+            },
+        );
+        during(&pass);
+        begin.send(()).unwrap();
+        let ended = outcome.recv().unwrap();
+        while pass.progress().is_some() {
+            std::thread::yield_now();
+        }
+        assert!(pass.unread().is_empty());
+        ended
+    }
+
+    #[test]
+    fn a_vault_with_few_new_notes_is_read_while_it_opens() {
+        let root = vault("threshold");
+        for index in 0..READ_AT_OPEN {
+            write(&root.join(format!("Areas/{index}.md")), Some("Areas"), "x");
+        }
+        let search = open(&root);
+        let path = root.to_str().unwrap();
+        assert!(Backlog::of(&search, path).is_none());
+        write(&root.join("Areas/one more.md"), Some("Areas"), "x");
+        assert_eq!(
+            Backlog::of(&search, path).unwrap().paths().len(),
+            READ_AT_OPEN + 1
+        );
+        close(root, search);
+    }
+
+    #[test]
+    fn new_notes_are_filed_before_they_are_indexed() {
+        let root = vault("filing");
+        write(&root.join("Areas/right.md"), Some("Areas"), "marmalade");
+        write(&root.join("Areas/wrong.md"), Some("Projects"), "marmalade");
+        write(&root.join("Areas/none.md"), None, "marmalade");
+        let search = open(&root);
+
+        let (result, issues) = run(&root, &search, &Default::default(), true, |_| {});
+
+        assert_eq!((result, issues.len()), (Ok(()), 0));
+        assert!(root.join(".helixnotes/unfiled/none.md").is_file());
+        let mut found = hits(&search, "marmalade");
+        found.sort();
+        let expected = ["Areas/right.md", "Projects/wrong.md"];
+        assert_eq!(
+            found,
+            expected.map(|path| root.join(path).to_str().unwrap().to_string())
+        );
+        close(root, search);
+    }
+
+    #[test]
+    fn a_note_the_user_opened_is_indexed_where_it_is() {
+        let root = vault("opened");
+        let note = root.join("Areas/wrong.md");
+        write(&note, Some("Projects"), "marmalade");
+        let search = open(&root);
+
+        let (result, _) = run(&root, &search, &Default::default(), true, |pass| {
+            assert!(pass.unread().contains(&note));
+            pass.note_opened(&note);
+            assert!(pass.unread().is_empty());
+        });
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(hits(&search, "marmalade"), [note.to_str().unwrap()]);
+        close(root, search);
+    }
+
+    #[test]
+    fn no_note_moves_while_a_notebook_move_needs_repair() {
+        let root = vault("blocked");
+        write(&root.join("Areas/none.md"), None, "marmalade");
+        let search = open(&root);
+        run(&root, &search, &Default::default(), false, |_| {})
+            .0
+            .unwrap();
+        assert_eq!(hits(&search, "marmalade").len(), 1);
+        assert!(root.join("Areas/none.md").is_file());
+        close(root, search);
+    }
+
+    #[test]
+    fn an_unreadable_note_is_reported_and_leaves_the_rest_searchable() {
+        let root = vault("unreadable");
+        std::fs::write(root.join("Areas/bad.md"), b"\xff\xfe").unwrap();
+        write(&root.join("Areas/good.md"), Some("Areas"), "marmalade");
+        let search = open(&root);
+        let (result, issues) = run(&root, &search, &Default::default(), true, |_| {});
+        assert_eq!(result, Ok(()));
+        assert_eq!(hits(&search, "marmalade").len(), 1);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].key, "reconciliation:Areas/bad.md");
+        close(root, search);
+    }
+
+    /// The app saves, renames, and deletes notes, each under the note lock, while another
+    /// program does the same without it and no watcher reports it.
+    #[test]
+    fn changes_made_during_the_pass_leave_the_index_matching_the_vault() {
+        let root = vault("changes");
+        let path = |index: usize| root.join(format!("Areas/{index}.md"));
+        for index in 0..3_000 {
+            write(&path(index), Some("Areas"), "original");
+        }
+        let search = open(&root);
+        let notes = Arc::new(Mutex::new(()));
+
+        let result = std::thread::scope(|scope| {
+            for part in 0..3 {
+                let (search, notes) = (&search, &notes);
+                scope.spawn(move || {
+                    for index in (part..3_000).step_by(60) {
+                        let note = path(index);
+                        let _notes = notes.lock().unwrap();
+                        match part {
+                            0 => {
+                                write(&note, Some("Areas"), "edited by the app, once");
+                                search.index_note(note.to_str().unwrap()).unwrap();
+                            }
+                            1 => {
+                                std::fs::remove_file(&note).unwrap();
+                                search.remove_note(note.to_str().unwrap()).unwrap();
+                            }
+                            _ => {
+                                let renamed = note.with_file_name(format!("renamed {index}.md"));
+                                std::fs::rename(&note, &renamed).unwrap();
+                                let (old, new) =
+                                    (note.to_str().unwrap(), renamed.to_str().unwrap());
+                                search
+                                    .apply_note_changes(&[old.into()], &[new.into()])
+                                    .unwrap();
+                            }
+                        }
+                    }
+                });
+            }
+            scope.spawn(|| {
+                for index in (10..3_000).step_by(60) {
+                    std::fs::remove_file(path(index)).unwrap();
+                    write(
+                        &path(100_000 + index),
+                        Some("Areas"),
+                        "added outside the app",
+                    );
+                }
+            });
+            run(&root, &search, &notes, true, |_| {}).0
+        });
+        assert_eq!(result, Ok(()));
+
+        // What the outside program did after the last comparison is the watcher's to report.
+        search.reconcile(root.to_str().unwrap()).unwrap();
+        let mut indexed = hits(&search, "original");
+        indexed.extend(hits(&search, "edited"));
+        indexed.extend(hits(&search, "outside"));
+        indexed.sort();
+        let mut on_disk: Vec<String> = std::fs::read_dir(root.join("Areas"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path().to_str().unwrap().to_string())
+            .collect();
+        on_disk.sort();
+        assert_eq!(indexed.len(), on_disk.len());
+        assert_eq!(indexed, on_disk);
+        assert_eq!(hits(&search, "edited").len(), 50);
+        close(root, search);
+    }
+
+    /// A rebuild that fails has already emptied the index, so what the pass indexed before it
+    /// is missing again.
+    #[test]
+    fn a_failed_rebuild_during_the_pass_is_repaired_by_it() {
+        let root = vault("rebuild");
+        write(&root.join("Areas/a.md"), Some("Areas"), "marmalade");
+        let search = open(&root);
+        let notes = Mutex::new(());
+        let (ended, outcome) = mpsc::channel();
+        let pass = CatchUp::spawn(
+            root.to_str().unwrap().to_string(),
+            search.clone(),
+            backlog(&search, &root),
+            true,
+            move |mut pass| {
+                pass.run(&notes).unwrap();
+                pass.search.rebuild("/no/such/vault").unwrap();
+                assert!(hits(&pass.search, "marmalade").is_empty());
+                pass.run_to_end(&notes, |result, _| ended.send(result).unwrap());
+            },
+        );
+        assert_eq!(outcome.recv().unwrap(), Ok(()));
+        assert_eq!(hits(&search, "marmalade").len(), 1);
+        pass.stop();
+        close(root, search);
+    }
+
+    #[test]
+    fn a_waiter_goes_on_after_the_pass_but_not_into_another_vault() {
+        let root = vault("waiter");
+        let search = open(&root);
+        for switched in [false, true] {
+            let (end, ended) = mpsc::channel::<()>();
+            let pass = CatchUp::spawn(
+                root.to_str().unwrap().to_string(),
+                search.clone(),
+                Backlog(Vec::new()),
+                true,
+                move |_pass| ended.recv().unwrap(),
+            );
+            let (blocking, waiting) = (pass.waiter(), pass.waiter());
+            assert_eq!(pass.waiter().wait_blocking(|| true), Ok(()));
+            assert!(pass.progress().is_some());
+            end.send(()).unwrap();
+            if switched {
+                pass.stop();
+            }
+            assert_eq!(blocking.wait_blocking(|| false).is_err(), switched);
+            let result = tauri::async_runtime::block_on(waiting.wait());
+            assert_eq!(result.is_err(), switched);
+        }
+        close(root, search);
+    }
+
+    #[test]
+    fn a_stopped_pass_releases_the_index_and_the_next_open_finishes_the_work() {
+        let root = vault("stopped");
+        for index in 0..2_000 {
+            write(&root.join(format!("Areas/{index}.md")), None, "marmalade");
+        }
+        let search = open(&root);
+        let backlog = backlog(&search, &root);
+        let notes = Arc::new(Mutex::new(()));
+        let pass_notes = notes.clone();
+        let pass = CatchUp::spawn(
+            root.to_str().unwrap().to_string(),
+            search,
+            backlog,
+            true,
+            move |pass| {
+                let recorded = pass.run_to_end(&pass_notes, |_, _| panic!("recorded"));
+                assert!(!recorded);
+            },
+        );
+        while !root.join(".helixnotes/unfiled").is_dir() {
+            std::thread::yield_now();
+        }
+        // As opening another vault does: the lock is held, and the pass wants it to move a note.
+        let opening = notes.lock().unwrap();
+        pass.stop();
+        drop(opening);
+
+        let search = open(&root);
+        run(&root, &search, &notes, true, |_| {}).0.unwrap();
+        let unfiled = std::fs::read_dir(root.join(".helixnotes/unfiled")).unwrap();
+        assert_eq!(unfiled.count(), 2_000);
+        assert!(hits(&search, "marmalade").is_empty());
+        close(root, search);
+    }
+
+    #[test]
+    fn a_panic_is_reported_instead_of_passing_for_a_finished_pass() {
+        let root = vault("panic");
+        write(&root.join("Areas/a.md"), Some("Areas"), "x");
+        let search = open(&root);
+        let poisoned = search.clone();
+        let _ = std::thread::spawn(move || {
+            let _writer = poisoned.writer.lock().unwrap();
+            panic!("poison the writer");
+        })
+        .join();
+        let (result, _) = run(&root, &search, &Default::default(), true, |_| {});
+        assert!(result.is_err());
+        close(root, search);
+    }
+}

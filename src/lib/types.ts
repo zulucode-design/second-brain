@@ -97,6 +97,17 @@ export interface NoteEntry {
   relative_path: string;
   meta: NoteMeta;
   preview: string;
+  /**
+   * The note is new and not read yet, so `meta` is only what its name, folder, and file times
+   * say. Read the note before writing any of `meta` back.
+   */
+  unread?: boolean;
+}
+
+/** How far reading a vault's new notes is, after opening it. */
+export interface CatchUpProgress {
+  done: number;
+  total: number;
 }
 
 export interface TrashNotebookEntry {

@@ -540,6 +540,7 @@ pub fn run() {
             commands::get_semantic_status,
             commands::rebuild_semantic_index,
             commands::reindex,
+            commands::get_catch_up_progress,
             commands::get_repair_status,
             commands::retry_repairs,
             commands::dismiss_restore_notice,

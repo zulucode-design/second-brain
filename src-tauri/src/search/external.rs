@@ -303,8 +303,12 @@ fn flush(app: &AppHandle, vault_path: &str, search: &Arc<SearchIndex>, settled: 
             error: incremental_error,
             paths,
         }) => {
-            // Same recovery policy the app's own write paths use.
+            // Same recovery policy the app's own write paths use, but not while the vault's new
+            // notes are still being read: a rebuild reads them all again with the index locked.
             let state = app.state::<AppState>();
+            if crate::commands::wait_until_caught_up(&state, || false).is_err() {
+                return;
+            }
             let _ = crate::commands::rebuild_after_failed_index_update(
                 &state,
                 vault_path,

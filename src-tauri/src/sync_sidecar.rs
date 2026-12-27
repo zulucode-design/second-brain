@@ -1787,6 +1787,13 @@ fn run_sync(
         let (closing, generation) = shutdown_stop();
         closing || generation != started_under
     };
+    if let Err(error) = crate::commands::wait_until_caught_up(&state, &stopped) {
+        publish_sync_terminal(
+            &app,
+            crate::bulk_mutation::BulkMutationTerminal::failure(error),
+        );
+        return;
+    }
     let terminal = match state
         .bulk_mutation
         .acquire(&state.note_mutation, &state.vault_activity)

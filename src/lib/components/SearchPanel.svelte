@@ -1,10 +1,12 @@
 <script lang="ts">
-	import { showSearch, appConfig, compactView, notebooks, activeNotebook, activeTag, viewMode } from '$lib/stores/app';
+	import { untrack } from 'svelte';
+	import { catchUp, showSearch, appConfig, compactView, notebooks, activeNotebook, activeTag, viewMode } from '$lib/stores/app';
 	import { searchNotes, semanticSearch } from '$lib/api';
 	import { debounce } from '$lib/utils/debounce';
 	import { startTimer } from '$lib/perf-probe';
 	import { PARA_CATEGORIES, type SearchResult, type NotebookEntry, type ParaCategory } from '$lib/types';
 	import type { NoteNavigationResult } from '$lib/utils/navigation';
+	import { catchUpCount } from '$lib/utils/catch-up';
 	import { ask } from '$lib/stores/ask';
 	import { askInputKey, askUnavailableReason } from '$lib/utils/ask';
 	import AskView from './AskView.svelte';
@@ -78,6 +80,19 @@
 			searching = false;
 			requestGeneration += 1;
 			setTimeout(() => inputEl?.focus(), 50);
+		}
+	});
+
+	// Results found while new notes were still being read can miss some, so search again after.
+	let searchedEarly = false;
+	$effect(() => {
+		if ($catchUp) {
+			searchedEarly = true;
+		} else if (searchedEarly) {
+			searchedEarly = false;
+			untrack(() => {
+				if ($showSearch && mode === 'keyword') requestSearch();
+			});
 		}
 	});
 
@@ -255,6 +270,13 @@
 					</label>
 				{/if}
 			</div>
+
+			{#if mode === 'keyword' && $catchUp}
+				<div class="search-notice">
+					<span role="status">Your new notes are still being read, so results may be incomplete.</span>
+					<span aria-hidden="true">{catchUpCount($catchUp)}</span>
+				</div>
+			{/if}
 
 			{#if mode === 'ask'}
 				<AskView bind:this={askView} onOpen={(path, noteId) => openResult({ path }, noteId)} />
@@ -452,6 +474,17 @@
 		color: var(--error, #c94b5d);
 		font-size: 13px;
 		line-height: 1.5;
+	}
+
+	.search-notice {
+		display: flex;
+		justify-content: space-between;
+		gap: 12px;
+		padding: 8px 18px;
+		border-bottom: 1px solid var(--border-light);
+		color: var(--text-secondary);
+		font-size: 12px;
+		font-variant-numeric: tabular-nums;
 	}
 
 	.search-esc {

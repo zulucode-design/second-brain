@@ -399,7 +399,11 @@ pub fn notion_publish_now(app: AppHandle) -> Result<(), String> {
     }
 
     tauri::async_runtime::spawn(async move {
-        let outcome = publish_once(&app, &client, &vault).await;
+        // The background pass still moves notes, and a note read mid-move looks deleted.
+        let outcome = match crate::commands::vault_caught_up(&app.state::<AppState>()).await {
+            Ok(()) => publish_once(&app, &client, &vault).await,
+            Err(error) => Err(NotionError::Local(error)),
+        };
 
         let state = app.state::<AppState>();
         state.notion_publishing.store(false, Ordering::SeqCst);
