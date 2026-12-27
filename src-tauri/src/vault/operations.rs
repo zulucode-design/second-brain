@@ -391,34 +391,29 @@ pub fn scan_notes(
         return Err("Path does not exist".to_string());
     }
 
-    let md_files: Vec<PathBuf> = if !recursive_scan {
-        fs::read_dir(root)
-            .map_err(|e| e.to_string())?
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file() && !is_hidden(p) && p.extension().and_then(|x| x.to_str()) == Some("md")
-            })
-            .collect()
-    } else {
+    let walk = if recursive_scan {
         WalkDir::new(root)
-            .into_iter()
-            .filter_entry(|e| {
-                !is_hidden(e.path()) && !e.path().starts_with(helixnotes_dir(vault_path))
-            })
-            .filter_map(|e| e.ok())
-            .filter(|e| is_markdown_file(e) && !is_hidden(e.path()))
-            .map(|e| e.into_path())
-            .collect()
+    } else {
+        fs::read_dir(root).map_err(|e| e.to_string())?;
+        WalkDir::new(root).max_depth(1)
     };
+    let md_files: Vec<walkdir::DirEntry> = walk
+        .into_iter()
+        .filter_entry(|e| {
+            !recursive_scan
+                || (!is_hidden(e.path()) && !e.path().starts_with(helixnotes_dir(vault_path)))
+        })
+        .filter_map(|e| e.ok())
+        .filter(|e| is_markdown_file(e) && !is_hidden(e.path()))
+        .collect();
 
     let mut notes: Vec<NoteEntry> = md_files
         .par_iter()
-        .filter_map(|path| {
-            if unread.contains(path) {
-                unread_note_entry(path, vault_root).ok()
+        .filter_map(|entry| {
+            if unread.contains(entry.path()) {
+                unread_note_entry(entry, vault_root).ok()
             } else {
-                read_note_entry_fast(path, vault_root).ok()
+                read_note_entry_fast(entry.path(), vault_root).ok()
             }
         })
         .collect();
@@ -433,16 +428,15 @@ pub fn scan_notes(
 
 fn read_note_entry(path: &Path, vault_root: &Path) -> Result<NoteEntry, String> {
     let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    read_note_entry_from_str(&raw, path, vault_root)
+    read_note_entry_from_str(&raw, path, vault_root, fs::metadata(path).ok())
 }
 
 /// An entry for a note nothing has read yet: opening thousands of new files takes tens of
-/// seconds where an antivirus checks each one, and the list must not wait for that.
-fn unread_note_entry(path: &Path, vault_root: &Path) -> Result<NoteEntry, String> {
-    if !path.is_file() {
-        return Err("Note is no longer there".to_string());
-    }
-    let mut entry = read_note_entry_from_str("", path, vault_root)?;
+/// seconds where an antivirus checks each one, and the list must not wait for that. On Windows
+/// the walk already holds the file times, so this opens nothing at all.
+fn unread_note_entry(walked: &walkdir::DirEntry, vault_root: &Path) -> Result<NoteEntry, String> {
+    let fs_meta = walked.metadata().map_err(|e| e.to_string())?;
+    let mut entry = read_note_entry_from_str("", walked.path(), vault_root, Some(fs_meta))?;
     entry.meta.category = para::category_for_relative_path(&entry.relative_path);
     entry.unread = true;
     Ok(entry)
@@ -455,13 +449,14 @@ fn read_note_entry_fast(path: &Path, vault_root: &Path) -> Result<NoteEntry, Str
     let bytes_read = file.read(&mut buf).map_err(|e| e.to_string())?;
     buf.truncate(bytes_read);
     let raw = String::from_utf8_lossy(&buf);
-    read_note_entry_from_str(&raw, path, vault_root)
+    read_note_entry_from_str(&raw, path, vault_root, file.metadata().ok())
 }
 
 fn read_note_entry_from_str(
     raw: &str,
     path: &Path,
     vault_root: &Path,
+    fs_meta: Option<fs::Metadata>,
 ) -> Result<NoteEntry, String> {
     let filename = path
         .file_name()
@@ -474,7 +469,7 @@ fn read_note_entry_from_str(
     // Use filesystem times only if frontmatter didn't have created/modified fields
     let has_created = raw.contains("\ncreated:") || raw.starts_with("created:");
     let has_modified = raw.contains("\nmodified:") || raw.starts_with("modified:");
-    if let Ok(fs_meta) = fs::metadata(path) {
+    if let Some(fs_meta) = fs_meta {
         if !has_modified {
             if let Ok(modified) = fs_meta.modified() {
                 meta.modified = modified.into();
