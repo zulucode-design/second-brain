@@ -1773,28 +1773,28 @@ fn run_sync(
             .map(|shutdown| shutdown.sync_stop())
             .unwrap_or((true, u64::MAX))
     };
-    // Before the check below, so a close that begins during the wait still stops the run.
-    if let Err(error) = crate::commands::wait_until_caught_up(&state, || shutdown_stop().0) {
+    let refuse = |error: String| {
         publish_sync_terminal(
             &app,
             crate::bulk_mutation::BulkMutationTerminal::failure(error),
         );
-        return;
-    }
+    };
     let (closing, started_under) = shutdown_stop();
-    if closing {
-        if trigger == SyncTrigger::SyncNow {
-            publish_sync_terminal(
-                &app,
-                crate::bulk_mutation::BulkMutationTerminal::failure(SHUTDOWN_STOPPED),
-            );
-        }
-        return;
-    }
     let stopped = || {
         let (closing, generation) = shutdown_stop();
         closing || generation != started_under
     };
+    if !closing {
+        if let Err(error) = crate::commands::wait_until_caught_up(&state, stopped) {
+            return refuse(error);
+        }
+    }
+    if closing || stopped() {
+        if trigger == SyncTrigger::SyncNow {
+            refuse(SHUTDOWN_STOPPED.to_string());
+        }
+        return;
+    }
     let terminal = match state
         .bulk_mutation
         .acquire(&state.note_mutation, &state.vault_activity)

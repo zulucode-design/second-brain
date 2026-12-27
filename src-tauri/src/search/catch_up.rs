@@ -76,12 +76,12 @@ pub struct CatchUp {
 }
 
 /// The notes to leave for the background, or `None` when there are few enough to read now.
-pub struct Backlog(Vec<StaleNote>);
+pub struct Backlog(Changes);
 
 impl Backlog {
     pub fn of(search: &SearchIndex, vault_path: &str) -> Option<Self> {
         match search.changes(vault_path) {
-            Ok(changes) if changes.upserts.len() > READ_AT_OPEN => Some(Self(changes.upserts)),
+            Ok(changes) if changes.upserts.len() > READ_AT_OPEN => Some(Self(changes)),
             Ok(_) => None,
             Err(error) => {
                 // The ordinary reconcile meets the same error and falls back to a rebuild.
@@ -93,6 +93,7 @@ impl Backlog {
 
     pub fn paths(&self) -> HashSet<PathBuf> {
         self.0
+            .upserts
             .iter()
             .map(|note| PathBuf::from(&note.path))
             .collect()
@@ -136,7 +137,7 @@ impl CatchUp {
         });
         let (progress, receiver) = watch::channel(Progress {
             done: 0,
-            total: backlog.0.len(),
+            total: backlog.0.upserts.len(),
         });
         let rebuilds = search.rebuilds.load(Ordering::SeqCst);
         let pass = Pass {
@@ -146,7 +147,13 @@ impl CatchUp {
             search,
             shared: shared.clone(),
             progress,
-            to_file: if file_notes { backlog.0 } else { Vec::new() },
+            to_file: if file_notes {
+                let notes = backlog.0.upserts.iter();
+                notes.map(|note| (note.path.clone(), note.len)).collect()
+            } else {
+                HashMap::new()
+            },
+            backlog: Some(backlog.0),
             left_out: HashSet::new(),
             issues: HashMap::new(),
         };
@@ -227,14 +234,16 @@ struct Pass {
     search: Arc<SearchIndex>,
     shared: Arc<Shared>,
     progress: watch::Sender<Progress>,
-    /// Notes whose category has not been checked since the vault opened.
-    to_file: Vec<StaleNote>,
+    /// What the opening vault found, for the first round.
+    backlog: Option<Changes>,
+    /// Notes, with their size, that are not yet known to be where their category calls for.
+    to_file: HashMap<String, u64>,
     tried: HashSet<String>,
     /// [`SearchIndex::rebuilds`] when `tried` was last valid.
     rebuilds: usize,
     /// Notes whose last read failed.
     left_out: HashSet<String>,
-    /// What went wrong filing a note, by its path.
+    /// What went wrong filing a note of `to_file`, by its path.
     issues: HashMap<String, RepairIssue>,
 }
 
@@ -296,7 +305,10 @@ impl Pass {
                 self.rebuilds = rebuilds;
                 self.tried.clear();
             }
-            let Changes { removals, upserts } = self.changes()?;
+            let Changes { removals, upserts } = match self.backlog.take() {
+                Some(backlog) => backlog,
+                None => self.changes()?,
+            };
             // A path seen as gone that is back by the next comparison is new again.
             for path in &removals {
                 self.tried.remove(path);
@@ -313,15 +325,19 @@ impl Pass {
             // Whoever edited it indexes it: the save itself, or the watcher.
             let new: Vec<StaleNote> = upserts
                 .into_iter()
-                .chain(self.to_file.iter().cloned())
+                .chain(self.to_file.iter().map(|(path, len)| StaleNote {
+                    path: path.clone(),
+                    len: *len,
+                }))
                 .filter(|note| self.tried.insert(note.path.clone()))
                 .collect();
             if new.is_empty() && removals.is_empty() {
-                if left_out.is_empty() || retries == 0 || self.cancelled() {
+                let again = left_out.iter().chain(self.to_file.keys());
+                if again.clone().next().is_none() || retries == 0 || self.cancelled() {
                     return Ok(left_out);
                 }
                 retries -= 1;
-                for path in &left_out {
+                for path in again {
                     self.tried.remove(path);
                 }
                 std::thread::sleep(RETRY_AFTER);
@@ -370,45 +386,33 @@ impl Pass {
         }
         for note in batch {
             self.left_out.remove(&note.path);
-            self.issues.remove(&note.path);
         }
-        let to_file: HashSet<String> = {
-            let batch: HashSet<&str> = batch.iter().map(|note| note.path.as_str()).collect();
-            let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.to_file)
-                .into_iter()
-                .partition(|note| batch.contains(note.path.as_str()));
-            self.to_file = later;
-            now.into_iter().map(|note| note.path).collect()
-        };
         let (mut notes, unreadable) = readers.install(|| self.search.read_batch(batch));
         let mut misfiled = Vec::new();
         notes.retain(|note| {
-            let moves = to_file.contains(&note.path)
-                && para::is_misfiled(&self.vault_path, Path::new(&note.path), note.category);
-            if moves {
+            let to_file = self.to_file.contains_key(&note.path);
+            let path = Path::new(&note.path);
+            if to_file && para::is_misfiled(&self.vault_path, path, note.category) {
                 misfiled.push(note.path.clone());
+                return false;
             }
-            !moves
+            if to_file {
+                self.settle_filing(&note.path, Ok(()));
+            }
+            true
         });
         for note in unreadable {
             if is_gone(&note.path) {
+                self.settle_filing(&note.path, Ok(()));
                 continue;
             }
-            if to_file.contains(&note.path) {
-                let issue = filing_issue(&self.vault_path, &note.path, &note.error);
-                self.issues.insert(note.path.clone(), issue);
-                // Its category is still unknown, so a later try has to check it.
-                self.to_file.extend(
-                    batch
-                        .iter()
-                        .filter(|again| again.path == note.path)
-                        .cloned(),
-                );
+            if self.to_file.contains_key(&note.path) {
+                self.settle_filing(&note.path, Err(note.error));
             }
             self.left_out.insert(note.path);
         }
         for path in misfiled {
-            match self.file(Path::new(&path), note_mutation) {
+            match self.file(&path, note_mutation) {
                 // The pause lets a save waiting for the note lock take it between two moves.
                 Ok(true) => std::thread::sleep(Duration::from_millis(1)),
                 // Left where it is, so index it there.
@@ -437,20 +441,29 @@ impl Pass {
 
     /// Move a note to the folder its category calls for. False when it stays where it is; a
     /// moved note is indexed at its new path by the next comparison.
-    fn file(&mut self, path: &Path, note_mutation: &Mutex<()>) -> Result<bool, Cancelled> {
+    fn file(&mut self, path: &str, note_mutation: &Mutex<()>) -> Result<bool, Cancelled> {
         let shared = self.shared.clone();
         let _mutation = self.lock_notes(note_mutation)?;
         // Held across the move, so a note cannot be opened between the check and the move.
         let opened = lock(&shared.opened);
-        if opened.contains(path) {
-            return Ok(false);
-        }
-        if let Err(error) = para::refile_note(&self.vault_path, path) {
-            let path = path.to_string_lossy();
-            let issue = filing_issue(&self.vault_path, &path, &error);
+        let outcome = if opened.contains(Path::new(path)) {
+            Ok(())
+        } else {
+            para::refile_note(&self.vault_path, Path::new(path))
+        };
+        self.settle_filing(path, outcome);
+        Ok(is_gone(path))
+    }
+
+    /// A note that could not be filed stays in `to_file`, so a later round tries it again.
+    fn settle_filing(&mut self, path: &str, outcome: Result<(), String>) {
+        if let Err(error) = outcome {
+            let issue = filing_issue(&self.vault_path, path, &error);
             self.issues.insert(path.to_string(), issue);
+        } else {
+            self.to_file.remove(path);
+            self.issues.remove(path);
         }
-        Ok(!path.exists())
     }
 
     fn cancelled(&self) -> bool {
@@ -519,7 +532,7 @@ mod tests {
     }
 
     fn backlog(search: &SearchIndex, root: &Path) -> Backlog {
-        Backlog(search.changes(root.to_str().unwrap()).unwrap().upserts)
+        Backlog(search.changes(root.to_str().unwrap()).unwrap())
     }
 
     fn hits(search: &SearchIndex, query: &str) -> Vec<String> {
@@ -669,6 +682,30 @@ mod tests {
         close(root, search);
     }
 
+    /// A folder in the way stops the move, not the reading, until it is taken away.
+    #[test]
+    fn a_note_that_could_not_be_moved_is_filed_by_a_retry_even_when_indexed() {
+        let root = vault("blocked-move");
+        let note = root.join("Areas/wrong.md");
+        write(&note, Some("Projects"), "marmalade");
+        std::fs::remove_dir(root.join("Projects")).unwrap();
+        std::fs::write(root.join("Projects"), "in the way").unwrap();
+        let search = open(&root);
+        let (result, issues) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(RETRY_AFTER / 2);
+                assert!(note.is_file());
+                std::fs::remove_file(root.join("Projects")).unwrap();
+                std::fs::create_dir(root.join("Projects")).unwrap();
+            });
+            run(&root, &search, &Default::default(), true, |_| {})
+        });
+        assert_eq!((result, issues.len()), (Ok(Vec::new()), 0));
+        let filed = root.join("Projects/wrong.md");
+        assert_eq!(hits(&search, "marmalade"), [filed.to_str().unwrap()]);
+        close(root, search);
+    }
+
     #[test]
     fn a_note_the_watcher_indexed_first_is_still_filed() {
         let root = vault("watcher");
@@ -792,7 +829,7 @@ mod tests {
             let pass = CatchUp::spawn(
                 root.to_str().unwrap().to_string(),
                 search.clone(),
-                Backlog(Vec::new()),
+                Backlog(Changes::default()),
                 true,
                 move |_pass| ended.recv().unwrap(),
             );

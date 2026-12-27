@@ -221,7 +221,7 @@ fn apply(search: &SearchIndex, settled: Vec<PathBuf>) -> Result<AppliedChanges, 
     // while the notes may also arrive as their own events. `apply_note_changes` issues all
     // deletes before all adds, so a repeated path would be deleted once and then added
     // twice, leaving two documents and returning the note twice from search.
-    let upserts: Vec<String> = {
+    let mut upserts: Vec<String> = {
         let mut seen = HashSet::new();
         upserts.retain(|path| seen.insert(path.clone()));
         upserts
@@ -239,15 +239,14 @@ fn apply(search: &SearchIndex, settled: Vec<PathBuf>) -> Result<AppliedChanges, 
     }
     // A path that was absent above may have been restored and indexed by the app before the
     // removal went through, and the app's own writes are not reported again.
-    let restored: Vec<String> = removals
-        .iter()
-        .filter(|path| Path::new(path).is_file() && !is_ignored_at_flush(Path::new(path)))
-        .cloned()
-        .collect();
+    let (restored, removals): (Vec<String>, Vec<String>) = removals
+        .into_iter()
+        .partition(|path| Path::new(path).is_file() && !is_ignored_at_flush(Path::new(path)));
     if !restored.is_empty() {
         if let Err(error) = search.apply_note_changes(&[], &restored) {
-            return Err(ApplyFailure::new(error, removals, upserts));
+            return Err(ApplyFailure::new(error, removals, restored));
         }
+        upserts.extend(restored);
     }
     Ok(AppliedChanges { removals, upserts })
 }
