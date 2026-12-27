@@ -60,9 +60,11 @@
 	import { withRenamedFile } from '$lib/utils/paths';
 	const isCompact = $derived($compactLayout);
 
-	let { onOpenNote = async (_path: string, _task?: TaskItem, _holding?: boolean) => false, onNoteMoved = () => {}, onBeforeNoteSwitch = async () => true, onBeforeNoteDuplicate = async () => true, onBeforeOpenWindow = async () => true, onRelocateActiveDocument = async (_path: string, _reason: string, _mutation: () => Promise<RelocationOutcome>) => null, onUpdateActiveMetadata = async (_path: string, _patch: Partial<NoteMeta>, _reason: string) => false, onNoteCreated = () => {}, onRequestCreateNote = () => {}, onToggleTask = async (_t: TaskItem) => {}, onSetTaskPriority = async (_t: TaskItem, _p: string | null) => {}, onSetTaskDue = async (_t: TaskItem, _d: string | null) => {} }: {
+	let { onOpenNote = async (_path: string, _task?: TaskItem, _holding?: boolean) => false, onNoteMoved = () => {}, onNoteActionFailed = () => {}, onBeforeNoteSwitch = async () => true, onBeforeNoteDuplicate = async () => true, onBeforeOpenWindow = async () => true, onRelocateActiveDocument = async (_path: string, _reason: string, _mutation: () => Promise<RelocationOutcome>) => null, onUpdateActiveMetadata = async (_path: string, _patch: Partial<NoteMeta>, _reason: string) => false, onNoteCreated = () => {}, onRequestCreateNote = () => {}, onToggleTask = async (_t: TaskItem) => {}, onSetTaskPriority = async (_t: TaskItem, _p: string | null) => {}, onSetTaskDue = async (_t: TaskItem, _d: string | null) => {} }: {
 		onOpenNote?: (path: string, task?: TaskItem, holding?: boolean) => Promise<boolean>;
 		onNoteMoved?: () => void;
+		/** An action on a listed note failed, perhaps because the note is no longer there. */
+		onNoteActionFailed?: () => void;
 		onBeforeNoteSwitch?: () => Promise<boolean>;
 		onBeforeNoteDuplicate?: () => Promise<boolean>;
 		onBeforeOpenWindow?: () => Promise<boolean>;
@@ -365,26 +367,17 @@
 		}
 	}
 
-	/**
-	 * Call when an action on a listed note failed: while new notes are read they are also filed
-	 * under their category, so the note may no longer be where the list shows it.
-	 */
-	export async function relistFiledNotes() {
-		if (!$catchUp) return;
-		showToast('That did not work. New notes are still being filed, so the list was refreshed.');
-		await refresh(true);
-	}
-
-	async function selectNote(note: NoteEntry) {
+	async function selectNote(note: NoteEntry): Promise<boolean> {
 		if ($activeNotePath === note.path) {
 			if (isCompact) $compactView = 'editor';
-			return;
+			return true;
 		}
 		try {
 			const holding = rowPolicy.holdingPreview;
-			await onOpenNote(note.path, undefined, holding);
+			return await onOpenNote(note.path, undefined, holding);
 		} catch (e) {
 			console.error('Failed to open note:', e);
+			return false;
 		}
 	}
 
@@ -438,7 +431,7 @@
 			await selectNote(entry);
 		} catch (e) {
 			console.error('Failed to duplicate note:', e);
-			await relistFiledNotes();
+			onNoteActionFailed();
 		}
 	}
 
@@ -491,7 +484,7 @@
 			}
 		} catch (e) {
 			console.error('Failed to delete:', e);
-			await relistFiledNotes();
+			onNoteActionFailed();
 		}
 	}
 
@@ -569,7 +562,7 @@
 			);
 		} catch (e) {
 			console.error('Failed to toggle pin:', e);
-			await relistFiledNotes();
+			onNoteActionFailed();
 		}
 	}
 
@@ -583,7 +576,7 @@
 					: (await readNote(note.path)).meta.tags;
 			} catch (e) {
 				console.error('Failed to read note tags:', e);
-				if ($catchUp) await relistFiledNotes();
+				if ($catchUp) onNoteActionFailed();
 				else showToast('Could not read the note.');
 				return;
 			}
@@ -623,7 +616,7 @@
 			await refreshTags();
 		} catch (e) {
 			console.error('Failed to save tags:', e);
-			await relistFiledNotes();
+			onNoteActionFailed();
 		}
 	}
 
@@ -665,7 +658,7 @@
 			await refreshTags();
 		} catch (e) {
 			console.error('Failed to add tag to batch:', e);
-			await relistFiledNotes();
+			onNoteActionFailed();
 		}
 	}
 
@@ -694,7 +687,7 @@
 			await refreshTags();
 		} catch (e) {
 			console.error('Failed to remove tag from batch:', e);
-			await relistFiledNotes();
+			onNoteActionFailed();
 		}
 	}
 
@@ -706,6 +699,7 @@
 			$quickAccessPaths = qaNotes.map(n => n.relative_path);
 		} catch (e) {
 			console.error('Failed to add to quick access:', e);
+			onNoteActionFailed();
 		}
 	}
 
@@ -921,7 +915,7 @@
 			failed = true;
 			console.error('Failed to delete:', p, e);
 		})));
-		if (failed) await relistFiledNotes();
+		if (failed) onNoteActionFailed();
 		onNoteMoved();
 	}
 
@@ -1580,7 +1574,7 @@
 				Open in New Window
 			</button>
 			{#if !isCompact}
-			<button onclick={async () => { const n = contextMenu!.note; contextMenu = null; try { await revealFile(n.path); } catch (e) { console.error('Failed to reveal in file manager:', e); } }}>
+			<button onclick={async () => { const n = contextMenu!.note; contextMenu = null; try { await revealFile(n.path); } catch (e) { console.error('Failed to reveal in file manager:', e); onNoteActionFailed(); } }}>
 				<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
 					<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
 				</svg>
@@ -1606,7 +1600,7 @@
 				Move to...
 			</button>
 			{#if !isCompact}
-			<button onclick={async () => { const n = contextMenu!.note; contextMenu = null; await selectNote(n); setTimeout(() => window.print(), 300); }}>
+			<button onclick={async () => { const n = contextMenu!.note; contextMenu = null; if (await selectNote(n)) setTimeout(() => window.print(), 300); }}>
 				<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
 					<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/>
 				</svg>

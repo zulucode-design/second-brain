@@ -96,9 +96,12 @@ fn create_backup_of_kind(
     include_attachments: bool,
     kind: BackupKind,
 ) -> Result<BackupEntry, String> {
-    // Archive names count in seconds, so two backups at once would write the same file.
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    // Archive names count in seconds, so two backups of a kind at once would write the same
+    // file.
+    static ONE_AT_A_TIME: [Mutex<()>; BackupKind::ALL.len()] = [Mutex::new(()), Mutex::new(())];
+    let _turn = ONE_AT_A_TIME[kind as usize]
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let vault = Path::new(vault_path);
     if !vault.is_dir() {
         return Err("Vault directory does not exist".to_string());

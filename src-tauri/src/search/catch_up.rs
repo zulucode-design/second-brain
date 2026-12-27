@@ -341,7 +341,9 @@ impl Pass {
                 if left.is_empty() && !dropped {
                     return Ok(different.into_iter().map(|note| note.path).collect());
                 }
-                std::thread::sleep(RETRY_AFTER);
+                if !left.is_empty() {
+                    std::thread::sleep(RETRY_AFTER);
+                }
             }
             let mut listed = HashSet::new();
             left.retain(|note| listed.insert(note.path.clone()));

@@ -2993,6 +2993,9 @@ pub fn save_quick_access(vault_path: &str, paths: &[String]) -> Result<(), Strin
 }
 
 pub fn add_quick_access(vault_path: &str, note_relative: &str) -> Result<(), String> {
+    if !Path::new(vault_path).join(note_relative).is_file() {
+        return Err(format!("There is no note at {note_relative}"));
+    }
     let mut list = load_quick_access(vault_path)?;
     if !list.contains(&note_relative.to_string()) {
         list.push(note_relative.to_string());

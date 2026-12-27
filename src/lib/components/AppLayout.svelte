@@ -469,6 +469,16 @@
 		return true;
 	}
 
+	/**
+	 * Call when an action on a listed note failed: while new notes are read they are also filed
+	 * under their category, so the note may no longer be where the list shows it.
+	 */
+	function relistFiledNotes() {
+		if (!$catchUp) return;
+		showToast('New notes are still being filed, so this note may have moved. Look for it in the list again.');
+		void noteList?.refresh(true);
+	}
+
 	async function navigateToPathResult(path: string, task?: TaskItem, holding = false, expectedId?: string | null): Promise<NoteNavigationResult> {
 		if (!path || $shutdownPending) return 'blocked';
 		if ($activeNotePath === path && !$viewerNote) {
@@ -487,7 +497,7 @@
 				content = holding ? await readUnfiledNote(path) : await readNote(path);
 			} catch (error) {
 				console.error('Failed to navigate to note:', error);
-				void noteList?.relistFiledNotes();
+				relistFiledNotes();
 				return 'not-found';
 			}
 			if (!isExpectedNote(content, expectedId)) return 'not-found';
@@ -521,7 +531,7 @@
 				return commitNote(path, content);
 			} catch (error) {
 				console.error('Failed to navigate history:', error);
-				void noteList?.relistFiledNotes();
+				relistFiledNotes();
 				return false;
 			}
 		});
@@ -1406,7 +1416,7 @@
 	<Sidebar bind:this={sidebar} onViewChanged={handleViewChanged} onRelocateActiveDocument={relocateActiveDocument} />
 {/snippet}
 {#snippet noteListView()}
-	<NoteList bind:this={noteList} onOpenNote={navigateToPath} onBeforeNoteSwitch={() => ensureCurrentNoteSaved('Navigation')} onBeforeNoteDuplicate={() => ensureCurrentNoteSaved('Duplicating the note')} onBeforeOpenWindow={() => ensureCurrentNoteSaved('Opening a secondary window')} onRelocateActiveDocument={relocateActiveDocument} onUpdateActiveMetadata={updateActiveMetadata} onNoteMoved={() => sidebar?.refresh()} onNoteCreated={() => { editor?.focusTitle(); }} onRequestCreateNote={requestNoteCreation} onToggleTask={toggleTask} onSetTaskPriority={changeTaskPriority} onSetTaskDue={changeTaskDue} />
+	<NoteList bind:this={noteList} onOpenNote={navigateToPath} onBeforeNoteSwitch={() => ensureCurrentNoteSaved('Navigation')} onBeforeNoteDuplicate={() => ensureCurrentNoteSaved('Duplicating the note')} onBeforeOpenWindow={() => ensureCurrentNoteSaved('Opening a secondary window')} onRelocateActiveDocument={relocateActiveDocument} onUpdateActiveMetadata={updateActiveMetadata} onNoteMoved={() => sidebar?.refresh()} onNoteActionFailed={relistFiledNotes} onNoteCreated={() => { editor?.focusTitle(); }} onRequestCreateNote={requestNoteCreation} onToggleTask={toggleTask} onSetTaskPriority={changeTaskPriority} onSetTaskDue={changeTaskDue} />
 {/snippet}
 
 <!-- One shell for both layouts, so Editor stays mounted when the window crosses the compact
