@@ -321,16 +321,10 @@ impl Pass {
             for path in &removals {
                 self.tried.remove(path);
             }
-            let missing: HashSet<&str> = upserts.iter().map(|note| note.path.as_str()).collect();
-            let still_out = |path: &String| missing.contains(path.as_str());
-            let left_out: Vec<String> = self
-                .left_out
-                .iter()
-                .filter(|path| still_out(path))
-                .cloned()
-                .collect();
-            // A note tried before and still different could not be read, or was edited since.
-            // Whoever edited it indexes it: the save itself, or the watcher.
+            // A note tried before and still different could not be read, or another program
+            // edited it since. The watcher holds such edits back, so they are read again here
+            // before search counts as complete.
+            let different: HashSet<String> = upserts.iter().map(|note| note.path.clone()).collect();
             let new: Vec<StaleNote> = upserts
                 .into_iter()
                 .chain(self.to_file.iter().map(|(path, len)| StaleNote {
@@ -340,9 +334,9 @@ impl Pass {
                 .filter(|note| self.tried.insert(note.path.clone()))
                 .collect();
             if new.is_empty() && removals.is_empty() {
-                let again = left_out.iter().chain(self.to_file.keys());
+                let again = different.iter().chain(self.to_file.keys());
                 if again.clone().next().is_none() || retries == 0 || self.cancelled() {
-                    return Ok(left_out);
+                    return Ok(self.left_out.intersection(&different).cloned().collect());
                 }
                 retries -= 1;
                 for path in again {
@@ -351,7 +345,7 @@ impl Pass {
                 std::thread::sleep(RETRY_AFTER);
                 continue;
             }
-            self.search.stage(&removals, Vec::new())?;
+            self.search.stage(&self.vault_path, &removals, Vec::new())?;
             let mut committed = Instant::now();
             for batch in batches(&new) {
                 if self.index(&readers, batch, note_mutation)?.is_err() {
@@ -435,7 +429,7 @@ impl Pass {
             }
         }
 
-        let changed_and_unreadable = self.search.stage(&[], notes)?;
+        let changed_and_unreadable = self.search.stage(&self.vault_path, &[], notes)?;
         self.left_out.extend(changed_and_unreadable);
         let mut unread = lock(&self.shared.unread);
         for note in batch {
@@ -799,6 +793,34 @@ mod tests {
         assert_eq!(indexed.len(), on_disk.len());
         assert_eq!(indexed, on_disk);
         assert_eq!(hits(&search, "edited").len(), 50);
+        close(root, search);
+    }
+
+    /// The watcher holds changes back while the pass runs, and search counts as complete once it
+    /// ends, so nothing else would report this edit in time.
+    #[test]
+    fn a_note_edited_after_it_was_read_is_current_when_the_pass_ends() {
+        let root = vault("edited");
+        let note = root.join("Areas/a.md");
+        write(&note, Some("Areas"), "marmalade");
+        let search = open(&root);
+        let notes = Mutex::new(());
+        let (ended, outcome) = mpsc::channel();
+        let edited = note.clone();
+        let pass = CatchUp::spawn(
+            root.to_str().unwrap().to_string(),
+            search.clone(),
+            backlog(&search, &root),
+            true,
+            move |mut pass| {
+                pass.run(&notes).unwrap();
+                write(&edited, Some("Areas"), "marmalade with lemon");
+                pass.run_to_end(&notes, |result, _| ended.send(result).unwrap());
+            },
+        );
+        assert_eq!(outcome.recv().unwrap(), Ok(Vec::new()));
+        assert_eq!(hits(&search, "lemon").len(), 1);
+        pass.stop();
         close(root, search);
     }
 

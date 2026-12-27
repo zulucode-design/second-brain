@@ -325,6 +325,18 @@ fn content_fingerprint(metadata: &std::fs::Metadata) -> String {
     format!("{}:{nanos}", metadata.len())
 }
 
+/// Whether walking the vault now would find `path` as a note, spelled exactly like this: on
+/// Windows a note renamed only in case still answers to its old name.
+fn is_note_now(path: &str, vault_root: &Path) -> bool {
+    let path = Path::new(path);
+    let walked = || {
+        let relative = path.strip_prefix(vault_root).ok()?;
+        let expected = fs::canonicalize(vault_root).ok()?.join(relative);
+        Some(fs::canonicalize(path).ok()? == expected)
+    };
+    !is_ignored_by_index(path, vault_root) && path.is_file() && walked() == Some(true)
+}
+
 /// Whether `path` sits in a part of the vault the index ignores.
 ///
 /// Hidden entries are not notes: `.helixnotes` is machine-local state, and a dot-prefixed
@@ -506,11 +518,20 @@ impl SearchIndex {
 
     /// Hand notes to the index without publishing them; [`Self::commit`] does that. Returns
     /// the notes that changed since and could not be read again.
-    fn stage(&self, removals: &[String], notes: Vec<ReadNote>) -> Result<Vec<String>, String> {
+    ///
+    /// A removal is checked again too: a note that is back since may have a newer entry.
+    fn stage(
+        &self,
+        vault_path: &str,
+        removals: &[String],
+        notes: Vec<ReadNote>,
+    ) -> Result<Vec<String>, String> {
         let guard = self.writer.lock().map_err(|error| error.to_string())?;
         let writer = guard.as_ref().ok_or("Writer not available")?;
         for path in removals {
-            writer.delete_term(Term::from_field_text(self.path_field, path));
+            if !is_note_now(path, Path::new(vault_path)) {
+                writer.delete_term(Term::from_field_text(self.path_field, path));
+            }
         }
         let mut left_out = Vec::new();
         for note in notes {
@@ -548,7 +569,7 @@ impl SearchIndex {
     }
 
     /// Index `notes` without publishing them, and return those that could not be read.
-    fn index_all(&self, notes: &[StaleNote]) -> Result<Vec<String>, String> {
+    fn index_all(&self, vault_path: &str, notes: &[StaleNote]) -> Result<Vec<String>, String> {
         let mut left_out = Vec::new();
         for batch in batches(notes) {
             let (read, unreadable) = self.read_batch(batch);
@@ -556,7 +577,7 @@ impl SearchIndex {
                 .into_iter()
                 .map(|note| note.path)
                 .partition(|path| is_gone(path));
-            left_out.extend(self.stage(&gone, read)?);
+            left_out.extend(self.stage(vault_path, &gone, read)?);
             left_out.extend(unreadable);
         }
         Ok(left_out)
@@ -795,13 +816,13 @@ impl SearchIndex {
         if changes.upserts.is_empty() && changes.removals.is_empty() {
             return Ok(Vec::new());
         }
-        self.stage(&changes.removals, Vec::new())?;
-        let mut left_out = self.index_all(&changes.upserts)?;
+        self.stage(vault_path, &changes.removals, Vec::new())?;
+        let mut left_out = self.index_all(vault_path, &changes.upserts)?;
         if !left_out.is_empty() {
             // Another program may only have held them for a moment.
             let mut again = changes.upserts;
             again.retain(|note| left_out.contains(&note.path));
-            left_out = self.index_all(&again)?;
+            left_out = self.index_all(vault_path, &again)?;
         }
         self.commit()?;
         Ok(left_out)
@@ -980,6 +1001,32 @@ mod tests {
     }
 
     #[test]
+    fn a_note_that_is_back_since_the_comparison_keeps_its_entry() {
+        let root = std::env::temp_dir().join(format!("search-back-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let vault = root.to_str().unwrap();
+        let (back, gone) = (root.join("back.md"), root.join("gone.md"));
+        std::fs::write(&back, "marmalade").unwrap();
+        std::fs::write(&gone, "marmalade").unwrap();
+        let index = SearchIndex::new_in_memory().unwrap();
+        index.rebuild(vault).unwrap();
+        std::fs::remove_file(&back).unwrap();
+        std::fs::remove_file(&gone).unwrap();
+        let removals = index.changes(vault).unwrap().removals;
+        assert_eq!(removals.len(), 2);
+
+        std::fs::write(&back, "marmalade again").unwrap();
+        index.index_note(back.to_str().unwrap()).unwrap();
+        index.stage(vault, &removals, Vec::new()).unwrap();
+        index.commit().unwrap();
+
+        let hits = index.search("marmalade", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, back.to_str().unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_rebuild_keeps_the_index_of_a_vault_it_cannot_list() {
         let root = std::env::temp_dir().join(format!("search-unlisted-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -1026,7 +1073,12 @@ mod tests {
         index.index_note(path).unwrap();
         std::fs::write(&note, b"\xff\xfe not text").unwrap();
 
-        assert_eq!(index.stage(&[], vec![older]).unwrap(), [path]);
+        assert_eq!(
+            index
+                .stage(root.to_str().unwrap(), &[], vec![older])
+                .unwrap(),
+            [path]
+        );
         index.commit().unwrap();
         assert_eq!(index.search("second", 10).unwrap().len(), 1);
         let vault = root.to_str().unwrap();
@@ -1051,7 +1103,7 @@ mod tests {
         index.index_note(edited.to_str().unwrap()).unwrap();
         std::fs::remove_file(&deleted).unwrap();
         index.remove_note(deleted.to_str().unwrap()).unwrap();
-        index.stage(&[], older).unwrap();
+        index.stage(root.to_str().unwrap(), &[], older).unwrap();
         index.commit().unwrap();
 
         assert_eq!(index.search("second", 10).unwrap().len(), 1);

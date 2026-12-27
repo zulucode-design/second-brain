@@ -31,6 +31,7 @@ use tauri::{AppHandle, Manager};
 use walkdir::WalkDir;
 
 use crate::search::{is_missing, SearchIndex};
+use crate::semantic_search::SemanticIndex;
 use crate::state::AppState;
 
 /// How long a path must be quiet, and unchanged, before it is indexed.
@@ -324,6 +325,16 @@ impl ApplyFailure {
     }
 }
 
+/// The semantic index of `vault_path`, or `None` once another vault is open: this thread can
+/// outlive its vault for a moment. Opening a vault replaces both under these two locks, taken
+/// in this order.
+fn semantic_index(state: &AppState, vault_path: &str) -> Option<Arc<SemanticIndex>> {
+    let semantic = state.semantic_index.lock().ok()?;
+    let config = state.config.lock().ok()?;
+    let open = config.active_vault.as_deref() == Some(vault_path);
+    open.then(|| semantic.clone()).flatten()
+}
+
 /// Bring the index up to date after changes were held back. Nearly all of them are moves the
 /// pass made and indexed itself, so this reads only the notes whose entry is out of date.
 fn compare(app: &AppHandle, vault_path: &str, search: &Arc<SearchIndex>) {
@@ -346,8 +357,7 @@ fn compare(app: &AppHandle, vault_path: &str, search: &Arc<SearchIndex>) {
         log::error!("Could not publish the repair status: {error}");
     }
     drop(mutation);
-    let semantic = state.semantic_index.lock().ok();
-    let Some(semantic) = semantic.and_then(|guard| guard.clone()) else {
+    let Some(semantic) = semantic_index(&state, vault_path) else {
         return;
     };
     if let Err(error) = semantic.reconcile_from_notes(Path::new(vault_path)) {
@@ -356,12 +366,7 @@ fn compare(app: &AppHandle, vault_path: &str, search: &Arc<SearchIndex>) {
 }
 
 fn flush(app: &AppHandle, vault_path: &str, search: &Arc<SearchIndex>, settled: Vec<PathBuf>) {
-    let semantic = app
-        .state::<AppState>()
-        .semantic_index
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone());
+    let semantic = semantic_index(&app.state::<AppState>(), vault_path);
     let applied = match apply(search, settled) {
         Ok(applied) => applied,
         Err(ApplyFailure {
