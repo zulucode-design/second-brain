@@ -540,8 +540,8 @@ impl SearchIndex {
     /// Hand notes to the index without publishing them; [`Self::commit`] does that. Returns
     /// the notes that changed since and could not be read again.
     ///
-    /// A removal is checked again too: a note that is back since may have a newer entry. One
-    /// that cannot be checked keeps its entry and is returned.
+    /// A removal is checked again too: a note that is back since may have a newer entry. It
+    /// keeps that entry and is returned, as is a path that cannot be checked.
     fn stage(
         &self,
         vault_path: &str,
@@ -553,11 +553,10 @@ impl SearchIndex {
         let mut left_out = Vec::new();
         for path in removals {
             match is_note_now(path, Path::new(vault_path)) {
-                Ok(true) => {}
                 Ok(false) => {
                     writer.delete_term(Term::from_field_text(self.path_field, path));
                 }
-                Err(_) => left_out.push(path.clone()),
+                Ok(true) | Err(_) => left_out.push(path.clone()),
             }
         }
         for note in notes {
@@ -842,16 +841,17 @@ impl SearchIndex {
         if changes.upserts.is_empty() && changes.removals.is_empty() {
             return Ok(Vec::new());
         }
-        let kept = self.stage(vault_path, &changes.removals, Vec::new())?;
-        let mut left_out = self.index_all(vault_path, &changes.upserts)?;
+        let mut left_out = self.stage(vault_path, &changes.removals, Vec::new())?;
+        left_out.extend(self.index_all(vault_path, &changes.upserts)?);
         if !left_out.is_empty() {
             // Another program may only have held them for a moment.
             let mut again = changes.upserts;
+            let kept = changes.removals.into_iter();
+            again.extend(kept.map(|path| StaleNote { path, len: 0 }));
             again.retain(|note| left_out.contains(&note.path));
             left_out = self.index_all(vault_path, &again)?;
         }
         self.commit()?;
-        left_out.extend(kept);
         Ok(left_out)
     }
 

@@ -186,10 +186,10 @@ fn apply(search: &SearchIndex, settled: Vec<PathBuf>) -> Result<AppliedChanges, 
     for path in settled {
         let text = path.to_string_lossy().to_string();
         if path.is_file() {
-            if is_ignored_at_flush(&path) {
+            if !is_note_name(&path) {
                 // A path can change identity between the notify event and this settled
-                // read (Syncthing publishes conflict copies through renames). Treat an
-                // ignored file as absent here so a stale document is also retired.
+                // read (Syncthing publishes conflict copies through renames). Treat a file
+                // that is no note as absent here so a stale document is also retired.
                 gone.push(text);
             } else {
                 upserts.push(text);
@@ -204,7 +204,7 @@ fn apply(search: &SearchIndex, settled: Vec<PathBuf>) -> Result<AppliedChanges, 
                 Ok(notes) => upserts.extend(notes),
                 Err(error) => return Err(ApplyFailure::new(error, gone, vec![text])),
             }
-        } else if std::fs::metadata(&path).is_err_and(|error| !is_absent(&error)) {
+        } else if out_of_reach(&path).is_some() {
             // Out of reach is not gone: reading it fails below, and the failure is reported.
             upserts.push(text);
         } else {
@@ -265,14 +265,13 @@ fn apply(search: &SearchIndex, settled: Vec<PathBuf>) -> Result<AppliedChanges, 
     let mut restored = Vec::new();
     let mut gone = Vec::new();
     for path in removals {
-        match std::fs::metadata(&path) {
-            Ok(metadata) if metadata.is_file() && !is_ignored_at_flush(Path::new(&path)) => {
-                restored.push(path);
-            }
-            Err(error) if !is_absent(&error) => {
-                return Err(ApplyFailure::new(error.to_string(), vec![path], upserts));
-            }
-            _ => gone.push(path),
+        let note = Path::new(&path);
+        if note.is_file() && is_note_name(note) {
+            restored.push(path);
+        } else if let Some(error) = out_of_reach(note) {
+            return Err(ApplyFailure::new(error.to_string(), vec![path], upserts));
+        } else {
+            gone.push(path);
         }
     }
     let removals = gone;
@@ -302,6 +301,17 @@ fn notes_within(directory: &Path) -> Result<Vec<String>, String> {
             Err(error) => Some(Err(error.to_string())),
         })
         .collect()
+}
+
+fn is_note_name(path: &Path) -> bool {
+    path.extension().and_then(|value| value.to_str()) == Some("md") && !is_ignored_at_flush(path)
+}
+
+/// Why it is unknown whether anything is at `path`; `None` when it is known. A link that leads
+/// nowhere is known.
+fn out_of_reach(path: &Path) -> Option<std::io::Error> {
+    let error = std::fs::symlink_metadata(path).err()?;
+    (!is_absent(&error)).then_some(error)
 }
 
 /// Recheck the complete path at flush time rather than trusting its earlier event name.
@@ -501,6 +511,39 @@ mod tests {
             assert!(reported_note.is_err());
         }
         assert_eq!(hits(&index, "zylophonic"), vec![path.to_string_lossy()]);
+        std::fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn a_folder_replaced_by_a_file_takes_its_notes_out_and_adds_nothing() {
+        let (vault, index) = indexed_vault("replaced");
+        let folder = vault.join("Projects").join("Sub");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = note(&folder, "Inside.md", "zylophonic");
+        apply(&index, vec![path.clone()]).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::write(&folder, "zylophonic").unwrap();
+
+        let applied = apply(&index, vec![path.clone(), folder]).unwrap();
+
+        assert!(applied.removals.contains(&path.to_string_lossy().into()));
+        assert!(applied.upserts.is_empty());
+        assert!(hits(&index, "zylophonic").is_empty());
+        std::fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_note_replaced_by_a_link_to_itself_is_gone() {
+        let (vault, index) = indexed_vault("looping");
+        let path = note(&vault.join("Projects"), "Loop.md", "zylophonic");
+        apply(&index, vec![path.clone()]).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("Loop.md", &path).unwrap();
+
+        apply(&index, vec![path]).unwrap();
+
+        assert!(hits(&index, "zylophonic").is_empty());
         std::fs::remove_dir_all(vault).unwrap();
     }
 

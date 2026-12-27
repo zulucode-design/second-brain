@@ -299,7 +299,8 @@ impl Pass {
     /// Index until the vault holds no note this pass has not tried, or it is cancelled.
     /// Returns the paths whose entry still differs from the vault.
     ///
-    /// Every round reads a path for the first time or uses up a retry, so this always ends.
+    /// Every round drops an entry, reads a path for the first time or uses up a retry, so this
+    /// always ends.
     fn run(&mut self, note_mutation: &Mutex<()>) -> Result<Vec<String>, String> {
         let readers = rayon::ThreadPoolBuilder::new()
             .num_threads(READERS)
@@ -321,6 +322,7 @@ impl Pass {
             // before search counts as complete.
             let mut different: Vec<String> = upserts.iter().map(|note| note.path.clone()).collect();
             let kept = self.search.stage(&self.vault_path, &removals, Vec::new())?;
+            let dropped = removals.len() > kept.len();
             different.extend(kept);
             let new: Vec<StaleNote> = upserts
                 .into_iter()
@@ -330,13 +332,9 @@ impl Pass {
                 }))
                 .filter(|note| self.tried.insert(note.path.clone()))
                 .collect();
-            if new.is_empty() {
-                if !removals.is_empty() {
-                    self.search.commit()?;
-                }
+            if new.is_empty() && !dropped {
                 let again = different.iter().chain(self.to_file.keys());
-                let settled = removals.is_empty() && again.clone().next().is_none();
-                if settled || retries == 0 || self.cancelled() {
+                if again.clone().next().is_none() || retries == 0 || self.cancelled() {
                     return Ok(different);
                 }
                 retries -= 1;
