@@ -198,7 +198,8 @@ impl CatchUp {
     }
 
     /// End the pass and wait until it has released its index, so the same vault can be opened
-    /// again: only one writer may hold an index. The wait is at most one batch and a commit.
+    /// again: only one writer may hold an index. The wait is a batch and a commit, or one
+    /// comparison of the vault with its index, which takes a second longer when it fails.
     /// Safe to call with the note lock held, which the pass never waits for once cancelled.
     pub fn stop(self) {
         self.shared.cancelled.store(true, Ordering::SeqCst);

@@ -1786,7 +1786,10 @@ fn run_sync(
     };
     if !closing {
         if let Err(error) = crate::commands::wait_until_caught_up(&state, stopped) {
-            return refuse(error);
+            if trigger == SyncTrigger::SyncNow {
+                refuse(error);
+            }
+            return;
         }
     }
     if closing || stopped() {

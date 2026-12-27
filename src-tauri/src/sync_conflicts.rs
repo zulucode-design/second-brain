@@ -123,12 +123,12 @@ fn resolve_files(vault: &Path, conflict: &Path, choice: ConflictChoice) -> Resul
 }
 
 #[tauri::command]
-pub async fn resolve_sync_conflict(
+pub fn resolve_sync_conflict(
     state: State<'_, AppState>,
     conflict_path: String,
     choice: String,
 ) -> Result<(), String> {
-    crate::commands::vault_caught_up(&state).await?;
+    crate::commands::refuse_while_catching_up(&state)?;
     let vault_string = state
         .config
         .lock()

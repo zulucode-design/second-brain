@@ -173,6 +173,17 @@ pub(crate) fn catching_up(state: &AppState) -> bool {
         .is_ok_and(|pass| pass.as_ref().is_some_and(|pass| pass.progress().is_some()))
 }
 
+/// For a change to where notes are stored. The window locks the open note until such a change
+/// ends, so it is refused rather than left waiting for the pass.
+pub(crate) fn refuse_while_catching_up(state: &AppState) -> Result<(), String> {
+    if catching_up(state) {
+        return Err(
+            "Your new notes are still being read. Try again when that is done.".to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// New notes the background pass has not read yet.
 fn unread_notes(state: &State<'_, AppState>) -> Result<HashSet<PathBuf>, String> {
     Ok(state
@@ -970,13 +981,13 @@ pub fn create_notebook(
 }
 
 #[tauri::command]
-pub async fn rename_notebook(
+pub fn rename_notebook(
     state: State<'_, AppState>,
     path: String,
     new_name: String,
     active_note_path: Option<String>,
 ) -> Result<RelocationOutcome, String> {
-    vault_caught_up(&state).await?;
+    refuse_while_catching_up(&state)?;
     let _mutation = state
         .note_mutation
         .lock()
@@ -1011,13 +1022,13 @@ pub async fn rename_notebook(
 }
 
 #[tauri::command]
-pub async fn move_notebook(
+pub fn move_notebook(
     state: State<'_, AppState>,
     notebook_path: String,
     dest_parent: String,
     active_note_path: Option<String>,
 ) -> Result<RelocationOutcome, String> {
-    vault_caught_up(&state).await?;
+    refuse_while_catching_up(&state)?;
     let _mutation = state
         .note_mutation
         .lock()
@@ -1075,8 +1086,8 @@ pub async fn move_notebook(
 }
 
 #[tauri::command]
-pub async fn delete_notebook(state: State<'_, AppState>, path: String) -> Result<(), String> {
-    vault_caught_up(&state).await?;
+pub fn delete_notebook(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    refuse_while_catching_up(&state)?;
     let _mutation = state
         .note_mutation
         .lock()
@@ -1742,12 +1753,12 @@ pub fn file_unfiled_note(
 }
 
 #[tauri::command]
-pub async fn rename_note(
+pub fn rename_note(
     state: State<'_, AppState>,
     path: String,
     new_title: String,
 ) -> Result<RelocationOutcome, String> {
-    vault_caught_up(&state).await?;
+    refuse_while_catching_up(&state)?;
     let _mutation = state
         .note_mutation
         .lock()
@@ -1843,12 +1854,12 @@ fn delete_note_held(
 }
 
 #[tauri::command]
-pub async fn move_note(
+pub fn move_note(
     state: State<'_, AppState>,
     note_path: String,
     dest_notebook: String,
 ) -> Result<RelocationOutcome, String> {
-    vault_caught_up(&state).await?;
+    refuse_while_catching_up(&state)?;
     let _mutation = state
         .note_mutation
         .lock()
@@ -2758,11 +2769,8 @@ pub fn restore_note(state: State<'_, AppState>, trash_path: String) -> Result<St
 }
 
 #[tauri::command]
-pub async fn restore_notebook(
-    state: State<'_, AppState>,
-    trash_path: String,
-) -> Result<String, String> {
-    vault_caught_up(&state).await?;
+pub fn restore_notebook(state: State<'_, AppState>, trash_path: String) -> Result<String, String> {
+    refuse_while_catching_up(&state)?;
     let _mutation = state
         .note_mutation
         .lock()
@@ -3489,7 +3497,8 @@ pub(crate) fn restore_and_reconcile(
     vault_path: &str,
     restore: impl FnOnce() -> Result<(), crate::backup::RestoreError>,
 ) -> BulkMutationTerminal {
-    if let Err(error) = wait_until_caught_up(state, || false) {
+    // Not left waiting: what the user writes meanwhile would be replaced.
+    if let Err(error) = refuse_while_catching_up(state) {
         return BulkMutationTerminal::failure(error);
     }
     let _lease = match state

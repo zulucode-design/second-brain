@@ -462,6 +462,7 @@
 			);
 		} catch (e) {
 			console.error('Failed to rename:', e);
+			showToast(`Renaming the note failed: ${e}`);
 		}
 	}
 
@@ -518,6 +519,7 @@
 			await refresh();
 		} catch (e) {
 			console.error('Failed to restore notebook:', e);
+			showToast(`Restoring the notebook failed: ${e}`);
 		} finally {
 			trashBusy = null;
 		}
@@ -786,6 +788,7 @@
 			onNoteMoved();
 		} catch (e) {
 			console.error('Failed to move note:', e);
+			showToast(`Moving the note failed: ${e}`);
 		}
 	}
 
@@ -898,6 +901,7 @@
 	async function handleBatchMove(destPath: string) {
 		const toMove = new Set(selectedPaths);
 		const moved = new Set<string>();
+		let failure: unknown = null;
 		const activePath = $activeNotePath && toMove.has($activeNotePath) ? $activeNotePath : null;
 		if (activePath) {
 			const newPath = await onRelocateActiveDocument(
@@ -915,8 +919,10 @@
 				moved.add(path);
 			} catch (e) {
 				console.error('Failed to move:', path, e);
+				failure = e;
 			}
 		}
+		if (failure) showToast(`Moving the selected notes failed: ${failure}`);
 		noteCache.clear();
 		$notes = $notes.filter(n => !moved.has(n.path));
 		clearSelection();
@@ -1131,7 +1137,7 @@
 
 	{#if $catchUp && $viewMode !== 'trash'}
 		<div class="catch-up-notice">
-			<span role="status">Reading your new notes. Tags and previews appear when done.</span>
+			<span role="status">Reading your new notes. Tags, pins and previews appear when done.</span>
 			<span aria-hidden="true">{catchUpCount($catchUp)}</span>
 		</div>
 	{/if}

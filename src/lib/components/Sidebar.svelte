@@ -29,6 +29,7 @@
 	import type { NotebookEntry, RelocationOutcome } from '$lib/types';
 	import { compactLayout } from '$lib/stores/app';
 	import { decodeNoteDragPaths } from '$lib/utils/note-drag';
+	import { showToast } from '$lib/utils/toast';
 	import {
 		canCreateNotebookUnder,
 		canMoveNotebookTo,
@@ -346,6 +347,7 @@
 			await refresh();
 		} catch (e) {
 			console.error('Failed to rename:', e);
+			showToast(`Renaming the notebook failed: ${e}`);
 		}
 	}
 
@@ -375,6 +377,7 @@
 			await refresh();
 		} catch (e) {
 			console.error('Failed to delete:', e);
+			showToast(`Deleting the notebook failed: ${e}`);
 		}
 	}
 
@@ -387,6 +390,7 @@
 		if (notePaths.length === 0) return;
 
 		const movedPaths = new Map<string, string>();
+		let failure: unknown = null;
 		const activePath = $activeNotePath && notePaths.includes($activeNotePath) ? $activeNotePath : null;
 		if (activePath) {
 			const newPath = await onRelocateActiveDocument(
@@ -403,8 +407,10 @@
 				movedPaths.set(notePath, (await moveNote(notePath, nb.path)).path);
 			} catch (e) {
 				console.error('Failed to move note:', notePath, e);
+				failure = e;
 			}
 		}
+		if (failure) showToast(`Moving the note failed: ${failure}`);
 		if (movedPaths.size === 0) return;
 
 		$notes = $notes.filter((note) => !movedPaths.has(note.path));
@@ -460,6 +466,7 @@
 			await refresh();
 		} catch (e) {
 			console.error('Failed to move notebook:', e);
+			showToast(`Moving the notebook failed: ${e}`);
 		}
 	}
 
@@ -621,6 +628,7 @@
 			if ($notebookSortMode !== 'manual') $notebookSortMode = 'manual';
 		} catch (e) {
 			console.error('Failed to reorder notebook:', e);
+			showToast(`Reordering the notebook failed: ${e}`);
 		}
 	}
 
