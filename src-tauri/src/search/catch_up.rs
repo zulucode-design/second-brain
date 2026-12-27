@@ -22,6 +22,7 @@
 
 use super::{batches, is_gone, Changes, SearchIndex, StaleNote};
 use crate::state::AppState;
+use crate::types::FileEvent;
 use crate::vault::para;
 use crate::vault::repair::{RepairIssue, RepairStage};
 use std::collections::{HashMap, HashSet};
@@ -29,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::watch;
 
 /// Up to this many new notes are read while the vault opens, which takes under half a second
@@ -120,6 +121,12 @@ impl CatchUp {
                 crate::commands::record_catch_up_outcome(&state, &vault_path, outcome, issues)
             });
             if ended {
+                // The watcher kept quiet meanwhile, so every window rereads what it shows.
+                let changed = FileEvent {
+                    event_type: "modify".to_string(),
+                    path: vault_path,
+                };
+                let _ = app.emit(crate::events::FILE_CHANGED, &changed);
                 std::thread::spawn(then);
             }
         })
@@ -412,10 +419,11 @@ impl Pass {
             }
             self.left_out.insert(note.path);
         }
-        for path in misfiled {
+        for (moves, path) in misfiled.into_iter().enumerate() {
             match self.file(&path, note_mutation) {
                 // The pause lets a save waiting for the note lock take it between two moves.
-                Ok(true) => std::thread::sleep(Duration::from_millis(1)),
+                Ok(true) if moves % 10 == 0 => std::thread::sleep(Duration::from_millis(1)),
+                Ok(true) => {}
                 // Left where it is, so index it there.
                 Ok(false) => match self.search.read(&path) {
                     Ok(note) => notes.push(note),

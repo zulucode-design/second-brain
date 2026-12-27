@@ -197,6 +197,8 @@ Until they are read:
   when the last note is read. The Tags list counts only notes that are read.
 - A misplaced note moves to its category's folder when it is read. A note the user has opened
   meanwhile stays where it is until the vault opens again, so it never moves under the editor.
+  So does a note another program adds or renames after the vault opened.
+- Changes other programs make are shown when the last note is read, not one by one.
 - Renaming or moving notes and notebooks, deleting or restoring a notebook, sync, backup,
   restore, import, the Notion push, retrying repairs, rebuilding keyword search, and the
   search for unused attachments wait until every new note is read. Writing, creating, and

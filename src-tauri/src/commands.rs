@@ -98,7 +98,7 @@ fn settle_search(
 }
 
 /// [`settle_search`] in the published status.
-fn publish_search_outcome(
+pub(crate) fn publish_search_outcome(
     state: &AppState,
     vault_path: &str,
     paths: Vec<String>,
@@ -163,6 +163,14 @@ pub(crate) fn wait_until_caught_up(
         .as_ref()
         .map(CatchUp::waiter);
     waiter.map_or(Ok(()), |waiter| waiter.wait_blocking(stopped))
+}
+
+/// Whether the background pass is still reading the vault's new notes.
+pub(crate) fn catching_up(state: &AppState) -> bool {
+    state
+        .catch_up
+        .lock()
+        .is_ok_and(|pass| pass.as_ref().is_some_and(|pass| pass.progress().is_some()))
 }
 
 /// New notes the background pass has not read yet.

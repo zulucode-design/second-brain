@@ -159,6 +159,12 @@ pub fn start_watcher(
                     if state.importing.load(std::sync::atomic::Ordering::Relaxed) {
                         continue;
                     }
+                    // Nor while the vault's new notes are read, which can move thousands of
+                    // them: each event makes the windows scan the whole vault, and that kept
+                    // the note list from ever loading. The pass announces its end once.
+                    if crate::commands::catching_up(&state) {
+                        continue;
+                    }
 
                     for path in &event.paths {
                         let fe = FileEvent {

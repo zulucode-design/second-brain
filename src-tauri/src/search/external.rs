@@ -98,6 +98,7 @@ pub fn start(app: AppHandle, vault_path: String, search: Arc<SearchIndex>) -> Ex
     let (tx, rx) = mpsc::channel::<PathBuf>();
     std::thread::spawn(move || {
         let mut pending: HashMap<PathBuf, Seen> = HashMap::new();
+        let mut held_back = false;
         loop {
             // Only poll while something is waiting to settle; otherwise block, so an idle
             // vault costs nothing.
@@ -129,8 +130,20 @@ pub fn start(app: AppHandle, vault_path: String, search: Arc<SearchIndex>) -> Ex
                 continue;
             }
 
+            // The pass over a vault's new notes can move thousands of them. Indexing each move
+            // beside it doubled the time until search was complete.
+            if crate::commands::catching_up(&app.state::<AppState>()) {
+                held_back = true;
+                continue;
+            }
+
             let settled = take_settled(&mut pending, Instant::now());
-            if !settled.is_empty() {
+            if settled.is_empty() {
+                continue;
+            }
+            if std::mem::take(&mut held_back) {
+                compare(&app, &vault_path, &search);
+            } else {
                 flush(&app, &vault_path, &search, settled);
             }
         }
@@ -311,6 +324,37 @@ impl ApplyFailure {
     }
 }
 
+/// Bring the index up to date after changes were held back. Nearly all of them are moves the
+/// pass made and indexed itself, so this reads only the notes whose entry is out of date.
+fn compare(app: &AppHandle, vault_path: &str, search: &Arc<SearchIndex>) {
+    let state = app.state::<AppState>();
+    let outcome = search.reconcile(vault_path);
+    // An opening vault holds the note lock, so under it the vault cannot change before the
+    // outcome is published.
+    let mutation = state.note_mutation.lock();
+    let active = state.config.lock().ok();
+    if active.is_none_or(|config| config.active_vault.as_deref() != Some(vault_path)) {
+        return;
+    }
+    if let Err(error) = crate::commands::publish_search_outcome(
+        &state,
+        vault_path,
+        vec![vault_path.to_string()],
+        outcome,
+        "Indexing changes made outside the app failed",
+    ) {
+        log::error!("Could not publish the repair status: {error}");
+    }
+    drop(mutation);
+    let semantic = state.semantic_index.lock().ok();
+    let Some(semantic) = semantic.and_then(|guard| guard.clone()) else {
+        return;
+    };
+    if let Err(error) = semantic.reconcile_from_notes(Path::new(vault_path)) {
+        log::error!("Could not reconcile semantic changes made outside the app: {error}");
+    }
+}
+
 fn flush(app: &AppHandle, vault_path: &str, search: &Arc<SearchIndex>, settled: Vec<PathBuf>) {
     let semantic = app
         .state::<AppState>()
@@ -324,12 +368,8 @@ fn flush(app: &AppHandle, vault_path: &str, search: &Arc<SearchIndex>, settled: 
             error: incremental_error,
             paths,
         }) => {
-            // Same recovery policy the app's own write paths use, but not while the vault's new
-            // notes are still being read: a rebuild reads them all again with the index locked.
+            // Same recovery policy the app's own write paths use.
             let state = app.state::<AppState>();
-            if crate::commands::wait_until_caught_up(&state, || false).is_err() {
-                return;
-            }
             let _ = crate::commands::rebuild_after_failed_index_update(
                 &state,
                 vault_path,
