@@ -1,8 +1,8 @@
 # Startup with many notes the search index does not have
 
 Date: 2026-12-27. Base: `681da5d` (main). Candidate, and the commit every
-final timing was taken on: `dc8b9c6` on `fix/startup-indexing`. The commits after it change only tests
-and reports, so the timings still apply (see Verification). Written and measured by Claude.
+final timing was taken on: `dc8b9c6` on `fix/startup-indexing`. Later commits fix
+faults found in review, in shipped code, so these timings are to be repeated on the final commit. Written and measured by Claude.
 Sol, who did not write the change, reviewed it and repeated the Windows timings on an earlier commit (see Verification).
 
 ## Result
@@ -136,7 +136,7 @@ The same samples as JSON: [evidence](evidence/startup-many-new-notes-2026-12-27.
 - **Review:** Sol reviewed the whole branch at the candidate and raised two findings that stay open as
   issues, #287 and #288, then closed the review as clean with them recorded.
   The pull request names the commit of the final review.
-- **The commits after the candidate:** `a842a46` changes five tests and nothing that ships. CI on
+- **The test fix after the candidate:** `a842a46` changes five tests and nothing that ships. CI on
   Windows had failed on `a_note_edited_to_the_end_of_the_pass_is_reported`, which edited a note from a
   second thread and passed only if that thread ran often enough. The five tests that raced a thread
   this way now make their change at a fixed step of the pass, through hooks compiled only into tests.
