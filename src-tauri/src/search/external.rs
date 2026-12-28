@@ -353,44 +353,74 @@ fn semantic_index(state: &AppState, vault_path: &str) -> Option<Arc<SemanticInde
 
 /// Bring the index up to date after changes were held back. Nearly all of them are moves the
 /// pass made and indexed itself, so this reads only the notes whose entry is out of date.
-fn compare(app: &AppHandle, vault_path: &str, search: &Arc<SearchIndex>) {
-    publish(
+fn compare(app: &AppHandle, vault_path: &str, search: &SearchIndex) {
+    index_whole_vault(
         app,
         vault_path,
-        vec![vault_path.to_string()],
-        search.reconcile(vault_path),
+        search,
+        &[vault_path.to_string()],
         "Indexing changes made outside the app failed",
+        || search.reconcile(vault_path),
     );
 }
 
-/// Publish the outcome for the whole index, unless another vault is open by now, and compare the
-/// semantic index as well.
-fn publish(
+/// Run `work` on the whole index and publish its outcome, then compare the semantic index as
+/// well, unless another vault is open by now.
+fn index_whole_vault(
     app: &AppHandle,
     vault_path: &str,
-    paths: Vec<String>,
-    outcome: Result<Vec<String>, String>,
+    search: &SearchIndex,
+    paths: &[String],
     failure: &str,
+    work: impl Fn() -> Result<Vec<String>, String>,
 ) {
     let state = app.state::<AppState>();
-    // An opening vault holds the note lock, so under it the vault cannot change before the
-    // outcome is published.
-    let mutation = state.note_mutation.lock();
-    let active = state.config.lock().ok();
-    if active.is_none_or(|config| config.active_vault.as_deref() != Some(vault_path)) {
+    if !settle(&state, vault_path, search, paths, failure, work) {
         return;
     }
-    if let Err(error) =
-        crate::commands::publish_search_outcome(&state, vault_path, paths, outcome, failure)
-    {
-        log::error!("Could not publish the repair status: {error}");
-    }
-    drop(mutation);
     let Some(semantic) = semantic_index(&state, vault_path) else {
         return;
     };
     if let Err(error) = semantic.reconcile_from_notes(Path::new(vault_path)) {
         log::error!("Could not reconcile semantic changes made outside the app: {error}");
+    }
+}
+
+/// Run `work` without the note lock, as it can take long, and publish its outcome with it.
+/// False when another vault is open by then.
+fn settle(
+    state: &AppState,
+    vault_path: &str,
+    search: &SearchIndex,
+    paths: &[String],
+    failure: &str,
+    work: impl Fn() -> Result<Vec<String>, String>,
+) -> bool {
+    loop {
+        let incomplete = search.incomplete_rebuilds.load(Ordering::SeqCst);
+        let outcome = work();
+        // An opening vault holds the note lock, so under it the vault cannot change before the
+        // outcome is published.
+        let _mutation = state.note_mutation.lock();
+        let active = state.config.lock().ok();
+        if active.is_none_or(|config| config.active_vault.as_deref() != Some(vault_path)) {
+            return false;
+        }
+        // A save could not be indexed meanwhile, and this success would clear its issue.
+        let complete = matches!(&outcome, Ok(left_out) if left_out.is_empty());
+        if complete && incomplete != search.incomplete_rebuilds.load(Ordering::SeqCst) {
+            continue;
+        }
+        if let Err(error) = crate::commands::publish_search_outcome(
+            state,
+            vault_path,
+            paths.to_vec(),
+            outcome,
+            failure,
+        ) {
+            log::error!("Could not publish the repair status: {error}");
+        }
+        return true;
     }
 }
 
@@ -403,7 +433,9 @@ fn flush(app: &AppHandle, vault_path: &str, search: &Arc<SearchIndex>, settled: 
             let failure = format!(
                 "Indexing changes made outside the app failed ({error}); full rebuild also failed"
             );
-            publish(app, vault_path, paths, search.rebuild(vault_path), &failure);
+            index_whole_vault(app, vault_path, search, &paths, &failure, || {
+                search.rebuild(vault_path)
+            });
             return;
         }
     };
@@ -426,6 +458,36 @@ fn flush(app: &AppHandle, vault_path: &str, search: &Arc<SearchIndex>, settled: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_success_does_not_clear_the_issue_of_a_newer_failure() {
+        let vault = std::env::temp_dir().join(format!("sb-settle-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&vault).unwrap();
+        let path = vault.to_str().unwrap();
+        let state = AppState::new(crate::types::AppConfig {
+            active_vault: Some(path.to_string()),
+            ..Default::default()
+        });
+        let search = SearchIndex::new(path).unwrap();
+        let runs = std::cell::Cell::new(0);
+        let settled = settle(&state, path, &search, &[], "Indexing failed", || {
+            runs.set(runs.get() + 1);
+            if runs.get() > 1 {
+                return Err("disk full".to_string());
+            }
+            // A save that fails to index while this runs.
+            let failed = search.rebuild(vault.join("missing").to_str().unwrap());
+            crate::commands::publish_search_outcome(&state, path, vec![], failed, "Saving")?;
+            Ok(Vec::new())
+        });
+        assert!(settled);
+        assert_eq!(runs.get(), 2);
+        let status = state.repair_status.lock().unwrap().clone();
+        assert_eq!(status.issues.len(), 1);
+        assert!(status.issues[0].message.ends_with("disk full"));
+        drop(search);
+        std::fs::remove_dir_all(&vault).unwrap();
+    }
 
     fn touched_at(path: &Path, now: Instant, ago: Duration) -> Seen {
         Seen {

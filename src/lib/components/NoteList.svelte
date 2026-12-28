@@ -640,60 +640,41 @@
 		if (!tag.trim()) return;
 		const cleaned = tag.trim().toLowerCase();
 		if (!tagEditTags.includes(cleaned)) tagEditTags = [...tagEditTags, cleaned];
-		try {
-			for (const path of selectedPaths) {
-				if ($activeNotePath === path && $activeNote) {
-					if ($activeNote.meta.tags.includes(cleaned)) continue;
-					const tags = [...$activeNote.meta.tags, cleaned];
-					if (!(await onUpdateActiveMetadata(path, { tags }, 'Updating note tags'))) continue;
-					$notes = $notes.map(n =>
-						n.path === path ? { ...n, meta: { ...n.meta, tags } } : n
-					);
-					continue;
-				}
-				const content = await readNote(path);
-				if (!content.meta.tags.includes(cleaned)) {
-					content.meta.tags = [...content.meta.tags, cleaned];
-					content.revision = (await saveNote(path, content.meta, content.content, content.revision)).revision;
-					$notes = $notes.map(n =>
-						n.path === path ? { ...n, meta: { ...n.meta, tags: content.meta.tags } } : n
-					);
-				}
-			}
-			await refreshTags();
-		} catch (e) {
-			console.error('Failed to add tag to batch:', e);
-			onNoteActionFailed();
-		}
+		await changeBatchTags((tags) => tags.includes(cleaned) ? tags : [...tags, cleaned]);
 	}
 
 	async function removeTagFromBatch(tag: string) {
 		tagEditTags = tagEditTags.filter(t => t !== tag);
-		try {
-			for (const path of selectedPaths) {
+		await changeBatchTags((tags) => tags.includes(tag) ? tags.filter(t => t !== tag) : tags);
+	}
+
+	/** `change` returns the same array for a note whose tags stay as they are. */
+	async function changeBatchTags(change: (tags: string[]) => string[]) {
+		let failed = 0;
+		for (const path of selectedPaths) {
+			// One note that cannot be changed must not keep the others from it.
+			try {
+				let tags: string[];
 				if ($activeNotePath === path && $activeNote) {
-					if (!$activeNote.meta.tags.includes(tag)) continue;
-					const tags = $activeNote.meta.tags.filter((value) => value !== tag);
+					tags = change($activeNote.meta.tags);
+					if (tags === $activeNote.meta.tags) continue;
 					if (!(await onUpdateActiveMetadata(path, { tags }, 'Updating note tags'))) continue;
-					$notes = $notes.map(n =>
-						n.path === path ? { ...n, meta: { ...n.meta, tags } } : n
-					);
-					continue;
+				} else {
+					const content = await readNote(path);
+					tags = change(content.meta.tags);
+					if (tags === content.meta.tags) continue;
+					await saveNote(path, { ...content.meta, tags }, content.content, content.revision);
 				}
-				const content = await readNote(path);
-				if (content.meta.tags.includes(tag)) {
-					content.meta.tags = content.meta.tags.filter((value: string) => value !== tag);
-					content.revision = (await saveNote(path, content.meta, content.content, content.revision)).revision;
-					$notes = $notes.map(n =>
-						n.path === path ? { ...n, meta: { ...n.meta, tags: content.meta.tags } } : n
-					);
-				}
+				$notes = $notes.map(n => n.path === path ? { ...n, meta: { ...n.meta, tags } } : n);
+			} catch (e) {
+				failed += 1;
+				console.error('Failed to change the tags of a selected note:', path, e);
 			}
-			await refreshTags();
-		} catch (e) {
-			console.error('Failed to remove tag from batch:', e);
-			onNoteActionFailed();
 		}
+		await refreshTags();
+		if (failed === 0) return;
+		if ($catchUp) onNoteActionFailed();
+		else showToast(`The tags of ${failed} selected ${failed === 1 ? 'note' : 'notes'} could not be changed.`);
 	}
 
 	async function handleAddQuickAccess(note: NoteEntry) {

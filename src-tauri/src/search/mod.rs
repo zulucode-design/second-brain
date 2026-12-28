@@ -226,6 +226,8 @@ pub struct SearchIndex {
     /// Rebuilds begun so far. One that failed may have emptied the index, so whoever is
     /// filling it must start over.
     rebuilds: AtomicUsize,
+    /// How often a rebuild failed or left notes out.
+    pub(crate) incomplete_rebuilds: AtomicUsize,
     #[allow(dead_code)]
     schema: Schema,
     path_field: Field,
@@ -463,6 +465,7 @@ impl SearchIndex {
             index,
             writer: Mutex::new(Some(writer)),
             rebuilds: AtomicUsize::new(0),
+            incomplete_rebuilds: AtomicUsize::new(0),
             schema: fields.schema,
             path_field: fields.path_field,
             title_field: fields.title_field,
@@ -615,6 +618,14 @@ impl SearchIndex {
     /// Index every note anew. Returns the notes, and the folders, that could not be read, which
     /// search leaves out. A vault that cannot be listed at all keeps its index.
     pub fn rebuild(&self, vault_path: &str) -> Result<Vec<String>, String> {
+        let outcome = self.index_anew(vault_path);
+        if !matches!(&outcome, Ok(left_out) if left_out.is_empty()) {
+            self.incomplete_rebuilds.fetch_add(1, Ordering::SeqCst);
+        }
+        outcome
+    }
+
+    fn index_anew(&self, vault_path: &str) -> Result<Vec<String>, String> {
         let mut writer_guard = self.writer.lock().map_err(|e| e.to_string())?;
         let writer = writer_guard.as_mut().ok_or("Writer not available")?;
 

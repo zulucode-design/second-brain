@@ -681,6 +681,14 @@
 		return true;
 	}
 
+	async function loadRepairStatus(): Promise<void> {
+		try {
+			repairStatus = await getRepairStatus();
+		} catch (error) {
+			repairError = String(error);
+		}
+	}
+
 	async function refreshAfterRestore(): Promise<void> {
 		await Promise.all([sidebar?.refresh(), noteList?.refresh(true)]);
 	}
@@ -1146,12 +1154,6 @@
 		// have set notes aside for want of one. Load them so the user is told.
 		await refreshUnfiled(alive);
 		if (!alive()) return;
-		try {
-			repairStatus = await getRepairStatus();
-		} catch (error) {
-			repairError = String(error);
-		}
-		if (!alive()) return;
 		const repairUnlisten = await listenAppEvent('repairStatusChanged', (event) => {
 			if (!alive()) return;
 			repairStatus = event.payload;
@@ -1159,6 +1161,8 @@
 		});
 		if (!alive()) { repairUnlisten(); return; }
 		unlistenRepairStatus = repairUnlisten;
+		await loadRepairStatus();
+		if (!alive()) return;
 
 		const restoreLastSession = $appConfig?.restore_last_session === true;
 
@@ -1227,7 +1231,10 @@
 			void followCatchUp({
 				read: getCatchUpProgress,
 				show: (progress) => { $catchUp = progress; },
-				refresh: refreshAfterSync,
+				refresh: async () => {
+					await loadRepairStatus();
+					await refreshAfterSync();
+				},
 				alive
 			}).catch((error) => {
 				$catchUp = null;
