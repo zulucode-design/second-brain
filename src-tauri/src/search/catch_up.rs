@@ -62,9 +62,9 @@ pub struct Progress {
 struct Shared {
     /// New or changed notes nothing has read yet.
     unread: Mutex<HashSet<PathBuf>>,
-    /// Notes opened since the vault opened, each [`ignoring_case`]. The pass leaves them where
-    /// they are, because moving a note out from under the editor would fail its next save; the
-    /// next open files them instead.
+    /// Notes opened since the vault opened. The pass leaves them where they are, because
+    /// moving a note out from under the editor would fail its next save; the next open files
+    /// them instead.
     opened: Mutex<HashSet<PathBuf>>,
     cancelled: AtomicBool,
 }
@@ -202,7 +202,7 @@ impl CatchUp {
         // The pass moves nothing that is really outside the vault.
         if let Ok(inside) = real.strip_prefix(real_root) {
             let listed = root.join(inside);
-            lock(&self.shared.opened).insert(ignoring_case(&listed));
+            lock(&self.shared.opened).insert(listed.clone());
             lock(&self.shared.unread).remove(&listed);
         }
         Ok(())
@@ -237,14 +237,22 @@ impl CatchUp {
     }
 }
 
-/// The same for every spelling Windows takes for one file, so a note renamed only in case while
-/// the pass runs is still known.
-fn ignoring_case(path: &Path) -> PathBuf {
-    if cfg!(windows) {
-        path.to_string_lossy().to_lowercase().into()
-    } else {
-        path.to_path_buf()
-    }
+/// Whether two paths name one note, also when it was renamed only in case while the pass runs.
+/// Windows compares them itself, as Rust folds the case of some letters differently.
+#[cfg(windows)]
+fn same_note(one: &Path, other: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+    let wide = |path: &Path| -> Vec<u16> {
+        let path: PathBuf = path.components().collect();
+        path.as_os_str().encode_wide().collect()
+    };
+    unsafe { CompareStringOrdinal(&wide(one), &wide(other), true) == CSTR_EQUAL }
+}
+
+#[cfg(not(windows))]
+fn same_note(one: &Path, other: &Path) -> bool {
+    one == other
 }
 
 /// Waits for a pass to end without holding on to it.
@@ -500,7 +508,7 @@ impl Pass {
         if self.cancelled() {
             return Err(Cancelled);
         }
-        let outcome = if opened.contains(&ignoring_case(Path::new(path))) {
+        let outcome = if opened.iter().any(|note| same_note(note, Path::new(path))) {
             Ok(())
         } else {
             para::refile_note(&self.vault_path, Path::new(path))
@@ -820,8 +828,9 @@ mod tests {
     #[test]
     fn an_open_note_stays_where_it_is_after_a_rename_in_case_only() {
         let root = vault("renamed");
-        let note = root.join("Areas").join("Wrong.md");
-        let renamed = root.join("Areas").join("WRONG.md");
+        // Rust lowercases a sigma that ends a word to another letter, which Windows does not.
+        let note = root.join("Areas").join("ΟΔΟΣ Wrong.md");
+        let renamed = root.join("Areas").join("οδοσ WRONG.md");
         write(&note, Some("Projects"), "marmalade");
         let search = open(&root);
 

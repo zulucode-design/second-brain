@@ -77,8 +77,9 @@ gtk = "0.18"
 # call this plugin wraps, not a compositor handshake — see hotkey/windows.rs.
 tauri-plugin-global-shortcut = "2"
 # Toasts for hotkey/windows.rs and similar_notes.rs: a tag so a new toast replaces the last (#153),
-# and Foundation for the click handler (#9).
-windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications"] }
+# and Foundation for the click handler (#9). Globalization compares note paths as Windows does,
+# in search/catch_up.rs.
+windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_Globalization"] }
 # HKEY_CURRENT_USER-only registry access for autostart/windows.rs. No admin privilege and
 # no service, matching the same current-user-only contract as the Linux .desktop entry.
 winreg = "0.56"
