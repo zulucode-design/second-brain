@@ -163,6 +163,10 @@ impl CatchUp {
             },
             backlog: Some(backlog.0),
             issues: HashMap::new(),
+            #[cfg(test)]
+            before_comparing: None,
+            #[cfg(test)]
+            before_moving: None,
         };
         Self {
             shared,
@@ -262,6 +266,12 @@ struct Pass {
     rebuilds: usize,
     /// What went wrong filing a note of `to_file`, by its path.
     issues: HashMap<String, RepairIssue>,
+    /// Run before the vault is compared again and before each move, so that a test acts at a
+    /// known point of the pass and not after a delay.
+    #[cfg(test)]
+    before_comparing: Option<Box<dyn Fn() + Send>>,
+    #[cfg(test)]
+    before_moving: Option<Box<dyn Fn() + Send>>,
 }
 
 /// The vault was switched, so the pass has nothing left to do.
@@ -380,6 +390,10 @@ impl Pass {
     /// On Windows a folder being deleted refuses to be listed for a moment, so one failed
     /// comparison is not yet an error.
     fn changes(&self) -> Result<Changes, String> {
+        #[cfg(test)]
+        if let Some(change) = &self.before_comparing {
+            change();
+        }
         const ATTEMPTS: usize = 5;
         for _ in 1..ATTEMPTS {
             match self.search.changes(&self.vault_path) {
@@ -450,6 +464,10 @@ impl Pass {
     /// Move a note to the folder its category calls for. False when it stays where it is; a
     /// moved note is indexed at its new path by the next comparison.
     fn file(&mut self, path: &str, note_mutation: &Mutex<()>) -> Result<bool, Cancelled> {
+        #[cfg(test)]
+        if let Some(wait) = &self.before_moving {
+            wait();
+        }
         let shared = self.shared.clone();
         let _mutation = self.lock_notes(note_mutation)?;
         // Held across the move, so a note cannot be opened between the check and the move, and
@@ -590,6 +608,44 @@ mod tests {
         ended
     }
 
+    /// Run a pass, with `change` called each time before it compares the vault again.
+    fn run_changing(
+        root: &Path,
+        search: &Arc<SearchIndex>,
+        change: impl Fn() + Send + 'static,
+    ) -> (Result<Vec<String>, String>, Vec<RepairIssue>) {
+        let (send, outcome) = mpsc::channel();
+        let pass = CatchUp::spawn(
+            root.to_str().unwrap().to_string(),
+            search.clone(),
+            backlog(search, root),
+            true,
+            move |mut pass| {
+                pass.before_comparing = Some(Box::new(change));
+                pass.run_to_end(&Mutex::new(()), |result, issues| {
+                    send.send((result, issues)).unwrap()
+                });
+            },
+        );
+        let ended = outcome.recv().unwrap();
+        pass.stop();
+        ended
+    }
+
+    /// Makes a pass wait before move `at` until the sender is dropped, so that it has notes left
+    /// to move however late the test gets there.
+    fn hold_before_move(at: usize) -> (mpsc::Sender<()>, Box<dyn Fn() + Send>) {
+        let (release, released) = mpsc::channel::<()>();
+        let moves = std::cell::Cell::new(0);
+        let wait = move || {
+            moves.set(moves.get() + 1);
+            if moves.get() == at {
+                let _ = released.recv();
+            }
+        };
+        (release, Box::new(wait))
+    }
+
     #[test]
     fn no_note_moves_once_the_app_may_quit() {
         for note_lock_taken in [false, true] {
@@ -605,12 +661,16 @@ mod tests {
             let search = open(&root);
             let notes = Arc::new(Mutex::new(()));
             let held = notes.clone();
+            let (release, wait) = hold_before_move(200);
             let pass = CatchUp::spawn(
                 root.to_str().unwrap().to_string(),
                 search.clone(),
                 backlog(&search, &root),
                 true,
-                move |pass| assert!(!pass.run_to_end(&held, |_, _| ())),
+                move |mut pass| {
+                    pass.before_moving = Some(wait);
+                    assert!(!pass.run_to_end(&held, |_, _| ()));
+                },
             );
             while names("Projects").len() < 20 {
                 std::thread::yield_now();
@@ -622,6 +682,11 @@ mod tests {
             assert!(!left.is_empty(), "the pass must still have notes to move");
             assert!(left.is_disjoint(&moved));
             assert_eq!(left.len() + moved.len(), 400);
+            drop(release);
+            // It must end without being stopped as well.
+            while pass.progress().is_some() {
+                std::thread::yield_now();
+            }
             pass.stop();
             assert_eq!((names("Areas"), names("Projects")), (left, moved));
             close(root, search);
@@ -747,14 +812,12 @@ mod tests {
         let note = root.join("Areas").join("busy.md");
         std::fs::write(&note, b"\xff\xfe").unwrap();
         let search = open(&root);
-        let result = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(RETRY_AFTER / 2);
+        let (result, issues) = run_changing(&root, &search, move || {
+            if std::fs::read(&note).is_ok_and(|bytes| bytes == b"\xff\xfe") {
                 write(&note, Some("Projects"), "marmalade");
-            });
-            run(&root, &search, &Default::default(), true, |_| {})
+            }
         });
-        assert_eq!((result.0, result.1.len()), (Ok(Vec::new()), 0));
+        assert_eq!((result, issues.len()), (Ok(Vec::new()), 0));
         let filed = root.join("Projects").join("busy.md");
         assert_eq!(hits(&search, "marmalade"), [filed.to_str().unwrap()]);
         close(root, search);
@@ -835,21 +898,13 @@ mod tests {
         let note = root.join("Areas").join("log.md");
         write(&note, Some("Areas"), "marmalade");
         let search = open(&root);
-        let (stop, stopped) = mpsc::channel::<()>();
-        let (result, _) = std::thread::scope(|scope| {
+        let edited = note.clone();
+        let (result, _) = run_changing(&root, &search, move || {
             let mut log = std::fs::OpenOptions::new()
                 .append(true)
-                .open(&note)
+                .open(&edited)
                 .unwrap();
-            scope.spawn(move || {
-                while stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
-                    log.write_all(b"x").unwrap();
-                    std::thread::sleep(Duration::from_micros(100));
-                }
-            });
-            let result = run(&root, &search, &Default::default(), true, |_| {});
-            drop(stop);
-            result
+            log.write_all(b"x").unwrap();
         });
         assert_eq!(result, Ok(vec![note.to_str().unwrap().to_string()]));
         assert_eq!(hits(&search, "marmalade").len(), 1);
@@ -865,14 +920,13 @@ mod tests {
         std::fs::remove_dir(root.join("Projects")).unwrap();
         std::fs::write(root.join("Projects"), "in the way").unwrap();
         let search = open(&root);
-        let (result, issues) = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(RETRY_AFTER / 2);
-                assert!(note.is_file());
-                std::fs::remove_file(root.join("Projects")).unwrap();
-                std::fs::create_dir_all(root.join("Projects")).unwrap();
-            });
-            run(&root, &search, &Default::default(), true, |_| {})
+        let (blocker, blocked) = (root.join("Projects"), note.clone());
+        let (result, issues) = run_changing(&root, &search, move || {
+            if blocker.is_file() {
+                assert!(blocked.is_file());
+                std::fs::remove_file(&blocker).unwrap();
+                std::fs::create_dir(&blocker).unwrap();
+            }
         });
         assert_eq!((result, issues.len()), (Ok(Vec::new()), 0));
         let filed = root.join("Projects").join("wrong.md");
@@ -1065,12 +1119,14 @@ mod tests {
         let backlog = backlog(&search, &root);
         let notes = Arc::new(Mutex::new(()));
         let pass_notes = notes.clone();
+        let (release, wait) = hold_before_move(1_000);
         let pass = CatchUp::spawn(
             root.to_str().unwrap().to_string(),
             search,
             backlog,
             true,
-            move |pass| {
+            move |mut pass| {
+                pass.before_moving = Some(wait);
                 let recorded = pass.run_to_end(&pass_notes, |_, _| panic!("recorded"));
                 assert!(!recorded);
             },
@@ -1080,6 +1136,7 @@ mod tests {
         }
         // As opening another vault does: the lock is held, and the pass wants it to move a note.
         let opening = notes.lock().unwrap();
+        drop(release);
         pass.stop();
         drop(opening);
 
