@@ -397,7 +397,7 @@ fn settle(
     work: impl Fn() -> Result<Vec<String>, String>,
 ) -> bool {
     loop {
-        let incomplete = search.incomplete_rebuilds.load(Ordering::SeqCst);
+        let incomplete = search.incomplete_runs.load(Ordering::SeqCst);
         let outcome = work();
         // An opening vault holds the note lock, so under it the vault cannot change before the
         // outcome is published.
@@ -406,9 +406,10 @@ fn settle(
         if active.is_none_or(|config| config.active_vault.as_deref() != Some(vault_path)) {
             return false;
         }
-        // A save could not be indexed meanwhile, and this success would clear its issue.
+        // Newer work left something out of the index meanwhile, and this success would clear
+        // its issue.
         let complete = matches!(&outcome, Ok(left_out) if left_out.is_empty());
-        if complete && incomplete != search.incomplete_rebuilds.load(Ordering::SeqCst) {
+        if complete && incomplete != search.incomplete_runs.load(Ordering::SeqCst) {
             continue;
         }
         if let Err(error) = crate::commands::publish_search_outcome(
@@ -469,22 +470,27 @@ mod tests {
             ..Default::default()
         });
         let search = SearchIndex::new(path).unwrap();
-        let runs = std::cell::Cell::new(0);
-        let settled = settle(&state, path, &search, &[], "Indexing failed", || {
-            runs.set(runs.get() + 1);
-            if runs.get() > 1 {
-                return Err("disk full".to_string());
-            }
-            // A save that fails to index while this runs.
-            let failed = search.rebuild(vault.join("missing").to_str().unwrap());
-            crate::commands::publish_search_outcome(&state, path, vec![], failed, "Saving")?;
-            Ok(Vec::new())
-        });
-        assert!(settled);
-        assert_eq!(runs.get(), 2);
-        let status = state.repair_status.lock().unwrap().clone();
-        assert_eq!(status.issues.len(), 1);
-        assert!(status.issues[0].message.ends_with("disk full"));
+        std::fs::write(vault.join("unreadable.md"), b"\xff\xfe").unwrap();
+        let missing = vault.join("missing");
+        // A save that fails to index, then a sync that brings a note nothing can read.
+        for (newer_in, issue) in [(missing.to_str().unwrap(), "failed"), (path, "left out")] {
+            let runs = std::cell::Cell::new(0);
+            let settled = settle(&state, path, &search, &[], "Indexing failed", || {
+                runs.set(runs.get() + 1);
+                if runs.get() > 1 {
+                    return Err(format!("{issue} again"));
+                }
+                let newer = search.reconcile(newer_in);
+                assert!(newer.as_ref().map_or(true, |left_out| !left_out.is_empty()));
+                crate::commands::publish_search_outcome(&state, path, vec![], newer, "Newer")?;
+                Ok(Vec::new())
+            });
+            assert!(settled);
+            assert_eq!(runs.get(), 2, "{issue}");
+            let status = state.repair_status.lock().unwrap().clone();
+            assert_eq!(status.issues.len(), 1);
+            assert!(status.issues[0].message.ends_with("again"));
+        }
         drop(search);
         std::fs::remove_dir_all(&vault).unwrap();
     }

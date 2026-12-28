@@ -226,8 +226,8 @@ pub struct SearchIndex {
     /// Rebuilds begun so far. One that failed may have emptied the index, so whoever is
     /// filling it must start over.
     rebuilds: AtomicUsize,
-    /// How often a rebuild failed or left notes out.
-    pub(crate) incomplete_rebuilds: AtomicUsize,
+    /// How often bringing the whole index up to date failed or left notes out.
+    pub(crate) incomplete_runs: AtomicUsize,
     #[allow(dead_code)]
     schema: Schema,
     path_field: Field,
@@ -465,7 +465,7 @@ impl SearchIndex {
             index,
             writer: Mutex::new(Some(writer)),
             rebuilds: AtomicUsize::new(0),
-            incomplete_rebuilds: AtomicUsize::new(0),
+            incomplete_runs: AtomicUsize::new(0),
             schema: fields.schema,
             path_field: fields.path_field,
             title_field: fields.title_field,
@@ -618,9 +618,15 @@ impl SearchIndex {
     /// Index every note anew. Returns the notes, and the folders, that could not be read, which
     /// search leaves out. A vault that cannot be listed at all keeps its index.
     pub fn rebuild(&self, vault_path: &str) -> Result<Vec<String>, String> {
-        let outcome = self.index_anew(vault_path);
+        self.count_incomplete(self.index_anew(vault_path))
+    }
+
+    fn count_incomplete(
+        &self,
+        outcome: Result<Vec<String>, String>,
+    ) -> Result<Vec<String>, String> {
         if !matches!(&outcome, Ok(left_out) if left_out.is_empty()) {
-            self.incomplete_rebuilds.fetch_add(1, Ordering::SeqCst);
+            self.incomplete_runs.fetch_add(1, Ordering::SeqCst);
         }
         outcome
     }
@@ -845,7 +851,7 @@ impl SearchIndex {
     /// Returns the notes that could not be read. They keep the entry they had, if any.
     pub fn reconcile(&self, vault_path: &str) -> Result<Vec<String>, String> {
         match self.try_reconcile(vault_path) {
-            Ok(left_out) => Ok(left_out),
+            Ok(left_out) => self.count_incomplete(Ok(left_out)),
             Err(error) => {
                 log::warn!("Index reconciliation failed ({error}); falling back to a full rebuild");
                 self.rebuild(vault_path)
