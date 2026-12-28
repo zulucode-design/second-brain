@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -96,12 +95,6 @@ fn create_backup_of_kind(
     include_attachments: bool,
     kind: BackupKind,
 ) -> Result<BackupEntry, String> {
-    // Archive names count in seconds, so two backups of a kind at once would write the same
-    // file.
-    static ONE_AT_A_TIME: [Mutex<()>; BackupKind::ALL.len()] = [Mutex::new(()), Mutex::new(())];
-    let _turn = ONE_AT_A_TIME[kind as usize]
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
     let vault = Path::new(vault_path);
     if !vault.is_dir() {
         return Err("Vault directory does not exist".to_string());
@@ -111,13 +104,20 @@ fn create_backup_of_kind(
         fs::create_dir_all(backup_dir).map_err(|e| e.to_string())?;
     }
 
-    let now = Utc::now();
-    let timestamp = now.format("%Y-%m-%dT%H-%M-%S").to_string();
-    let filename = format!("{}-{timestamp}.zip", kind.prefix());
-    let backup_path = backup_dir.join(&filename);
-
-    let file = fs::File::create(&backup_path)
-        .map_err(|e| format!("Failed to create backup file: {}", e))?;
+    let (now, filename, backup_path, file) = loop {
+        let now = Utc::now();
+        let timestamp = now.format("%Y-%m-%dT%H-%M-%S").to_string();
+        let filename = format!("{}-{timestamp}.zip", kind.prefix());
+        let backup_path = backup_dir.join(&filename);
+        match fs::File::create_new(&backup_path) {
+            Ok(file) => break (now, filename, backup_path, file),
+            // Names count in seconds, so another backup has this one. Never write over it.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(error) => return Err(format!("Failed to create backup file: {error}")),
+        }
+    };
     let mut zip = zip::ZipWriter::new(file);
     // zip 2 marked every entry as made on Unix; zip 9 marks them DOS on Windows unless told.
     // Unix keeps new backups exactly as earlier releases wrote them.
@@ -1173,13 +1173,16 @@ mod tests {
             let folder = [".helixnotes/attachments", "Areas"][name % 2];
             fs::write(vault.join(folder).join(format!("{name}.bin")), noise).unwrap();
         }
+        let before = list_backups(&backups).unwrap().len();
         std::thread::scope(|scope| {
-            for turn in 0..8 {
+            for turn in 0..4 {
                 let (vault, backups) = (vault.to_str().unwrap(), &backups);
                 scope.spawn(move || create_backup(vault, backups, turn % 2 == 0).unwrap());
             }
         });
-        for backup in list_backups(&backups).unwrap() {
+        let made = list_backups(&backups).unwrap();
+        assert_eq!(made.len(), before + 4, "each backup keeps its own archive");
+        for backup in made {
             let mut archive = ZipArchive::new(fs::File::open(&backup.path).unwrap()).unwrap();
             for entry in 0..archive.len() {
                 let mut entry = archive.by_index(entry).unwrap();
