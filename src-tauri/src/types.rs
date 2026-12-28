@@ -27,8 +27,8 @@ pub struct NoteEntry {
     pub relative_path: String,
     pub meta: NoteMeta,
     pub preview: String,
-    /// The note is new and not read yet, so `meta` is only what its name, folder, and file
-    /// times say: never write it back to the note.
+    /// The note is new or changed and not read yet, so `meta` is only what its name, folder,
+    /// and file times say: never write it back to the note.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unread: bool,
 }

@@ -98,8 +98,8 @@ export interface NoteEntry {
   meta: NoteMeta;
   preview: string;
   /**
-   * The note is new and not read yet, so `meta` is only what its name, folder, and file times
-   * say. Read the note before writing any of `meta` back.
+   * The note is new or changed and not read yet, so `meta` is only what its name, folder, and
+   * file times say. Read the note before writing any of `meta` back.
    */
   unread?: boolean;
 }

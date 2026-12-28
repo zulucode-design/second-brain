@@ -324,10 +324,10 @@
 	}
 
 	export async function refresh(invalidate = false) {
-		if ($viewMode === 'tasks') { $notes = []; return; } // Tasks view fetches its own data
 		if (invalidate) {
 			noteCache.clear();
 		}
+		if ($viewMode === 'tasks') { $notes = []; return; } // Tasks view fetches its own data
 
 		const key = cacheKey();
 		// Never serve the trash view from cache: emptying / restoring / deleting changes it,

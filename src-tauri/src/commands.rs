@@ -1,7 +1,7 @@
 use crate::asset_scope;
 use crate::bulk_mutation::BulkMutationTerminal;
 use crate::hotkey;
-use crate::search::catch_up::{self, Backlog, CatchUp};
+use crate::search::catch_up::{self, Backlog, CatchUp, Waiter};
 use crate::search::SearchIndex;
 use crate::state::AppState;
 use crate::types::*;
@@ -134,17 +134,16 @@ pub(crate) fn record_catch_up_outcome(
     }
 }
 
+fn catch_up_waiter(state: &AppState) -> Result<Option<Waiter>, String> {
+    let pass = state.catch_up.lock().map_err(|error| error.to_string())?;
+    Ok(pass.as_ref().map(CatchUp::waiter))
+}
+
 /// Resolves once search covers the whole open vault, or fails if the vault was switched first.
 /// For work that reads every note, which would hold the note lock through a cold read of the
 /// same files the pass is already reading.
 async fn vault_caught_up(state: &AppState) -> Result<(), String> {
-    let waiter = state
-        .catch_up
-        .lock()
-        .map_err(|error| error.to_string())?
-        .as_ref()
-        .map(CatchUp::waiter);
-    match waiter {
+    match catch_up_waiter(state)? {
         Some(waiter) => waiter.wait().await,
         None => Ok(()),
     }
@@ -152,13 +151,7 @@ async fn vault_caught_up(state: &AppState) -> Result<(), String> {
 
 /// [`vault_caught_up`] for a background thread, before it backs up the vault or imports to it.
 fn wait_until_caught_up(state: &AppState) -> Result<(), String> {
-    let waiter = state
-        .catch_up
-        .lock()
-        .map_err(|error| error.to_string())?
-        .as_ref()
-        .map(CatchUp::waiter);
-    waiter.map_or(Ok(()), |waiter| waiter.wait_blocking())
+    catch_up_waiter(state)?.map_or(Ok(()), |waiter| waiter.wait_blocking())
 }
 
 /// Whether the background pass is still reading the vault's new notes.
