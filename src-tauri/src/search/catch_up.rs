@@ -24,6 +24,7 @@ use super::{batches, is_gone, Changes, SearchIndex, StaleNote};
 use crate::state::AppState;
 use crate::types::FileEvent;
 use crate::vault::para;
+use crate::vault::relocation;
 use crate::vault::repair::{RepairIssue, RepairStage};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -496,12 +497,9 @@ impl Pass {
             true
         });
         for note in unreadable {
-            if is_gone(&note.path) {
-                self.settle_filing(&note.path, Ok(()));
-                continue;
-            }
             if self.to_file.contains_key(&note.path) {
-                self.settle_filing(&note.path, Err(note.error));
+                let gone = is_gone(&note.path);
+                self.settle_filing(&note.path, if gone { Ok(()) } else { Err(note.error) });
             }
         }
         for (moves, path) in misfiled.into_iter().enumerate() {
@@ -548,8 +546,20 @@ impl Pass {
         } else {
             para::refile_note(&self.vault_path, Path::new(path))
         };
-        self.settle_filing(path, outcome);
+        self.settle_move(path, outcome);
         Ok(is_gone(path))
+    }
+
+    /// A move that failed after the note left its place, or that left a copy, is not tried
+    /// again, and stays reported: the user has to know where the copy is.
+    fn settle_move(&mut self, path: &str, outcome: Result<(), String>) {
+        let unfinished = outcome
+            .as_ref()
+            .is_err_and(|error| relocation::left_a_copy(error) || is_gone(path));
+        self.settle_filing(path, outcome);
+        if unfinished {
+            self.to_file.remove(path);
+        }
     }
 
     /// A note that could not be filed stays in `to_file`, so a later round tries it again.
@@ -1057,6 +1067,45 @@ mod tests {
         let filed = root.join("Projects").join("wrong.md");
         assert_eq!(hits(&search, "marmalade"), [filed.to_str().unwrap()]);
         close(root, search);
+    }
+
+    #[test]
+    fn a_move_that_left_something_behind_is_reported_and_not_tried_again() {
+        for source_is_gone in [false, true] {
+            let root = vault("left-behind");
+            let note = root.join("Areas").join("wrong.md");
+            write(&note, Some("Projects"), "marmalade");
+            let search = open(&root);
+            let (send, outcome) = mpsc::channel();
+            let moved = note.clone();
+            let pass = CatchUp::spawn(
+                root.to_str().unwrap().to_string(),
+                search.clone(),
+                backlog(&search, &root),
+                true,
+                move |mut pass| {
+                    let error = if source_is_gone {
+                        std::fs::remove_file(&moved).unwrap();
+                        "Could not sync claimed source location"
+                    } else {
+                        "x; a recovery copy remains at y because cleanup failed: z"
+                    };
+                    pass.settle_move(moved.to_str().unwrap(), Err(error.to_string()));
+                    pass.run_to_end(&Mutex::new(()), |result, issues| {
+                        send.send((result, issues)).unwrap()
+                    });
+                },
+            );
+            let (result, issues) = outcome.recv().unwrap();
+            pass.stop();
+            assert_eq!((result, issues.len()), (Ok(Vec::new()), 1));
+            assert_eq!(note.is_file(), !source_is_gone);
+            assert_eq!(
+                hits(&search, "marmalade").len(),
+                usize::from(!source_is_gone)
+            );
+            close(root, search);
+        }
     }
 
     #[test]

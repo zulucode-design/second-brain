@@ -743,7 +743,7 @@ where
                 "The note changed during relocation; the current source was preserved".to_string(),
             ),
             (restore, cleanup) => Err(format!(
-                "The note changed during relocation. Source recovery: {}. Destination cleanup: {}. Recovery artifact: {}",
+                "The note changed during relocation. Source recovery: {}. Destination cleanup: {}. {RECOVERY_ARTIFACT} {}",
                 result_summary(restore),
                 result_summary(cleanup),
                 recovery_source.display()
@@ -753,7 +753,7 @@ where
 
     if let Err(error) = remove_redundant_file(&recovery_source) {
         return Err(format!(
-            "Relocation destination is durable at {}, but a recoverable source copy remains at {}: {error}",
+            "Relocation destination is durable at {}, but {SOURCE_COPY_REMAINS} {}: {error}",
             destination.display(),
             recovery_source.display()
         ));
@@ -1217,6 +1217,18 @@ fn restore_recovery_source(recovery: &Path, source: &Path) -> Result<(), String>
     remove_redundant_file(recovery)
 }
 
+const COPY_REMAINS: &str = "a recovery copy remains at";
+const SOURCE_COPY_REMAINS: &str = "a recoverable source copy remains at";
+const RECOVERY_ARTIFACT: &str = "Recovery artifact:";
+
+/// Whether a relocation that failed with `error` left a copy of the note behind. Trying it again
+/// would leave another, and would hide where this one is.
+pub fn left_a_copy(error: &str) -> bool {
+    [COPY_REMAINS, SOURCE_COPY_REMAINS, RECOVERY_ARTIFACT]
+        .iter()
+        .any(|message| error.contains(message))
+}
+
 fn cleanup_destination_error<T>(
     destination: &Path,
     identity: &Handle,
@@ -1225,7 +1237,7 @@ fn cleanup_destination_error<T>(
     match remove_owned_file(destination, identity) {
         Ok(()) => Err(error),
         Err(cleanup) => Err(format!(
-            "{error}; a recovery copy remains at {} because cleanup failed: {cleanup}",
+            "{error}; {COPY_REMAINS} {} because cleanup failed: {cleanup}",
             destination.display()
         )),
     }
@@ -2070,6 +2082,34 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(fs::read_to_string(&source).unwrap(), "new autosave");
         assert!(!root.join("Resources/Plan.md").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failure_tells_whether_it_left_a_copy() {
+        let root = vault("left-a-copy");
+        let source = root.join("Projects/Plan.md");
+        let destination = root.join("Resources/Plan.md");
+        fs::write(&source, "precious").unwrap();
+        for replace in [false, true] {
+            let error = relocate_file_with_hook(
+                &root,
+                &source,
+                &root.join("Resources"),
+                OsStr::new("Plan.md"),
+                |raw| Ok(raw.to_vec()),
+                |_| {
+                    if replace {
+                        // Another program saved over the copy, so it is not ours to remove.
+                        fs::write(root.join("other.md"), "theirs").unwrap();
+                        fs::rename(root.join("other.md"), &destination).unwrap();
+                    }
+                    Err("injected failure".to_string())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(left_a_copy(&error), replace, "{error}");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
