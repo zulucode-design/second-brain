@@ -718,7 +718,10 @@ mod tests {
         );
         let search = open(&root);
         let (end, ended) = mpsc::channel::<()>();
-        let state = crate::state::AppState::new(Default::default());
+        let state = crate::state::AppState::new(crate::types::AppConfig {
+            active_vault: Some(root.to_str().unwrap().to_string()),
+            ..Default::default()
+        });
         let restore = || {
             let mut ran = false;
             crate::commands::restore_and_reconcile(&state, root.to_str().unwrap(), || {

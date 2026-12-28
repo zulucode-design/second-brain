@@ -128,6 +128,11 @@ pub fn resolve_sync_conflict(
     conflict_path: String,
     choice: String,
 ) -> Result<(), String> {
+    let _mutation = state
+        .note_mutation
+        .lock()
+        .map_err(|error| error.to_string())?;
+    crate::commands::refuse_while_catching_up(&state)?;
     let vault_string = state
         .config
         .lock()
@@ -140,11 +145,6 @@ pub fn resolve_sync_conflict(
     if !conflict.starts_with(&vault) {
         return Err("Conflict is outside the active vault".to_string());
     }
-    let _mutation = state
-        .note_mutation
-        .lock()
-        .map_err(|error| error.to_string())?;
-    crate::commands::refuse_while_catching_up(&state)?;
     resolve_files(
         &vault,
         &conflict,

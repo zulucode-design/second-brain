@@ -177,6 +177,21 @@ pub(crate) fn refuse_while_catching_up(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
+/// [`refuse_while_catching_up`] for work bound to a vault that was read before the note lock was
+/// taken: another vault may have opened since, and the indexes and sync belong to that one now.
+/// The caller holds the note lock.
+pub(crate) fn refuse_unless_open_and_caught_up(
+    state: &AppState,
+    vault: &Path,
+) -> Result<(), String> {
+    let config = state.config.lock().map_err(|error| error.to_string())?;
+    if config.active_vault.as_deref().map(Path::new) != Some(vault) {
+        return Err("Another vault was opened before this could start".to_string());
+    }
+    drop(config);
+    refuse_while_catching_up(state)
+}
+
 /// New or changed notes the background pass has not read yet.
 fn unread_notes(state: &State<'_, AppState>) -> Result<HashSet<PathBuf>, String> {
     Ok(state
@@ -3216,7 +3231,7 @@ fn do_import_obsidian(
         // Refused before the vault was touched: nothing changed.
         Err(error) => return (None, BulkMutationTerminal::failure(error)),
     };
-    if let Err(error) = refuse_while_catching_up(&state) {
+    if let Err(error) = refuse_unless_open_and_caught_up(&state, Path::new(vault_path)) {
         return (None, BulkMutationTerminal::failure(error));
     }
     let result = match crate::vault::import::import(vault_path) {
@@ -3433,7 +3448,10 @@ mod restore_outcome_tests {
         if !reconciles {
             std::fs::write(vault.join(".helixnotes").join("settings.json"), "damaged").unwrap();
         }
-        let state = AppState::new(AppConfig::default());
+        let state = AppState::new(AppConfig {
+            active_vault: Some(vault.to_str().unwrap().to_string()),
+            ..Default::default()
+        });
         let terminal = restore_and_reconcile(&state, vault.to_str().unwrap(), || restored);
         std::fs::remove_dir_all(&vault).unwrap();
         terminal
@@ -3486,6 +3504,22 @@ mod restore_outcome_tests {
     }
 
     #[test]
+    fn a_restore_into_a_vault_that_is_no_longer_open_never_runs() {
+        let state = AppState::new(AppConfig {
+            active_vault: Some("the vault opened since".to_string()),
+            ..Default::default()
+        });
+        let terminal = restore_and_reconcile(&state, "the vault before", || {
+            panic!("the restore ran in a vault that is not open")
+        });
+        assert_eq!(terminal.outcome, BulkMutationOutcome::Failure);
+        assert_eq!(
+            terminal.error.as_deref(),
+            Some("Another vault was opened before this could start")
+        );
+    }
+
+    #[test]
     fn a_restore_refused_the_lease_never_runs() {
         let state = AppState::new(AppConfig::default());
         let _held = state
@@ -3519,7 +3553,7 @@ pub(crate) fn restore_and_reconcile(
         Err(error) => return BulkMutationTerminal::failure(error),
     };
     // Not left waiting: what the user writes meanwhile would be replaced.
-    if let Err(error) = refuse_while_catching_up(state) {
+    if let Err(error) = refuse_unless_open_and_caught_up(state, Path::new(vault_path)) {
         return BulkMutationTerminal::failure(error);
     }
     let restored = restore();

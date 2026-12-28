@@ -1797,7 +1797,7 @@ fn run_sync(
         },
         Ok(_lease) => {
             // A scheduled batch skips its window, as when the lease is held.
-            if let Err(error) = crate::commands::refuse_while_catching_up(&state) {
+            if let Err(error) = crate::commands::refuse_unless_open_and_caught_up(&state, &vault) {
                 if trigger == SyncTrigger::SyncNow {
                     publish_sync_terminal(
                         &app,
