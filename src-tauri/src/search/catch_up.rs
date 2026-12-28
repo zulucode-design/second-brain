@@ -870,7 +870,7 @@ mod tests {
                 std::thread::sleep(RETRY_AFTER / 2);
                 assert!(note.is_file());
                 std::fs::remove_file(root.join("Projects")).unwrap();
-                std::fs::create_dir(root.join("Projects")).unwrap();
+                std::fs::create_dir_all(root.join("Projects")).unwrap();
             });
             run(&root, &search, &Default::default(), true, |_| {})
         });

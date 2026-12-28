@@ -198,16 +198,17 @@ Until they are read:
   read.
 - A misplaced note moves to its category's folder when it is read. A note the user has opened
   meanwhile stays where it is until the vault opens again, so it never moves under the editor.
-  So does a note another program adds, renames, or gives another category after the vault
-  opened.
+  So does a note another program adds or renames after the vault opened, or gives another
+  category after the app has read it.
 - Changes other programs make are shown when the last note is read, not one by one. So are
   the moves of misplaced notes: the list can still show a note at its old place. Selecting or
   changing such a note fails, refreshes the list, and says that the note may have moved.
-- Renaming or moving notes and notebooks, deleting or restoring a notebook, resolving a sync
-  conflict, restoring a backup, sync, and the Notion push are refused, with a message that
-  says why. Scheduled sync and the scheduled push skip to their next turn. Backup, import,
-  retrying repairs, rebuilding keyword search, and the search for unused attachments wait.
-  Writing, creating, and deleting notes works as always.
+- Pinning a note that is not read yet, renaming or moving notes and notebooks, deleting or
+  restoring a notebook, resolving a sync conflict, restoring a backup, sync, and the Notion
+  push are refused, with a message that says why. Scheduled sync and the scheduled push
+  skip to their next turn. Backup, import, retrying repairs, rebuilding keyword search, and
+  the search for unused attachments wait. Writing, creating, and deleting notes works as
+  always.
 
 A note that cannot be read is tried again a few times, then named in the repair banner as
 missing from search. So is a folder that cannot be listed. A vault with such a folder has

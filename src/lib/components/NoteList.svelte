@@ -548,8 +548,15 @@
 		}
 	}
 
+	/** For an action that would act on what the list only guesses about a note nothing has read. */
+	function refuseUnread(note: NoteEntry): boolean {
+		if (note.unread) showToast('Your new notes are still being read. Try again when that is done.');
+		return !!note.unread;
+	}
+
 	async function handleTogglePin(note: NoteEntry) {
 		contextMenu = null;
+		if (refuseUnread(note)) return;
 		try {
 			const pinned = !($activeNotePath === note.path && $activeNote
 				? $activeNote.meta.pinned
@@ -806,11 +813,8 @@
 	async function startRename(note: NoteEntry) {
 		if (!rowPolicy.rename) return;
 		contextMenu = null;
-		if (note.unread) {
-			// Its title is only a guess from the file name, which leaving the box could save.
-			showToast('Your new notes are still being read. Try again when that is done.');
-			return;
-		}
+		// Its title is only a guess from the file name, which leaving the box could save.
+		if (refuseUnread(note)) return;
 		editingNote = note.path;
 		editValue = note.meta.title;
 		await tick();
