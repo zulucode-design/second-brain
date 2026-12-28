@@ -719,13 +719,6 @@ mod tests {
         let search = open(&root);
         let (end, ended) = mpsc::channel::<()>();
         let state = crate::state::AppState::new(Default::default());
-        *state.catch_up.lock().unwrap() = Some(CatchUp::spawn(
-            root.to_str().unwrap().to_string(),
-            search.clone(),
-            backlog(&search, &root),
-            true,
-            move |_pass| ended.recv().unwrap_or_default(),
-        ));
         let restore = || {
             let mut ran = false;
             crate::commands::restore_and_reconcile(&state, root.to_str().unwrap(), || {
@@ -734,6 +727,20 @@ mod tests {
             });
             ran
         };
+        std::thread::scope(|scope| {
+            let opening = state.note_mutation.lock().unwrap();
+            let waiting = scope.spawn(restore);
+            std::thread::sleep(Duration::from_millis(50));
+            *state.catch_up.lock().unwrap() = Some(CatchUp::spawn(
+                root.to_str().unwrap().to_string(),
+                search.clone(),
+                backlog(&search, &root),
+                true,
+                move |_pass| ended.recv().unwrap_or_default(),
+            ));
+            drop(opening);
+            assert!(!waiting.join().unwrap(), "a vault opened first");
+        });
         assert!(!restore());
         drop(end);
         while crate::commands::catching_up(&state) {

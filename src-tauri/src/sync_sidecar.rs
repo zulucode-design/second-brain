@@ -1787,16 +1787,6 @@ fn run_sync(
         let (closing, generation) = shutdown_stop();
         closing || generation != started_under
     };
-    // A scheduled batch skips its window, as when the lease is held.
-    if let Err(error) = crate::commands::refuse_while_catching_up(&state) {
-        if trigger == SyncTrigger::SyncNow {
-            publish_sync_terminal(
-                &app,
-                crate::bulk_mutation::BulkMutationTerminal::failure(error),
-            );
-        }
-        return;
-    }
     let terminal = match state
         .bulk_mutation
         .acquire(&state.note_mutation, &state.vault_activity)
@@ -1806,6 +1796,16 @@ fn run_sync(
             None => return,
         },
         Ok(_lease) => {
+            // A scheduled batch skips its window, as when the lease is held.
+            if let Err(error) = crate::commands::refuse_while_catching_up(&state) {
+                if trigger == SyncTrigger::SyncNow {
+                    publish_sync_terminal(
+                        &app,
+                        crate::bulk_mutation::BulkMutationTerminal::failure(error),
+                    );
+                }
+                return;
+            }
             let (backup_dir, max_count) = match state.config.lock() {
                 Ok(config) => match crate::backup::get_backup_dir(&config.backup_location) {
                     Ok(dir) => (dir, config.backup_max_count),

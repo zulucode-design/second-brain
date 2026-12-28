@@ -164,6 +164,10 @@ pub(crate) fn catching_up(state: &AppState) -> bool {
 
 /// For work that is refused rather than left waiting for the pass: a change to where notes are
 /// stored, as the window locks the open note until it ends, sync, and the Notion push.
+///
+/// Ask with the note lock held, or after reading which vault is open: an opening vault holds
+/// that lock and installs its pass together with its name, so an earlier answer can be about
+/// the vault before it.
 pub(crate) fn refuse_while_catching_up(state: &AppState) -> Result<(), String> {
     if catching_up(state) {
         return Err(
@@ -661,9 +665,6 @@ fn open_vault_path(
     crate::semantic_search::SemanticIndex::replace_in(&mut semantic_slot, semantic.clone());
     *watcher_slot = Some(new_watcher);
     *config = next;
-    // The lock has to be gone before the hotkey is claimed: registration reads this same
-    // config to find the trigger, and would deadlock against the guard still held here.
-    drop(config);
 
     let semantic_vault = path.clone();
     // ponytail: a fixed head start for startup, not a signal. It rereads every note, and
@@ -694,6 +695,10 @@ fn open_vault_path(
         &mut *state.catch_up.lock().map_err(|e| e.to_string())?,
         catch_up,
     );
+    // Held until the pass is installed, so nobody finds this vault open with the last one's
+    // pass. The lock has to be gone before the hotkey is claimed: registration reads this same
+    // config to find the trigger, and would deadlock against the guard still held here.
+    drop(config);
     if let Some(previous) = previous {
         previous.stop();
     }
@@ -986,11 +991,11 @@ pub fn rename_notebook(
     new_name: String,
     active_note_path: Option<String>,
 ) -> Result<RelocationOutcome, String> {
-    refuse_while_catching_up(&state)?;
     let _mutation = state
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
+    refuse_while_catching_up(&state)?;
     let config = state.config.lock().map_err(|error| error.to_string())?;
     let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
     let active_note = match active_note_path.as_ref() {
@@ -1027,11 +1032,11 @@ pub fn move_notebook(
     dest_parent: String,
     active_note_path: Option<String>,
 ) -> Result<RelocationOutcome, String> {
-    refuse_while_catching_up(&state)?;
     let _mutation = state
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
+    refuse_while_catching_up(&state)?;
     let vault_path = {
         let config = state.config.lock().map_err(|e| e.to_string())?;
         config
@@ -1086,11 +1091,11 @@ pub fn move_notebook(
 
 #[tauri::command]
 pub fn delete_notebook(state: State<'_, AppState>, path: String) -> Result<(), String> {
-    refuse_while_catching_up(&state)?;
     let _mutation = state
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
+    refuse_while_catching_up(&state)?;
     let _notion_deletions = state.notion_deletions.try_lock().map_err(|_| {
         "Notion is processing deletions; try the notebook deletion again in a moment".to_string()
     })?;
@@ -1757,11 +1762,11 @@ pub fn rename_note(
     path: String,
     new_title: String,
 ) -> Result<RelocationOutcome, String> {
-    refuse_while_catching_up(&state)?;
     let _mutation = state
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
+    refuse_while_catching_up(&state)?;
     let config = state.config.lock().map_err(|e| e.to_string())?;
     let vault_path = config
         .active_vault
@@ -1858,11 +1863,11 @@ pub fn move_note(
     note_path: String,
     dest_notebook: String,
 ) -> Result<RelocationOutcome, String> {
-    refuse_while_catching_up(&state)?;
     let _mutation = state
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
+    refuse_while_catching_up(&state)?;
     let config = state.config.lock().map_err(|e| e.to_string())?;
     let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
 
@@ -2600,6 +2605,7 @@ pub async fn reindex(state: State<'_, AppState>) -> Result<(), String> {
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
+    refuse_while_catching_up(&state)?;
     let vault_path = active_vault(&state)?;
     let search = state
         .search_index
@@ -2653,6 +2659,7 @@ pub async fn retry_repairs(state: State<'_, AppState>) -> Result<repair::RepairS
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
+    refuse_while_catching_up(&state)?;
     let vault_path = state
         .config
         .lock()
@@ -2769,11 +2776,11 @@ pub fn restore_note(state: State<'_, AppState>, trash_path: String) -> Result<St
 
 #[tauri::command]
 pub fn restore_notebook(state: State<'_, AppState>, trash_path: String) -> Result<String, String> {
-    refuse_while_catching_up(&state)?;
     let _mutation = state
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
+    refuse_while_catching_up(&state)?;
     let _notion_deletions = state.notion_deletions.try_lock().map_err(|_| {
         "Notion is processing deletions; try restoring the notebook again in a moment".to_string()
     })?;
@@ -3209,6 +3216,9 @@ fn do_import_obsidian(
         // Refused before the vault was touched: nothing changed.
         Err(error) => return (None, BulkMutationTerminal::failure(error)),
     };
+    if let Err(error) = refuse_while_catching_up(&state) {
+        return (None, BulkMutationTerminal::failure(error));
+    }
     let result = match crate::vault::import::import(vault_path) {
         Ok(result) => result,
         // `import` only fails outright before it writes anything; everything that can fail
@@ -3501,10 +3511,6 @@ pub(crate) fn restore_and_reconcile(
     vault_path: &str,
     restore: impl FnOnce() -> Result<(), crate::backup::RestoreError>,
 ) -> BulkMutationTerminal {
-    // Not left waiting: what the user writes meanwhile would be replaced.
-    if let Err(error) = refuse_while_catching_up(state) {
-        return BulkMutationTerminal::failure(error);
-    }
     let _lease = match state
         .bulk_mutation
         .acquire(&state.note_mutation, &state.vault_activity)
@@ -3512,6 +3518,10 @@ pub(crate) fn restore_and_reconcile(
         Ok(lease) => lease,
         Err(error) => return BulkMutationTerminal::failure(error),
     };
+    // Not left waiting: what the user writes meanwhile would be replaced.
+    if let Err(error) = refuse_while_catching_up(state) {
+        return BulkMutationTerminal::failure(error);
+    }
     let restored = restore();
     let reconciliation = reconcile_bulk_projections(state, vault_path);
     match (restored, reconciliation) {
@@ -3655,11 +3665,11 @@ fn scan_orphaned_attachments(vault: &str) -> Result<Vec<(String, u64)>, String> 
 pub async fn find_orphaned_attachments(
     state: State<'_, AppState>,
 ) -> Result<Vec<OrphanAttachment>, String> {
-    vault_caught_up(&state).await?;
     let vault = {
         let config = state.config.lock().map_err(|e| e.to_string())?;
         config.active_vault.clone().ok_or("No active vault")?
     };
+    vault_caught_up(&state).await?;
     let orphans = scan_orphaned_attachments(&vault)?;
     Ok(orphans
         .into_iter()

@@ -128,7 +128,6 @@ pub fn resolve_sync_conflict(
     conflict_path: String,
     choice: String,
 ) -> Result<(), String> {
-    crate::commands::refuse_while_catching_up(&state)?;
     let vault_string = state
         .config
         .lock()
@@ -145,6 +144,7 @@ pub fn resolve_sync_conflict(
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
+    crate::commands::refuse_while_catching_up(&state)?;
     resolve_files(
         &vault,
         &conflict,
