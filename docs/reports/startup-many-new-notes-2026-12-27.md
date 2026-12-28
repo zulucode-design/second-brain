@@ -1,8 +1,9 @@
 # Startup with many notes the search index does not have
 
-Date: 2026-12-27. Base: `681da5d` (main). Candidate: `dc8b9c6` on `fix/startup-indexing`; the
-commits after it change only reports. Written and measured by Claude. Sol, who did not
-write the change, reviewed it and repeated the Windows timings on an earlier commit (see Verification).
+Date: 2026-12-27. Base: `681da5d` (main). Candidate, and the commit every
+final timing was taken on: `dc8b9c6` on `fix/startup-indexing`. The commits after it change only tests
+and reports, so the timings still apply (see Verification). Written and measured by Claude.
+Sol, who did not write the change, reviewed it and repeated the Windows timings on an earlier commit (see Verification).
 
 ## Result
 
@@ -132,8 +133,19 @@ The same samples as JSON: [evidence](evidence/startup-many-new-notes-2026-12-27.
 
 ## Verification
 
-- **Review:** Sol reviewed the whole branch at the candidate. She raised two findings that stay open as
-  issues, #287 and #288, and closed the review as clean with them recorded.
+- **Review:** Sol reviewed the whole branch at the candidate and raised two findings that stay open as
+  issues, #287 and #288, then closed the review as clean with them recorded.
+  The pull request names the commit of the final review.
+- **The commits after the candidate:** `a842a46` changes five tests and nothing that ships. CI on
+  Windows had failed on `a_note_edited_to_the_end_of_the_pass_is_reported`, which edited a note from a
+  second thread and passed only if that thread ran often enough. The five tests that raced a thread
+  this way now make their change at a fixed step of the pass, through hooks compiled only into tests.
+  On Windows with 24 copies running at once at low priority, the old test failed in 8 of 24 runs, and
+  each of the five new ones passed in 48 of 48. Four deliberate faults in the pass were each caught by the test that guards them.
+  Release builds of `dc8b9c6` and `a842a46` were compared on Windows. They differ only in the commit
+  id, the line numbers in log messages, and the stamps and hash order each build writes anew.
+- **Windows checks on `a842a46`:** types, 371 frontend tests (6 skipped), 816 Rust tests (9 ignored),
+  formatting and clippy passed on Windows 11.
 - **Windows checks on the candidate:** types, 371 frontend tests (6 skipped), 816 Rust tests
   (9 ignored), formatting and clippy passed on Windows 11.
 - **`pnpm verify` on the candidate:** passed on Fedora with 376 frontend and 859 Rust tests.
