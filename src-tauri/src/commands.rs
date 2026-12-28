@@ -173,7 +173,7 @@ pub(crate) fn refuse_while_catching_up(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
-/// New notes the background pass has not read yet.
+/// New or changed notes the background pass has not read yet.
 fn unread_notes(state: &State<'_, AppState>) -> Result<HashSet<PathBuf>, String> {
     Ok(state
         .catch_up

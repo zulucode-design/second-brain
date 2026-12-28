@@ -60,7 +60,7 @@ pub struct Progress {
 /// What the pass and the commands that ask about it share.
 #[derive(Default)]
 struct Shared {
-    /// New notes nothing has read yet.
+    /// New or changed notes nothing has read yet.
     unread: Mutex<HashSet<PathBuf>>,
     /// Notes opened since the vault opened. The pass leaves them where they are, because
     /// moving a note out from under the editor would fail its next save; the next open files
@@ -179,7 +179,7 @@ impl CatchUp {
             .then(|| *self.progress.borrow())
     }
 
-    /// New notes nothing has read yet.
+    /// New or changed notes nothing has read yet.
     pub fn unread(&self) -> HashSet<PathBuf> {
         lock(&self.shared.unread).clone()
     }

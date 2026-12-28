@@ -325,43 +325,48 @@
 
 	export async function refresh(invalidate = false) {
 		if (invalidate) {
-			noteCache.clear();
+			noteCache = new Map();
 		}
+		const cache = noteCache;
 		if ($viewMode === 'tasks') { $notes = []; return; } // Tasks view fetches its own data
 
 		const key = cacheKey();
 		// Never serve the trash view from cache: emptying / restoring / deleting changes it,
 		// and a stale cache left it showing cleared items until an app restart. Always re-read.
-		const cached = $viewMode === 'trash' ? undefined : noteCache.get(key);
+		const cached = $viewMode === 'trash' ? undefined : cache.get(key);
 		if (cached) {
 			$notes = cached;
 			return;
 		}
 
 		try {
+			let listed: NoteEntry[];
 			if ($viewMode === 'trash') {
 				const trash = await getTrash();
-				$notes = trash.notes;
+				listed = trash.notes;
 				trashNotebooks = trash.notebooks;
 			} else if ($viewMode === 'unfiled') {
 				// Notes with no category, waiting to be filed.
-				$notes = await listUnfiledNotes();
-				$unfiledNotes = $notes;
+				listed = await listUnfiledNotes();
+				$unfiledNotes = listed;
 			} else if ($viewMode === 'quickaccess') {
-				$notes = await getQuickAccess();
+				listed = await getQuickAccess();
 			} else if ($viewMode === 'tag' && $activeTag) {
 				// Reuse cached "all" notes if available, otherwise fetch and cache them
-				let all = noteCache.get('all');
+				let all = cache.get('all');
 				if (!all) {
 					all = await getNotes(null);
-					noteCache.set('all', all);
+					cache.set('all', all);
 				}
-				$notes = all.filter((n) => n.meta.tags.includes($activeTag!));
+				listed = all.filter((n) => n.meta.tags.includes($activeTag!));
 			} else {
 				const nbPath = $viewMode === 'notebook' ? $activeNotebook?.path ?? null : null;
-				$notes = await getNotes(nbPath);
+				listed = await getNotes(nbPath);
 			}
-			noteCache.set(key, $notes);
+			// A refresh that began since has read newer rows.
+			if (cache !== noteCache) return;
+			$notes = listed;
+			cache.set(key, $notes);
 		} catch (e) {
 			console.error('Failed to refresh notes:', e);
 		}
