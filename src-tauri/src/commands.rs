@@ -192,6 +192,14 @@ pub(crate) fn refuse_unless_open_and_caught_up(
     refuse_while_catching_up(state)
 }
 
+/// Let the background pass finish the note it is moving and move no other. Quitting in the
+/// middle of a move would leave the note in both places.
+pub(crate) fn end_catch_up_moves(state: &AppState) {
+    if let Ok(Some(pass)) = state.catch_up.lock().as_deref() {
+        pass.end_moves(&state.note_mutation);
+    }
+}
+
 /// New or changed notes the background pass has not read yet.
 fn unread_notes(state: &State<'_, AppState>) -> Result<HashSet<PathBuf>, String> {
     Ok(state

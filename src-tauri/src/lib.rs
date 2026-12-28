@@ -97,6 +97,7 @@ fn perform_shutdown(app: &tauri::AppHandle, intent: shutdown::ShutdownIntent) {
             }
         }
         shutdown::ShutdownIntent::ExitApp => {
+            commands::end_catch_up_moves(&app.state::<AppState>());
             if let Ok(mut state) = app.state::<AppState>().shutdown.lock() {
                 state.authorize_exit();
             }

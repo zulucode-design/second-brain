@@ -197,6 +197,13 @@ impl CatchUp {
         }
     }
 
+    /// End the pass without waiting for more than the move it is in. Once this returns it moves
+    /// no note.
+    pub fn end_moves(&self, note_mutation: &Mutex<()>) {
+        self.shared.cancelled.store(true, Ordering::SeqCst);
+        drop(note_mutation.lock());
+    }
+
     /// End the pass and wait until it has released its index, so the same vault can be opened
     /// again: only one writer may hold an index. The wait is a batch and a commit, or a pause
     /// between retries and one more comparison of the vault with its index.
@@ -469,7 +476,7 @@ impl Pass {
     }
 
     /// Take the note lock, giving up once cancelled: whoever cancels may hold it and be
-    /// waiting for this thread.
+    /// waiting for this thread. Asked again with the lock held, for [`CatchUp::end_moves`].
     fn lock_notes<'a>(
         &self,
         note_mutation: &'a Mutex<()>,
@@ -478,10 +485,16 @@ impl Pass {
             if self.cancelled() {
                 return Err(Cancelled);
             }
-            match note_mutation.try_lock() {
-                Ok(guard) => return Ok(guard),
-                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
-                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+            let guard = match note_mutation.try_lock() {
+                Err(TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Ok(guard) => guard,
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            };
+            if !self.cancelled() {
+                return Ok(guard);
             }
         }
     }
@@ -574,6 +587,40 @@ mod tests {
         }
         assert!(pass.unread().is_empty());
         ended
+    }
+
+    #[test]
+    fn no_note_moves_once_the_app_may_quit() {
+        let root = vault("quit");
+        for index in 0..400 {
+            let note = root.join("Areas").join(format!("{index}.md"));
+            write(&note, Some("Projects"), "x");
+        }
+        let names = |folder: &str| -> HashSet<_> {
+            let entries = std::fs::read_dir(root.join(folder)).unwrap();
+            entries.map(|entry| entry.unwrap().file_name()).collect()
+        };
+        let search = open(&root);
+        let notes = Arc::new(Mutex::new(()));
+        let held = notes.clone();
+        let pass = CatchUp::spawn(
+            root.to_str().unwrap().to_string(),
+            search.clone(),
+            backlog(&search, &root),
+            true,
+            move |pass| assert!(!pass.run_to_end(&held, |_, _| ())),
+        );
+        while names("Projects").len() < 20 {
+            std::thread::yield_now();
+        }
+        pass.end_moves(&notes);
+        let (left, moved) = (names("Areas"), names("Projects"));
+        assert!(!left.is_empty(), "the pass must still have notes to move");
+        assert!(left.is_disjoint(&moved));
+        assert_eq!(left.len() + moved.len(), 400);
+        pass.stop();
+        assert_eq!((names("Areas"), names("Projects")), (left, moved));
+        close(root, search);
     }
 
     #[test]
