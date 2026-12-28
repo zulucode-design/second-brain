@@ -76,7 +76,7 @@
 	import { loadVaultState, saveVaultState, readNote, readExternalNote, readUnfiledNote, deleteNote, createBackup, getPendingOpenFile, addQuickAccess, removeQuickAccess, getQuickAccess, setTheme, notionStatus, notionPublishNow, setTaskDone, setTaskPriority, setTaskDue, findOrphanedAttachments, trashOrphanedAttachments, listUnfiledNotes, getAiStatus, getHotkeyStatus, getRepairStatus, getCatchUpProgress, retryRepairs, dismissRestoreNotice, clipWebPage, beginVaultSwitch, endVaultSwitch } from '$lib/api';
 	import { isDarkTheme } from '$lib/theme';
 	import { debounce } from '$lib/utils/debounce';
-	import { followCatchUp } from '$lib/utils/catch-up';
+	import { followCatchUp, UNKNOWN_PROGRESS } from '$lib/utils/catch-up';
 	import { openNoteWindow, closeSecondaryWindowsForVaultSwitch } from '$lib/utils/window';
 	import { normalizeStartupView, resolveStartupTarget } from '$lib/utils/startup-view';
 	import { NAVIGATE_NOTE_EVENT, isExpectedNote, type NavigateNoteRequest, type NoteNavigationResult } from '$lib/utils/navigation';
@@ -1117,7 +1117,7 @@
 
 		// Asked before anything is listed: whatever is listed while a pass runs is refreshed when
 		// it ends, once startup has settled.
-		$catchUp = await getCatchUpProgress().catch(() => null);
+		$catchUp = await getCatchUpProgress().catch(() => UNKNOWN_PROGRESS);
 		if (!alive()) return;
 		const followNewNotes = $catchUp !== null;
 
@@ -1237,8 +1237,7 @@
 				},
 				alive
 			}).catch((error) => {
-				$catchUp = null;
-				console.error('Failed to follow the indexing of new notes:', error);
+				console.error('Failed to refresh after the indexing of new notes:', error);
 			});
 		}
 		void sidebar?.refreshTags();

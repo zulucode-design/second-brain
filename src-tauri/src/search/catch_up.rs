@@ -71,6 +71,7 @@ struct Shared {
 
 /// The background pass of the open vault.
 pub struct CatchUp {
+    vault_path: String,
     shared: Arc<Shared>,
     /// Closed when the pass ends, however it ends.
     progress: watch::Receiver<Progress>,
@@ -151,7 +152,7 @@ impl CatchUp {
         let pass = Pass {
             tries: HashMap::new(),
             rebuilds,
-            vault_path,
+            vault_path: vault_path.clone(),
             search,
             shared: shared.clone(),
             progress,
@@ -169,6 +170,7 @@ impl CatchUp {
             before_moving: None,
         };
         Self {
+            vault_path,
             shared,
             progress: receiver,
             worker: std::thread::spawn(move || work(pass)),
@@ -189,9 +191,21 @@ impl CatchUp {
     }
 
     /// Record that the app is about to read `path` for the user.
+    ///
+    /// The app may know the note by another spelling than the pass, which goes by how the vault
+    /// lists it: Windows still opens `note.md` after another program renamed it to `Note.md`.
     pub fn note_opened(&self, path: &Path) {
-        lock(&self.shared.opened).insert(path.to_path_buf());
-        lock(&self.shared.unread).remove(path);
+        let listed = self.as_listed(path);
+        lock(&self.shared.unread).remove(listed.as_deref().unwrap_or(path));
+        lock(&self.shared.opened).extend(listed.into_iter().chain([path.to_path_buf()]));
+    }
+
+    /// `path` as listing the vault spells it, or `None` when it is not a file in the vault.
+    fn as_listed(&self, path: &Path) -> Option<PathBuf> {
+        let root = Path::new(&self.vault_path);
+        let real_root = crate::vault::path::canonicalize(root, "vault path").ok()?;
+        let real = crate::vault::path::canonicalize(path, "note path").ok()?;
+        Some(root.join(real.strip_prefix(real_root).ok()?))
     }
 
     pub fn waiter(&self) -> Waiter {
@@ -761,6 +775,29 @@ mod tests {
         let (result, _) = run(&root, &search, &Default::default(), true, |pass| {
             assert!(pass.unread().contains(&note));
             pass.note_opened(&note);
+            assert!(pass.unread().is_empty());
+        });
+
+        assert_eq!(result, Ok(Vec::new()));
+        assert_eq!(hits(&search, "marmalade"), [note.to_str().unwrap()]);
+        close(root, search);
+    }
+
+    #[test]
+    fn a_note_opened_by_another_spelling_of_its_path_stays_where_it_is() {
+        let root = vault("spelling");
+        let note = root.join("Areas").join("Wrong.md");
+        write(&note, Some("Projects"), "marmalade");
+        let search = open(&root);
+        let spelling = if cfg!(windows) {
+            root.join("areas").join("wrong.md")
+        } else {
+            root.join("Areas").join("..").join("Areas").join("Wrong.md")
+        };
+        assert!(spelling.is_file() && spelling != note);
+
+        let (result, _) = run(&root, &search, &Default::default(), true, |pass| {
+            pass.note_opened(&spelling);
             assert!(pass.unread().is_empty());
         });
 
