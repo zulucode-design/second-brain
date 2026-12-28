@@ -24,7 +24,6 @@ use super::{batches, is_gone, Changes, SearchIndex, StaleNote};
 use crate::state::AppState;
 use crate::types::FileEvent;
 use crate::vault::para;
-use crate::vault::relocation;
 use crate::vault::repair::{RepairIssue, RepairStage};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -332,7 +331,7 @@ struct Pass {
     tries: HashMap<String, usize>,
     /// [`SearchIndex::rebuilds`] when `tries` was last valid.
     rebuilds: usize,
-    /// What went wrong filing a note of `to_file`, by its path.
+    /// What went wrong filing a note, by its path.
     issues: HashMap<String, RepairIssue>,
     /// Run before the vault is compared again and before each move, so that a test acts at a
     /// known point of the pass and not after a delay.
@@ -550,19 +549,14 @@ impl Pass {
         Ok(is_gone(path))
     }
 
-    /// A move that failed after the note left its place, or that left a copy, is not tried
-    /// again, and stays reported: the user has to know where the copy is.
+    /// A failed move is not tried again and stays reported, as when the vault opens: it can have
+    /// left a copy that another try would add to, and whose place only the report tells.
     fn settle_move(&mut self, path: &str, outcome: Result<(), String>) {
-        let unfinished = outcome
-            .as_ref()
-            .is_err_and(|error| relocation::left_a_copy(error) || is_gone(path));
         self.settle_filing(path, outcome);
-        if unfinished {
-            self.to_file.remove(path);
-        }
+        self.to_file.remove(path);
     }
 
-    /// A note that could not be filed stays in `to_file`, so a later round tries it again.
+    /// A note that could not be read stays in `to_file`, so a later round tries it again.
     fn settle_filing(&mut self, path: &str, outcome: Result<(), String>) {
         if let Err(error) = outcome {
             let issue = filing_issue(&self.vault_path, path, &error);
@@ -1046,33 +1040,32 @@ mod tests {
         close(root, search);
     }
 
-    /// A folder in the way stops the move, not the reading, until it is taken away.
+    /// A folder in the way stops the move, not the reading.
     #[test]
-    fn a_note_that_could_not_be_moved_is_filed_by_a_retry_even_when_indexed() {
+    fn a_note_that_could_not_be_moved_is_reported_and_indexed_where_it_is() {
         let root = vault("blocked-move");
         let note = root.join("Areas").join("wrong.md");
         write(&note, Some("Projects"), "marmalade");
         std::fs::remove_dir(root.join("Projects")).unwrap();
         std::fs::write(root.join("Projects"), "in the way").unwrap();
         let search = open(&root);
-        let (blocker, blocked) = (root.join("Projects"), note.clone());
+        let blocker = root.join("Projects");
         let (result, issues) = run_changing(&root, &search, move || {
             if blocker.is_file() {
-                assert!(blocked.is_file());
                 std::fs::remove_file(&blocker).unwrap();
                 std::fs::create_dir(&blocker).unwrap();
             }
         });
-        assert_eq!((result, issues.len()), (Ok(Vec::new()), 0));
-        let filed = root.join("Projects").join("wrong.md");
-        assert_eq!(hits(&search, "marmalade"), [filed.to_str().unwrap()]);
+        assert_eq!((result, issues.len()), (Ok(Vec::new()), 1));
+        assert_eq!(hits(&search, "marmalade"), [note.to_str().unwrap()]);
         close(root, search);
     }
 
+    /// Whatever is at the path of the note afterwards.
     #[test]
-    fn a_move_that_left_something_behind_is_reported_and_not_tried_again() {
-        for source_is_gone in [false, true] {
-            let root = vault("left-behind");
+    fn a_failed_move_stays_reported() {
+        for replaced in [false, true] {
+            let root = vault("failed-move");
             let note = root.join("Areas").join("wrong.md");
             write(&note, Some("Projects"), "marmalade");
             let search = open(&root);
@@ -1084,13 +1077,11 @@ mod tests {
                 backlog(&search, &root),
                 true,
                 move |mut pass| {
-                    let error = if source_is_gone {
-                        std::fs::remove_file(&moved).unwrap();
-                        "Could not sync claimed source location"
-                    } else {
-                        "x; a recovery copy remains at y because cleanup failed: z"
-                    };
-                    pass.settle_move(moved.to_str().unwrap(), Err(error.to_string()));
+                    std::fs::remove_file(&moved).unwrap();
+                    if replaced {
+                        write(&moved, Some("Areas"), "marmalade");
+                    }
+                    pass.settle_move(moved.to_str().unwrap(), Err("a copy remains".into()));
                     pass.run_to_end(&Mutex::new(()), |result, issues| {
                         send.send((result, issues)).unwrap()
                     });
@@ -1099,11 +1090,7 @@ mod tests {
             let (result, issues) = outcome.recv().unwrap();
             pass.stop();
             assert_eq!((result, issues.len()), (Ok(Vec::new()), 1));
-            assert_eq!(note.is_file(), !source_is_gone);
-            assert_eq!(
-                hits(&search, "marmalade").len(),
-                usize::from(!source_is_gone)
-            );
+            assert_eq!(hits(&search, "marmalade").len(), usize::from(replaced));
             close(root, search);
         }
     }
