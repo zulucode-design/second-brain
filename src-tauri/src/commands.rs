@@ -196,7 +196,7 @@ pub(crate) fn refuse_unless_open_and_caught_up(
 /// middle of a move would leave the note in both places.
 pub(crate) fn end_catch_up_moves(state: &AppState) {
     if let Ok(Some(pass)) = state.catch_up.lock().as_deref() {
-        pass.end_moves(&state.note_mutation);
+        pass.end_moves();
     }
 }
 
