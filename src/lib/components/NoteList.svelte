@@ -348,7 +348,6 @@
 			} else if ($viewMode === 'unfiled') {
 				// Notes with no category, waiting to be filed.
 				listed = await listUnfiledNotes();
-				$unfiledNotes = listed;
 			} else if ($viewMode === 'quickaccess') {
 				listed = await getQuickAccess();
 			} else if ($viewMode === 'tag' && $activeTag) {
@@ -363,9 +362,10 @@
 				const nbPath = $viewMode === 'notebook' ? $activeNotebook?.path ?? null : null;
 				listed = await getNotes(nbPath);
 			}
-			// A refresh that began since has read newer rows.
+			// An invalidating refresh began since, so these rows may be old.
 			if (cache !== noteCache) return;
 			$notes = listed;
+			if (key === 'unfiled') $unfiledNotes = listed;
 			cache.set(key, $notes);
 		} catch (e) {
 			console.error('Failed to refresh notes:', e);
