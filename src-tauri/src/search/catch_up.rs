@@ -25,7 +25,7 @@ use crate::state::AppState;
 use crate::types::FileEvent;
 use crate::vault::para;
 use crate::vault::repair::{RepairIssue, RepairStage};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -65,7 +65,7 @@ struct Shared {
     /// Notes opened since the vault opened. The pass leaves them where they are, because
     /// moving a note out from under the editor would fail its next save; the next open files
     /// them instead.
-    opened: Mutex<HashSet<PathBuf>>,
+    opened: Mutex<BTreeSet<NoteKey>>,
     cancelled: AtomicBool,
 }
 
@@ -202,7 +202,7 @@ impl CatchUp {
         // The pass moves nothing that is really outside the vault.
         if let Ok(inside) = real.strip_prefix(real_root) {
             let listed = root.join(inside);
-            lock(&self.shared.opened).insert(listed.clone());
+            lock(&self.shared.opened).insert(NoteKey::new(&listed));
             lock(&self.shared.unread).remove(&listed);
         }
         Ok(())
@@ -237,23 +237,58 @@ impl CatchUp {
     }
 }
 
-/// Whether two paths name one note, also when it was renamed only in case while the pass runs.
-/// Windows compares them itself, as Rust folds the case of some letters differently.
-#[cfg(windows)]
-fn same_note(one: &Path, other: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
-    let wide = |path: &Path| -> Vec<u16> {
-        let path: PathBuf = path.components().collect();
-        path.as_os_str().encode_wide().collect()
-    };
-    unsafe { CompareStringOrdinal(&wide(one), &wide(other), true) == CSTR_EQUAL }
-}
+/// The path of a note, equal to that of the same note renamed only in case while the pass runs.
+#[cfg(not(windows))]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct NoteKey(PathBuf);
 
 #[cfg(not(windows))]
-fn same_note(one: &Path, other: &Path) -> bool {
-    one == other
+impl NoteKey {
+    fn new(path: &Path) -> Self {
+        Self(path.to_path_buf())
+    }
 }
+
+/// The path of a note, equal to that of the same note renamed only in case while the pass runs.
+/// Windows compares them itself, as Rust folds the case of some letters differently.
+#[cfg(windows)]
+struct NoteKey(Vec<u16>);
+
+#[cfg(windows)]
+impl NoteKey {
+    fn new(path: &Path) -> Self {
+        use std::os::windows::ffi::OsStrExt;
+        let path: PathBuf = path.components().collect();
+        Self(path.as_os_str().encode_wide().collect())
+    }
+}
+
+#[cfg(windows)]
+impl Ord for NoteKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+        // 1, 2 and 3 are less, equal and greater.
+        let order = unsafe { CompareStringOrdinal(&self.0, &other.0, true) };
+        order.0.cmp(&CSTR_EQUAL.0)
+    }
+}
+
+#[cfg(windows)]
+impl PartialOrd for NoteKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[cfg(windows)]
+impl PartialEq for NoteKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+#[cfg(windows)]
+impl Eq for NoteKey {}
 
 /// Waits for a pass to end without holding on to it.
 pub struct Waiter {
@@ -508,7 +543,7 @@ impl Pass {
         if self.cancelled() {
             return Err(Cancelled);
         }
-        let outcome = if opened.iter().any(|note| same_note(note, Path::new(path))) {
+        let outcome = if opened.contains(&NoteKey::new(Path::new(path))) {
             Ok(())
         } else {
             para::refile_note(&self.vault_path, Path::new(path))
