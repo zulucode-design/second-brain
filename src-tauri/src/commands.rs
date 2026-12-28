@@ -1,19 +1,18 @@
 use crate::asset_scope;
 use crate::bulk_mutation::BulkMutationTerminal;
 use crate::hotkey;
+use crate::search::catch_up::{self, Backlog, CatchUp, Waiter};
 use crate::search::SearchIndex;
 use crate::state::AppState;
 use crate::types::*;
 use crate::vault::{operations, repair, watcher};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tauri_plugin_fs::FsExt;
 
-fn publish_repair_status(
-    state: &State<'_, AppState>,
-    status: repair::RepairStatus,
-) -> Result<(), String> {
+fn publish_repair_status(state: &AppState, status: repair::RepairStatus) -> Result<(), String> {
     *state
         .repair_status
         .lock()
@@ -30,9 +29,17 @@ fn publish_repair_status(
 }
 
 fn record_repair_issue(
-    state: &State<'_, AppState>,
+    state: &AppState,
     vault_path: &str,
     issue: repair::RepairIssue,
+) -> Result<(), String> {
+    update_repair_status(state, vault_path, |status| status.record(issue))
+}
+
+fn update_repair_status(
+    state: &AppState,
+    vault_path: &str,
+    update: impl FnOnce(&mut repair::RepairStatus),
 ) -> Result<(), String> {
     let mut status = repair::load(vault_path).unwrap_or_else(|error| {
         let mut status = state
@@ -43,7 +50,7 @@ fn record_repair_issue(
         status.record(repair::unreadable_ledger_issue(vault_path, &error));
         status
     });
-    status.record(issue);
+    update(&mut status);
     if let Err(error) = repair::save(vault_path, &status) {
         status.record(repair::RepairIssue {
             key: "reconciliation:ledger-write".to_string(),
@@ -56,6 +63,165 @@ fn record_repair_issue(
         log::error!("Could not persist vault repair status: {error}");
     }
     publish_repair_status(state, status)
+}
+
+/// Record how bringing the whole search index up to date went, given the notes it left out.
+/// `paths` names what a failure concerns.
+fn settle_search(
+    status: &mut repair::RepairStatus,
+    paths: Vec<String>,
+    outcome: Result<Vec<String>, String>,
+    failure: &str,
+) {
+    let (message, paths) = match outcome {
+        Ok(left_out) if left_out.is_empty() => {
+            status.clear_stage(repair::RepairStage::Search);
+            return;
+        }
+        Ok(mut left_out) => {
+            let message = format!(
+                "Notes or folders that could not be read and are missing or out of date in search: {}",
+                left_out.len()
+            );
+            left_out.sort();
+            left_out.truncate(20);
+            (message, left_out)
+        }
+        Err(error) => (format!("{failure}: {error}"), paths),
+    };
+    status.record(repair::RepairIssue {
+        key: "search:index".to_string(),
+        stage: repair::RepairStage::Search,
+        message,
+        paths,
+    });
+}
+
+/// [`settle_search`] in the published status.
+pub(crate) fn publish_search_outcome(
+    state: &AppState,
+    vault_path: &str,
+    paths: Vec<String>,
+    outcome: Result<Vec<String>, String>,
+    failure: &str,
+) -> Result<(), String> {
+    update_repair_status(state, vault_path, |status| {
+        settle_search(status, paths, outcome, failure)
+    })
+}
+
+/// Publish what the background pass over a vault's new notes found: the same issues opening
+/// the vault records for notes it reads itself.
+pub(crate) fn record_catch_up_outcome(
+    state: &State<'_, AppState>,
+    vault_path: &str,
+    outcome: Result<Vec<String>, String>,
+    filing_issues: Vec<repair::RepairIssue>,
+) {
+    let result = update_repair_status(state, vault_path, |status| {
+        settle_search(
+            status,
+            vec![vault_path.to_string()],
+            outcome,
+            "Indexing the vault's new notes failed",
+        );
+        for issue in filing_issues {
+            status.record(issue);
+        }
+    });
+    if let Err(error) = result {
+        log::error!("Could not publish the repair status: {error}");
+    }
+}
+
+fn catch_up_waiter(state: &AppState) -> Result<Option<Waiter>, String> {
+    let pass = state.catch_up.lock().map_err(|error| error.to_string())?;
+    Ok(pass.as_ref().map(CatchUp::waiter))
+}
+
+/// Resolves once search covers the whole open vault, or fails if the vault was switched first.
+/// For work that reads every note, which would hold the note lock through a cold read of the
+/// same files the pass is already reading.
+async fn vault_caught_up(state: &AppState) -> Result<(), String> {
+    match catch_up_waiter(state)? {
+        Some(waiter) => waiter.wait().await,
+        None => Ok(()),
+    }
+}
+
+/// [`vault_caught_up`] for a background thread, before it backs up the vault or imports to it.
+fn wait_until_caught_up(state: &AppState) -> Result<(), String> {
+    catch_up_waiter(state)?.map_or(Ok(()), |waiter| waiter.wait_blocking())
+}
+
+/// Whether the background pass is still reading the vault's new notes.
+pub(crate) fn catching_up(state: &AppState) -> bool {
+    state
+        .catch_up
+        .lock()
+        .is_ok_and(|pass| pass.as_ref().is_some_and(|pass| pass.progress().is_some()))
+}
+
+/// For work that is refused rather than left waiting for the pass: a change to where notes are
+/// stored, as the window locks the open note until it ends, sync, and the Notion push.
+///
+/// Ask with the note lock held, or after reading which vault is open: an opening vault holds
+/// that lock and installs its pass together with its name, so an earlier answer can be about
+/// the vault before it.
+pub(crate) fn refuse_while_catching_up(state: &AppState) -> Result<(), String> {
+    if catching_up(state) {
+        return Err(
+            "Your new notes are still being read. Try again when that is done.".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// [`refuse_while_catching_up`] for work bound to a vault that was read before the note lock was
+/// taken: another vault may have opened since, and the indexes and sync belong to that one now.
+/// The caller holds the note lock.
+pub(crate) fn refuse_unless_open_and_caught_up(
+    state: &AppState,
+    vault: &Path,
+) -> Result<(), String> {
+    let config = state.config.lock().map_err(|error| error.to_string())?;
+    if config.active_vault.as_deref().map(Path::new) != Some(vault) {
+        return Err("Another vault was opened before this could start".to_string());
+    }
+    drop(config);
+    refuse_while_catching_up(state)
+}
+
+/// Let the background pass finish the note it is moving and move no other. Quitting in the
+/// middle of a move would leave the note in both places.
+pub(crate) fn end_catch_up_moves(state: &AppState) {
+    if let Ok(Some(pass)) = state.catch_up.lock().as_deref() {
+        pass.end_moves();
+    }
+}
+
+/// New or changed notes the background pass has not read yet.
+fn unread_notes(state: &State<'_, AppState>) -> Result<HashSet<PathBuf>, String> {
+    Ok(state
+        .catch_up
+        .lock()
+        .map_err(|error| error.to_string())?
+        .as_ref()
+        .map(CatchUp::unread)
+        .unwrap_or_default())
+}
+
+/// How far reading the vault's new notes is, or `None` when search covers every note.
+#[tauri::command]
+pub fn get_catch_up_progress(
+    state: State<'_, AppState>,
+) -> Result<Option<catch_up::Progress>, String> {
+    Ok(state
+        .catch_up
+        .lock()
+        .map_err(|error| error.to_string())?
+        .as_ref()
+        .and_then(CatchUp::progress))
 }
 
 fn record_transaction_repair_if_needed(
@@ -85,9 +251,8 @@ fn record_transaction_repair_if_needed(
 /// is recoverable by rebuilding, so only a failed *rebuild* is worth telling the user
 /// about. `attempt` names the operation that failed, for the repair message.
 ///
-/// Shared with the external-change indexer, which runs on its own thread and holds its own
-/// handle to the index rather than reading it back out of `AppState`.
-pub(crate) fn rebuild_after_failed_index_update(
+/// The caller holds the note lock.
+fn rebuild_after_failed_index_update(
     state: &State<'_, AppState>,
     vault_path: &str,
     search: &SearchIndex,
@@ -95,21 +260,25 @@ pub(crate) fn rebuild_after_failed_index_update(
     incremental_error: &str,
     paths: Vec<String>,
 ) -> Result<(), String> {
-    let Err(rebuild_error) = search.rebuild(vault_path) else {
+    let failure = format!("{attempt} failed ({incremental_error}); full rebuild also failed");
+    rebuild_or_compare_again(state, vault_path, search, paths, &failure)
+}
+
+/// Rebuild the index with the note lock held, unless the background pass is running: that
+/// compares the whole vault again before it ends, without keeping a save waiting.
+fn rebuild_or_compare_again(
+    state: &State<'_, AppState>,
+    vault_path: &str,
+    search: &SearchIndex,
+    paths: Vec<String>,
+    failure: &str,
+) -> Result<(), String> {
+    if catching_up(state) {
+        search.compare_again();
         return Ok(());
-    };
-    record_repair_issue(
-        state,
-        vault_path,
-        repair::RepairIssue {
-            key: "search:index".to_string(),
-            stage: repair::RepairStage::Search,
-            message: format!(
-                "{attempt} failed ({incremental_error}); full rebuild also failed: {rebuild_error}"
-            ),
-            paths,
-        },
-    )
+    }
+    let outcome = search.rebuild(vault_path);
+    publish_search_outcome(state, vault_path, paths, outcome, failure)
 }
 
 fn record_projection_warning(
@@ -275,21 +444,16 @@ fn rebuild_search_now(
         .lock()
         .ok()
         .and_then(|guard| guard.clone());
-    if let Some(search) = search {
-        if let Err(error) = search.rebuild(vault_path) {
-            record_repair_issue(
-                state,
-                vault_path,
-                repair::RepairIssue {
-                    key: "search:index".to_string(),
-                    stage: repair::RepairStage::Search,
-                    message: format!("Full search rebuild failed: {error}"),
-                    paths,
-                },
-            )?;
-        }
-    }
-    Ok(())
+    let Some(search) = search else {
+        return Ok(());
+    };
+    rebuild_or_compare_again(
+        state,
+        vault_path,
+        &search,
+        paths,
+        "Full search rebuild failed",
+    )
 }
 
 // ── Vault Management ──
@@ -398,6 +562,11 @@ fn open_vault_path(
         });
     }
 
+    let search = std::sync::Arc::new(SearchIndex::new(&path)?);
+    // A vault that gained many notes since it was last open reads them in the background,
+    // because reading them here kept a vault with 10,000 new notes closed for over 20 seconds.
+    let backlog = Backlog::of(&search, &path);
+
     // Put any note an external program misplaced back under its own category before the
     // search index is built, so the index never records a note at a path it is about to
     // move away from.
@@ -406,7 +575,8 @@ fn open_vault_path(
             "Skipped category reconciliation because an interrupted notebook move needs repair"
         );
     } else {
-        match operations::reconcile_categories(&path) {
+        let deferred = backlog.as_ref().map(Backlog::paths).unwrap_or_default();
+        match crate::vault::para::reconcile_vault_except(&path, &deferred) {
             Ok(report) => {
                 if report.relocated > 0 {
                     log::info!("Moved {} notes back under their category", report.relocated);
@@ -449,7 +619,6 @@ fn open_vault_path(
             config.ollama_api_key.clone(),
         )
     };
-    let search = std::sync::Arc::new(SearchIndex::new(&path)?);
     let semantic = std::sync::Arc::new(crate::semantic_search::SemanticIndex::open(
         Path::new(&path),
         &ollama_url,
@@ -457,16 +626,17 @@ fn open_vault_path(
     )?);
     // Reconcile rather than rebuild: on an ordinary open almost nothing changed, and
     // reconcile touches only what did. It falls back to a full rebuild internally if
-    // reconciliation itself fails, so this is never worse than what ran here before.
-    if let Err(error) = search.reconcile(&path) {
-        repair_status.record(repair::RepairIssue {
-            key: "search:index".to_string(),
-            stage: repair::RepairStage::Search,
-            message: format!("Search index update while opening the vault failed: {error}"),
-            paths: vec![path.clone()],
-        });
+    // reconciliation itself fails, so this is never worse than what ran here before. With a
+    // backlog the background pass does it, and settles the search issue when it ends.
+    if backlog.is_some() {
+        log::info!("Reading the vault's new notes in the background");
     } else {
-        repair_status.clear_stage(repair::RepairStage::Search);
+        settle_search(
+            &mut repair_status,
+            vec![path.clone()],
+            search.reconcile(&path),
+            "Search index update while opening the vault failed",
+        );
     }
 
     repair::save(&path, &repair_status)?;
@@ -506,7 +676,7 @@ fn open_vault_path(
     // Compatibility projection for existing callers; the in-vault file is authoritative.
     next.max_versions_per_note = shared_settings.max_versions_per_note;
     save_app_config(&next)?;
-    *search_slot = Some(search);
+    *search_slot = Some(search.clone());
     // Before the worker starts, so the first pass that embeds notes and gets the queue through
     // reruns this vault's failed similarity checks (#216). Read under the list's lock, after
     // every step that can fail, so no check kept meanwhile is missed and a vault that fails to
@@ -518,20 +688,43 @@ fn open_vault_path(
     crate::semantic_search::SemanticIndex::replace_in(&mut semantic_slot, semantic.clone());
     *watcher_slot = Some(new_watcher);
     *config = next;
-    // The lock has to be gone before the hotkey is claimed: registration reads this same
-    // config to find the trigger, and would deadlock against the guard still held here.
-    drop(config);
 
     let semantic_vault = path.clone();
-    std::thread::spawn(move || {
-        // ponytail: a fixed head start for startup, not a signal. It rereads every note, and
-        // run alongside the note list's first scan it cost Windows startup about 0.4 s
-        // (#128). Replace with a frontend-ready trigger if the delay proves wrong.
-        std::thread::sleep(SEMANTIC_RECONCILE_DELAY);
+    // ponytail: a fixed head start for startup, not a signal. It rereads every note, and
+    // run alongside the note list's first scan it cost Windows startup about 0.4 s
+    // (#128). Replace with a frontend-ready trigger if the delay proves wrong.
+    let semantic_start = std::time::Instant::now() + SEMANTIC_RECONCILE_DELAY;
+    let reconcile_semantic = move || {
+        std::thread::sleep(semantic_start.saturating_duration_since(std::time::Instant::now()));
         if let Err(error) = semantic.reconcile_from_notes(Path::new(&semantic_vault)) {
             log::error!("Could not reconcile the semantic index: {error}");
         }
-    });
+    };
+    let catch_up = match backlog {
+        Some(backlog) => Some(CatchUp::start(
+            app.clone(),
+            path.clone(),
+            search,
+            backlog,
+            !directory_recovery_blocked,
+            reconcile_semantic,
+        )),
+        None => {
+            std::thread::spawn(reconcile_semantic);
+            None
+        }
+    };
+    let previous = std::mem::replace(
+        &mut *state.catch_up.lock().map_err(|e| e.to_string())?,
+        catch_up,
+    );
+    // Held until the pass is installed, so nobody finds this vault open with the last one's
+    // pass. The lock has to be gone before the hotkey is claimed: registration reads this same
+    // config to find the trigger, and would deadlock against the guard still held here.
+    drop(config);
+    if let Some(previous) = previous {
+        previous.stop();
+    }
 
     register_hotkey_now_a_vault_exists(&app);
     crate::sync_sidecar::activate_vault(app.clone(), PathBuf::from(&path));
@@ -825,6 +1018,7 @@ pub fn rename_notebook(
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
+    refuse_while_catching_up(&state)?;
     let config = state.config.lock().map_err(|error| error.to_string())?;
     let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
     let active_note = match active_note_path.as_ref() {
@@ -865,6 +1059,7 @@ pub fn move_notebook(
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
+    refuse_while_catching_up(&state)?;
     let vault_path = {
         let config = state.config.lock().map_err(|e| e.to_string())?;
         config
@@ -923,6 +1118,7 @@ pub fn delete_notebook(state: State<'_, AppState>, path: String) -> Result<(), S
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
+    refuse_while_catching_up(&state)?;
     let _notion_deletions = state.notion_deletions.try_lock().map_err(|_| {
         "Notion is processing deletions; try the notebook deletion again in a moment".to_string()
     })?;
@@ -952,12 +1148,20 @@ pub fn get_notes(
     notebook_path: Option<String>,
 ) -> Result<Vec<NoteEntry>, String> {
     let vault_path = &active_vault(&state)?;
-    operations::scan_notes(vault_path, notebook_path.as_deref())
+    operations::scan_notes(vault_path, notebook_path.as_deref(), &unread_notes(&state)?)
 }
 
 #[tauri::command(async)]
 pub fn read_note(state: State<'_, AppState>, path: String) -> Result<NoteContent, String> {
     let vault_path = &active_vault(&state)?;
+    if let Some(catch_up) = state
+        .catch_up
+        .lock()
+        .map_err(|error| error.to_string())?
+        .as_ref()
+    {
+        catch_up.note_opened(Path::new(&path))?;
+    }
     operations::read_note(vault_path, &path)
 }
 
@@ -1585,6 +1789,7 @@ pub fn rename_note(
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
+    refuse_while_catching_up(&state)?;
     let config = state.config.lock().map_err(|e| e.to_string())?;
     let vault_path = config
         .active_vault
@@ -1685,6 +1890,7 @@ pub fn move_note(
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
+    refuse_while_catching_up(&state)?;
     let config = state.config.lock().map_err(|e| e.to_string())?;
     let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
 
@@ -1717,7 +1923,7 @@ pub fn move_note(
 #[tauri::command(async)]
 pub fn get_all_tags(state: State<'_, AppState>) -> Result<Vec<(String, usize)>, String> {
     let vault_path = &active_vault(&state)?;
-    operations::get_all_tags(vault_path)
+    operations::get_all_tags(vault_path, &unread_notes(&state)?)
 }
 
 // ── Wiki-links ──
@@ -2414,14 +2620,27 @@ pub async fn rebuild_semantic_index(state: State<'_, AppState>) -> Result<(), St
 }
 
 #[tauri::command]
-pub fn reindex(state: State<'_, AppState>) -> Result<(), String> {
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
-    let search_guard = state.search_index.lock().map_err(|e| e.to_string())?;
-    let search = search_guard
-        .as_ref()
+pub async fn reindex(state: State<'_, AppState>) -> Result<(), String> {
+    vault_caught_up(&state).await?;
+    // As the other rebuilds do, so the vault cannot be switched away and back while this one
+    // still holds its index.
+    let _mutation = state
+        .note_mutation
+        .lock()
+        .map_err(|error| error.to_string())?;
+    refuse_while_catching_up(&state)?;
+    let vault_path = active_vault(&state)?;
+    let search = state
+        .search_index
+        .lock()
+        .map_err(|error| error.to_string())?
+        .clone()
         .ok_or("Search index not initialized")?;
-    search.rebuild(vault_path)
+    let outcome = search.rebuild(&vault_path);
+    let failed = outcome.as_ref().err().cloned();
+    let paths = vec![vault_path.clone()];
+    publish_search_outcome(&state, &vault_path, paths, outcome, "Search rebuild failed")?;
+    failed.map_or(Ok(()), Err)
 }
 
 #[tauri::command]
@@ -2457,11 +2676,13 @@ pub fn dismiss_restore_notice(
 }
 
 #[tauri::command]
-pub fn retry_repairs(state: State<'_, AppState>) -> Result<repair::RepairStatus, String> {
+pub async fn retry_repairs(state: State<'_, AppState>) -> Result<repair::RepairStatus, String> {
+    vault_caught_up(&state).await?;
     let _mutation = state
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
+    refuse_while_catching_up(&state)?;
     let vault_path = state
         .config
         .lock()
@@ -2478,9 +2699,12 @@ pub fn retry_repairs(state: State<'_, AppState>) -> Result<repair::RepairStatus,
             .map_err(|error| error.to_string())?
             .clone()
             .ok_or("Search index not initialized")?;
-        if search.rebuild(&vault_path).is_ok() {
-            status.clear_stage(repair::RepairStage::Search);
-        }
+        settle_search(
+            &mut status,
+            vec![vault_path.clone()],
+            search.rebuild(&vault_path),
+            "Search rebuild failed",
+        );
     }
 
     status.clear_stage(repair::RepairStage::Reconciliation);
@@ -2512,16 +2736,12 @@ pub fn retry_repairs(state: State<'_, AppState>) -> Result<repair::RepairStatus,
             .map_err(|error| error.to_string())?
             .clone()
             .ok_or("Search index not initialized")?;
-        if let Err(error) = search.rebuild(&vault_path) {
-            status.record(repair::RepairIssue {
-                key: "search:index".to_string(),
-                stage: repair::RepairStage::Search,
-                message: format!("Search rebuild after reconciliation failed: {error}"),
-                paths: vec![vault_path.clone()],
-            });
-        } else {
-            status.clear_stage(repair::RepairStage::Search);
-        }
+        settle_search(
+            &mut status,
+            vec![vault_path.clone()],
+            search.rebuild(&vault_path),
+            "Search rebuild after reconciliation failed",
+        );
     }
 
     repair::save(&vault_path, &status)?;
@@ -2583,6 +2803,7 @@ pub fn restore_notebook(state: State<'_, AppState>, trash_path: String) -> Resul
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
+    refuse_while_catching_up(&state)?;
     let _notion_deletions = state.notion_deletions.try_lock().map_err(|_| {
         "Notion is processing deletions; try restoring the notebook again in a moment".to_string()
     })?;
@@ -3007,6 +3228,9 @@ fn do_import_obsidian(
     vault_path: &str,
 ) -> (Option<ImportResult>, BulkMutationTerminal) {
     let state = app.state::<AppState>();
+    if let Err(error) = wait_until_caught_up(&state) {
+        return (None, BulkMutationTerminal::failure(error));
+    }
     let _lease = match state
         .bulk_mutation
         .acquire(&state.note_mutation, &state.vault_activity)
@@ -3015,6 +3239,9 @@ fn do_import_obsidian(
         // Refused before the vault was touched: nothing changed.
         Err(error) => return (None, BulkMutationTerminal::failure(error)),
     };
+    if let Err(error) = refuse_unless_open_and_caught_up(&state, Path::new(vault_path)) {
+        return (None, BulkMutationTerminal::failure(error));
+    }
     let result = match crate::vault::import::import(vault_path) {
         Ok(result) => result,
         // `import` only fails outright before it writes anything; everything that can fail
@@ -3168,6 +3395,51 @@ mod import_outcome_tests {
 }
 
 #[cfg(test)]
+mod catch_up_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_pass_leaves_a_search_issue_that_a_finished_one_clears() {
+        let vault = std::env::temp_dir().join(format!("sb-catch-up-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(vault.join(".helixnotes")).unwrap();
+        let path = vault.to_str().unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(AppState::new(AppConfig::default()));
+        let state = app.state::<AppState>();
+        let filing = repair::RepairIssue {
+            key: "reconciliation:Areas/a.md".to_string(),
+            stage: repair::RepairStage::Reconciliation,
+            message: "denied".to_string(),
+            paths: vec!["Areas/a.md".to_string()],
+        };
+
+        record_catch_up_outcome(&state, path, Err("disk full".to_string()), Vec::new());
+        assert!(repair::load(path)
+            .unwrap()
+            .has_stage(repair::RepairStage::Search));
+
+        let left_out = vec![vault
+            .join("Areas")
+            .join("a.md")
+            .to_str()
+            .unwrap()
+            .to_string()];
+        record_catch_up_outcome(&state, path, Ok(left_out.clone()), Vec::new());
+        let saved = repair::load(path).unwrap();
+        assert_eq!(saved.issues.len(), 1);
+        assert_eq!(saved.issues[0].paths, left_out);
+
+        record_catch_up_outcome(&state, path, Ok(Vec::new()), vec![filing]);
+        let saved = repair::load(path).unwrap();
+        assert!(!saved.has_stage(repair::RepairStage::Search));
+        assert!(saved.has_stage(repair::RepairStage::Reconciliation));
+        let shown = state.repair_status.lock().unwrap().issues.len();
+        assert_eq!(shown, 1);
+        std::fs::remove_dir_all(&vault).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod restore_outcome_tests {
     use super::restore_and_reconcile;
     use crate::backup::RestoreError;
@@ -3184,7 +3456,10 @@ mod restore_outcome_tests {
         if !reconciles {
             std::fs::write(vault.join(".helixnotes").join("settings.json"), "damaged").unwrap();
         }
-        let state = AppState::new(AppConfig::default());
+        let state = AppState::new(AppConfig {
+            active_vault: Some(vault.to_str().unwrap().to_string()),
+            ..Default::default()
+        });
         let terminal = restore_and_reconcile(&state, vault.to_str().unwrap(), || restored);
         std::fs::remove_dir_all(&vault).unwrap();
         terminal
@@ -3237,6 +3512,22 @@ mod restore_outcome_tests {
     }
 
     #[test]
+    fn a_restore_into_a_vault_that_is_no_longer_open_never_runs() {
+        let state = AppState::new(AppConfig {
+            active_vault: Some("the vault opened since".to_string()),
+            ..Default::default()
+        });
+        let terminal = restore_and_reconcile(&state, "the vault before", || {
+            panic!("the restore ran in a vault that is not open")
+        });
+        assert_eq!(terminal.outcome, BulkMutationOutcome::Failure);
+        assert_eq!(
+            terminal.error.as_deref(),
+            Some("Another vault was opened before this could start")
+        );
+    }
+
+    #[test]
     fn a_restore_refused_the_lease_never_runs() {
         let state = AppState::new(AppConfig::default());
         let _held = state
@@ -3269,6 +3560,10 @@ pub(crate) fn restore_and_reconcile(
         Ok(lease) => lease,
         Err(error) => return BulkMutationTerminal::failure(error),
     };
+    // Not left waiting: what the user writes meanwhile would be replaced.
+    if let Err(error) = refuse_unless_open_and_caught_up(state, Path::new(vault_path)) {
+        return BulkMutationTerminal::failure(error);
+    }
     let restored = restore();
     let reconciliation = reconcile_bulk_projections(state, vault_path);
     match (restored, reconciliation) {
@@ -3330,7 +3625,18 @@ fn reconcile_settings_and_search(state: &AppState, vault_path: &str) -> Result<(
         .ok()
         .and_then(|guard| guard.clone())
     {
-        search.reconcile(vault_path)?;
+        let outcome = search.reconcile(vault_path);
+        let failed = outcome.as_ref().err().cloned();
+        publish_search_outcome(
+            state,
+            vault_path,
+            vec![vault_path.to_string()],
+            outcome,
+            "Search index update failed",
+        )?;
+        if let Some(error) = failed {
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -3398,13 +3704,14 @@ fn scan_orphaned_attachments(vault: &str) -> Result<Vec<(String, u64)>, String> 
 }
 
 #[tauri::command]
-pub fn find_orphaned_attachments(
+pub async fn find_orphaned_attachments(
     state: State<'_, AppState>,
 ) -> Result<Vec<OrphanAttachment>, String> {
     let vault = {
         let config = state.config.lock().map_err(|e| e.to_string())?;
         config.active_vault.clone().ok_or("No active vault")?
     };
+    vault_caught_up(&state).await?;
     let orphans = scan_orphaned_attachments(&vault)?;
     Ok(orphans
         .into_iter()
@@ -3750,7 +4057,10 @@ pub fn create_backup(app: AppHandle) -> Result<(), String> {
 
     std::thread::spawn(move || {
         use tauri::Emitter;
-        match crate::backup::create_backup(&vault_path, &backup_dir, include_attachments) {
+        let backup = wait_until_caught_up(&app.state::<AppState>()).and_then(|()| {
+            crate::backup::create_backup(&vault_path, &backup_dir, include_attachments)
+        });
+        match backup {
             Ok(entry) => {
                 // Update last backup time
                 let state = app.state::<AppState>();

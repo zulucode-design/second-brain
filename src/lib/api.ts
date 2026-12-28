@@ -30,6 +30,7 @@ import type {
   RelocationOutcome,
   SyncStatus,
   SyncConflict,
+  CatchUpProgress,
 } from "./types";
 
 export async function openVault(path: string): Promise<void> {
@@ -318,6 +319,11 @@ export async function getSemanticStatus(): Promise<SemanticStatus> {
 
 export async function rebuildSemanticIndex(): Promise<void> {
   return invoke("rebuild_semantic_index");
+}
+
+/** `null` once search and the note list cover every note in the vault. */
+export async function getCatchUpProgress(): Promise<CatchUpProgress | null> {
+  return invoke("get_catch_up_progress");
 }
 
 export async function reindex(): Promise<void> {

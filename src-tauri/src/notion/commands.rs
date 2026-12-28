@@ -390,6 +390,13 @@ pub fn notion_publish_now(app: AppHandle) -> Result<(), String> {
         }
     };
 
+    // The background pass still moves notes, and a note read mid-move looks deleted. The poll
+    // timer tries again.
+    if let Err(error) = crate::commands::refuse_while_catching_up(&state) {
+        state.notion_publishing.store(false, Ordering::SeqCst);
+        return Err(error);
+    }
+
     // Connected but not set up: every note would be read only to be skipped for want of a
     // database, every five minutes, and the panel would report it as a run. Refusing is
     // both cheaper and more honest about what state the machine is in.

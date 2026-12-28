@@ -3,6 +3,7 @@ import { compareNaturalNames } from "$lib/utils/natural-sort";
 import type {
   AiStatus,
   AppConfig,
+  CatchUpProgress,
   HotkeyStatus,
   CustomTheme,
   NoteEntry,
@@ -64,6 +65,12 @@ export const aiUsable = derived(
  * user has to do, so it is surfaced rather than hidden behind a setting.
  */
 export const unfiledNotes = writable<NoteEntry[]>([]);
+
+/**
+ * How far reading the vault's new notes is, or `null` when there are none left. Until then
+ * keyword search and the note list are incomplete, and both say so.
+ */
+export const catchUp = writable<CatchUpProgress | null>(null);
 
 // UI state
 export const viewMode = writable<ViewMode>("all");

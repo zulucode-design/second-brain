@@ -16,6 +16,8 @@ pub struct AiHealthState {
 pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub search_index: Mutex<Option<Arc<SearchIndex>>>,
+    /// The background pass reading the open vault's new notes, once it has started one.
+    pub catch_up: Mutex<Option<crate::search::catch_up::CatchUp>>,
     pub semantic_index: Mutex<Option<Arc<SemanticIndex>>>,
     pub watcher: Mutex<Option<VaultWatcher>>,
     pub vault_transition: tokio::sync::Mutex<()>,
@@ -66,6 +68,7 @@ impl AppState {
             config: Mutex::new(config),
             hotkey_status: Mutex::new(crate::hotkey::HotkeyStatus::unknown()),
             search_index: Mutex::new(None),
+            catch_up: Mutex::new(None),
             semantic_index: Mutex::new(None),
             watcher: Mutex::new(None),
             own_writes: Default::default(),

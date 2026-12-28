@@ -186,6 +186,36 @@ somewhere that contradicts it — **the file moves to match the note**. The note
 rewritten to match the folder. Reconciliation runs when a vault opens, so no other program
 can leave a note stored somewhere its category does not allow.
 
+Reconciliation has to read each note. When a vault opens with more than 200 notes that are
+new or changed since it was last open, the window does not wait for them: they are read in
+the background, because an antivirus that checks each new file makes 10,000 of them take over
+20 seconds.
+Until they are read:
+
+- The note list shows them by file name and file date, without tags, pins, or preview, and
+  says how many are read. Search says that its results may be incomplete, and keyword
+  search runs again when the last note is read. The Tags list counts only notes that are
+  read.
+- A misplaced note moves to its category's folder when it is read. A note the user has opened
+  meanwhile stays where it is until the vault opens again, so it never moves under the editor.
+  So does a note another program adds or renames after the vault opened, or gives another
+  category after the app has read it.
+- Changes other programs make are shown when the last note is read, not one by one. So are
+  the moves of misplaced notes: the list can still show a note at its old place. Selecting or
+  changing such a note fails, refreshes the list, and says that the note may have moved.
+- Pinning a note that is not read yet, renaming or moving notes and notebooks, deleting or
+  restoring a notebook, resolving a sync conflict, restoring a backup, sync, and the Notion
+  push are refused, with a message that says why. Scheduled sync and the scheduled push
+  skip to their next turn. Backup, import, retrying repairs, rebuilding keyword search, and
+  the search for unused attachments wait. Writing, creating, and deleting notes works as
+  always.
+
+A note that cannot be read is tried again a few times, then named in the repair banner as
+missing from search. So is a folder that cannot be listed. A vault with such a folder has
+its search index built anew at each open, before the window shows the notes.
+
+Closing the app meanwhile loses nothing: the next open continues with the notes not yet read.
+
 Moving a note between categories *inside the app* is the opposite case: that is the user
 saying what the note now is, so the note's category is updated and the file follows.
 
@@ -559,6 +589,7 @@ A note arriving from the other machine is, to this app, an external filesystem c
 vault watcher drives search-index updates for such changes, through the same path the app's
 own writes use — otherwise a synced-in note would appear in the tree but be invisible to
 search. This also covers editing a note in another editor or restoring one by hand.
+Changes made while the app was closed are found when the vault opens (§4).
 
 Sync introduces a state the app has not had before: a file that is **correctly absent and
 will arrive later**. This is never presented as broken or missing.

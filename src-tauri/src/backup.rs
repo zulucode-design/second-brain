@@ -104,13 +104,20 @@ fn create_backup_of_kind(
         fs::create_dir_all(backup_dir).map_err(|e| e.to_string())?;
     }
 
-    let now = Utc::now();
-    let timestamp = now.format("%Y-%m-%dT%H-%M-%S").to_string();
-    let filename = format!("{}-{timestamp}.zip", kind.prefix());
-    let backup_path = backup_dir.join(&filename);
-
-    let file = fs::File::create(&backup_path)
-        .map_err(|e| format!("Failed to create backup file: {}", e))?;
+    let (now, filename, backup_path, file) = loop {
+        let now = Utc::now();
+        let timestamp = now.format("%Y-%m-%dT%H-%M-%S").to_string();
+        let filename = format!("{}-{timestamp}.zip", kind.prefix());
+        let backup_path = backup_dir.join(&filename);
+        match fs::File::create_new(&backup_path) {
+            Ok(file) => break (now, filename, backup_path, file),
+            // Names count in seconds, so another backup has this one. Never write over it.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(error) => return Err(format!("Failed to create backup file: {error}")),
+        }
+    };
     let mut zip = zip::ZipWriter::new(file);
     // zip 2 marked every entry as made on Unix; zip 9 marks them DOS on Windows unless told.
     // Unix keeps new backups exactly as earlier releases wrote them.
@@ -1156,6 +1163,33 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn backups_started_together_leave_whole_archives() {
+        let (root, vault, backups, _) = restore_fixture("backups-together");
+        for name in 0..50 {
+            let noise: Vec<u8> = (0..500).flat_map(|_| *Uuid::new_v4().as_bytes()).collect();
+            let folder = [".helixnotes/attachments", "Areas"][name % 2];
+            fs::write(vault.join(folder).join(format!("{name}.bin")), noise).unwrap();
+        }
+        let before = list_backups(&backups).unwrap().len();
+        std::thread::scope(|scope| {
+            for turn in 0..4 {
+                let (vault, backups) = (vault.to_str().unwrap(), &backups);
+                scope.spawn(move || create_backup(vault, backups, turn % 2 == 0).unwrap());
+            }
+        });
+        let made = list_backups(&backups).unwrap();
+        assert_eq!(made.len(), before + 4, "each backup keeps its own archive");
+        for backup in made {
+            let mut archive = ZipArchive::new(fs::File::open(&backup.path).unwrap()).unwrap();
+            for entry in 0..archive.len() {
+                let mut entry = archive.by_index(entry).unwrap();
+                std::io::copy(&mut entry, &mut std::io::sink()).unwrap();
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// A live vault and a backup that differ in notes, folders, and metadata, so a torn

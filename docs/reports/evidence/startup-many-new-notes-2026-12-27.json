@@ -1,0 +1,432 @@
+{
+ "base": "681da5d7c32bd29336b3ac80f5fe593b5eddbd1e",
+ "candidate": "10ea36cd6a658d02ac3a7e589b528fce70ca9170",
+ "sets": [
+  {
+   "launchesWithoutAStart": [],
+   "machine": "Windows",
+   "notes": 10000,
+   "state": "Newly copied notes, not indexed",
+   "main": {
+    "startupMs": [
+     24952,
+     24811,
+     24973,
+     24726,
+     24007
+    ],
+    "searchCompleteMs": [
+     23737,
+     23537,
+     23701,
+     23438,
+     22763
+    ]
+   },
+   "candidate": {
+    "startupMs": [
+     864,
+     811,
+     805,
+     832,
+     829
+    ],
+    "searchCompleteMs": [
+     23035,
+     21660,
+     21668,
+     21793,
+     21763
+    ]
+   }
+  },
+  {
+   "launchesWithoutAStart": [],
+   "machine": "Windows",
+   "notes": 30000,
+   "state": "Newly copied notes, not indexed",
+   "main": {
+    "startupMs": [
+     85679,
+     81992,
+     82012,
+     81793,
+     81980
+    ],
+    "searchCompleteMs": [
+     81979,
+     78362,
+     78387,
+     78383,
+     78391
+    ]
+   },
+   "candidate": {
+    "startupMs": [
+     1247,
+     1238,
+     1255,
+     1317,
+     1249
+    ],
+    "searchCompleteMs": [
+     73505,
+     73364,
+     72425,
+     72972,
+     73121
+    ]
+   }
+  },
+  {
+   "launchesWithoutAStart": [],
+   "machine": "Windows",
+   "notes": 10000,
+   "state": "Notes already read once, not indexed",
+   "main": {
+    "startupMs": [
+     4479,
+     4510,
+     4453,
+     4456,
+     4557
+    ],
+    "searchCompleteMs": [
+     3276,
+     3297,
+     3246,
+     3277,
+     3313
+    ]
+   },
+   "candidate": {
+    "startupMs": [
+     843,
+     824,
+     827,
+     826,
+     831
+    ],
+    "searchCompleteMs": [
+     2406,
+     2369,
+     2364,
+     2343,
+     2340
+    ]
+   }
+  },
+  {
+   "launchesWithoutAStart": [],
+   "machine": "Windows",
+   "notes": 30000,
+   "state": "Notes already read once, not indexed",
+   "main": {
+    "startupMs": [
+     12319,
+     12336,
+     12011,
+     12160,
+     12506
+    ],
+    "searchCompleteMs": [
+     8805,
+     8830,
+     8534,
+     8630,
+     8745
+    ]
+   },
+   "candidate": {
+    "startupMs": [
+     1165,
+     1217,
+     1178,
+     1220,
+     1213
+    ],
+    "searchCompleteMs": [
+     5705,
+     5748,
+     5876,
+     5838,
+     5709
+    ]
+   }
+  },
+  {
+   "launchesWithoutAStart": [],
+   "machine": "Windows",
+   "notes": 10000,
+   "state": "Already indexed",
+   "main": {
+    "startupMs": [
+     2622,
+     2640,
+     2606,
+     2715,
+     2705
+    ],
+    "searchCompleteMs": [
+     7,
+     6,
+     6,
+     6,
+     6
+    ]
+   },
+   "candidate": {
+    "startupMs": [
+     1336,
+     1325,
+     1365,
+     1348,
+     1337
+    ],
+    "searchCompleteMs": [
+     7,
+     9,
+     7,
+     7,
+     7
+    ]
+   }
+  },
+  {
+   "launchesWithoutAStart": [],
+   "machine": "Windows",
+   "notes": 30000,
+   "state": "Already indexed",
+   "main": {
+    "startupMs": [
+     6536,
+     6929,
+     6619,
+     6896,
+     6514
+    ],
+    "searchCompleteMs": [
+     7,
+     6,
+     5,
+     6,
+     6
+    ]
+   },
+   "candidate": {
+    "startupMs": [
+     2738,
+     2785,
+     2747,
+     2676,
+     2745
+    ],
+    "searchCompleteMs": [
+     8,
+     7,
+     7,
+     8,
+     7
+    ]
+   }
+  },
+  {
+   "launchesWithoutAStart": [],
+   "machine": "Fedora",
+   "notes": 10000,
+   "state": "Not indexed",
+   "main": {
+    "startupMs": [
+     1450,
+     1455,
+     1462,
+     1493,
+     1478
+    ],
+    "searchCompleteMs": [
+     815,
+     853,
+     854,
+     883,
+     846
+    ]
+   },
+   "candidate": {
+    "startupMs": [
+     1253,
+     1248,
+     1248,
+     1267,
+     1264
+    ],
+    "searchCompleteMs": [
+     741,
+     713,
+     709,
+     759,
+     711
+    ]
+   }
+  },
+  {
+   "launchesWithoutAStart": [],
+   "machine": "Fedora",
+   "notes": 30000,
+   "state": "Not indexed",
+   "main": {
+    "startupMs": [
+     2639,
+     2580,
+     2590,
+     2549,
+     2607
+    ],
+    "searchCompleteMs": [
+     1652,
+     1627,
+     1581,
+     1596,
+     1585
+    ]
+   },
+   "candidate": {
+    "startupMs": [
+     1766,
+     1745,
+     1726,
+     1710,
+     1725
+    ],
+    "searchCompleteMs": [
+     1465,
+     1422,
+     1425,
+     1401,
+     1439
+    ]
+   }
+  },
+  {
+   "launchesWithoutAStart": [],
+   "machine": "Fedora",
+   "notes": 10000,
+   "state": "Already indexed",
+   "main": {
+    "startupMs": [
+     1183,
+     1214,
+     1186,
+     1159,
+     1205,
+     1209,
+     1192
+    ],
+    "searchCompleteMs": [
+     2,
+     1,
+     1,
+     1,
+     2,
+     1,
+     1
+    ]
+   },
+   "candidate": {
+    "startupMs": [
+     1155,
+     1147,
+     1178,
+     1211,
+     1193,
+     1143,
+     1143
+    ],
+    "searchCompleteMs": [
+     1,
+     1,
+     1,
+     1,
+     1,
+     1,
+     1
+    ]
+   }
+  },
+  {
+   "launchesWithoutAStart": [],
+   "machine": "Fedora",
+   "notes": 30000,
+   "state": "Already indexed",
+   "main": {
+    "startupMs": [
+     1789,
+     1761,
+     1782,
+     1790,
+     1822,
+     1798,
+     1825
+    ],
+    "searchCompleteMs": [
+     1,
+     2,
+     1,
+     1,
+     1,
+     1,
+     1
+    ]
+   },
+   "candidate": {
+    "startupMs": [
+     1884,
+     1695,
+     1708,
+     1991,
+     1779,
+     1739,
+     1732
+    ],
+    "searchCompleteMs": [
+     1,
+     1,
+     1,
+     1,
+     1,
+     1,
+     1
+    ]
+   }
+  }
+ ],
+ "setAside": [],
+ "misplaced": {
+  "machine": "Fedora",
+  "notes": 10000,
+  "inTheWrongFolder": 9999,
+  "main": {
+   "startupMs": [
+    27559,
+    28194,
+    30319
+   ],
+   "searchCompleteMs": [
+    26907,
+    27556,
+    29652
+   ]
+  },
+  "candidate": {
+   "startupMs": [
+    1108,
+    1090,
+    1179
+   ],
+   "searchCompleteMs": [
+    29671,
+    30749,
+    31118
+   ]
+  }
+ }
+}

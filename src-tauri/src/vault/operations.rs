@@ -327,6 +327,13 @@ pub(crate) fn is_hidden(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a walked entry is a Markdown file. Uses the type the walk already has: asking the
+/// filesystem again for each of 10,000 notes cost 0.6 s of Windows startup.
+pub(crate) fn is_markdown_file(entry: &walkdir::DirEntry) -> bool {
+    entry.path().extension().and_then(|x| x.to_str()) == Some("md")
+        && (entry.file_type().is_file() || (entry.path_is_symlink() && entry.path().is_file()))
+}
+
 pub fn count_root_notes(vault_path: &str) -> Result<usize, String> {
     let root = Path::new(vault_path);
     if !root.exists() {
@@ -344,7 +351,14 @@ pub fn count_root_notes(vault_path: &str) -> Result<usize, String> {
     Ok(count)
 }
 
-pub fn scan_notes(vault_path: &str, notebook_path: Option<&str>) -> Result<Vec<NoteEntry>, String> {
+/// List the notes of the vault or one notebook, newest first, without opening the notes in
+/// `unread`. Those are listed from their name, folder, and file times, marked
+/// [`NoteEntry::unread`].
+pub fn scan_notes(
+    vault_path: &str,
+    notebook_path: Option<&str>,
+    unread: &HashSet<PathBuf>,
+) -> Result<Vec<NoteEntry>, String> {
     let scan_path = notebook_path.unwrap_or(vault_path);
     let root = Path::new(scan_path);
     ensure_vault_content_dir(vault_path, root)?;
@@ -377,32 +391,31 @@ pub fn scan_notes(vault_path: &str, notebook_path: Option<&str>) -> Result<Vec<N
         return Err("Path does not exist".to_string());
     }
 
-    let md_files: Vec<PathBuf> = if !recursive_scan {
-        fs::read_dir(root)
-            .map_err(|e| e.to_string())?
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file() && !is_hidden(p) && p.extension().and_then(|x| x.to_str()) == Some("md")
-            })
-            .collect()
-    } else {
+    let walk = if recursive_scan {
         WalkDir::new(root)
-            .into_iter()
-            .filter_entry(|e| {
-                !is_hidden(e.path()) && !e.path().starts_with(helixnotes_dir(vault_path))
-            })
-            .filter_map(|e| e.ok())
-            .map(|e| e.path().to_path_buf())
-            .filter(|p| {
-                p.is_file() && !is_hidden(p) && p.extension().and_then(|x| x.to_str()) == Some("md")
-            })
-            .collect()
+    } else {
+        fs::read_dir(root).map_err(|e| e.to_string())?;
+        WalkDir::new(root).max_depth(1)
     };
+    let md_files: Vec<walkdir::DirEntry> = walk
+        .into_iter()
+        .filter_entry(|e| {
+            !recursive_scan
+                || (!is_hidden(e.path()) && !e.path().starts_with(helixnotes_dir(vault_path)))
+        })
+        .filter_map(|e| e.ok())
+        .filter(|e| is_markdown_file(e) && !is_hidden(e.path()))
+        .collect();
 
     let mut notes: Vec<NoteEntry> = md_files
         .par_iter()
-        .filter_map(|path| read_note_entry_fast(path, vault_root).ok())
+        .filter_map(|entry| {
+            if unread.contains(entry.path()) {
+                unread_note_entry(entry, vault_root).ok()
+            } else {
+                read_note_entry_fast(entry.path(), vault_root).ok()
+            }
+        })
         .collect();
 
     if let Some(category) = category_filter {
@@ -415,7 +428,18 @@ pub fn scan_notes(vault_path: &str, notebook_path: Option<&str>) -> Result<Vec<N
 
 fn read_note_entry(path: &Path, vault_root: &Path) -> Result<NoteEntry, String> {
     let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    read_note_entry_from_str(&raw, path, vault_root)
+    read_note_entry_from_str(&raw, path, vault_root, fs::metadata(path).ok())
+}
+
+/// An entry for a note nothing has read yet: opening thousands of new files takes tens of
+/// seconds where an antivirus checks each one, and the list must not wait for that. On Windows
+/// the walk already holds the file times, so this opens nothing at all.
+fn unread_note_entry(walked: &walkdir::DirEntry, vault_root: &Path) -> Result<NoteEntry, String> {
+    let fs_meta = walked.metadata().map_err(|e| e.to_string())?;
+    let mut entry = read_note_entry_from_str("", walked.path(), vault_root, Some(fs_meta))?;
+    entry.meta.category = para::category_for_relative_path(&entry.relative_path);
+    entry.unread = true;
+    Ok(entry)
 }
 
 /// Fast version: reads only the first ~2KB of the file (enough for frontmatter + preview).
@@ -425,13 +449,14 @@ fn read_note_entry_fast(path: &Path, vault_root: &Path) -> Result<NoteEntry, Str
     let bytes_read = file.read(&mut buf).map_err(|e| e.to_string())?;
     buf.truncate(bytes_read);
     let raw = String::from_utf8_lossy(&buf);
-    read_note_entry_from_str(&raw, path, vault_root)
+    read_note_entry_from_str(&raw, path, vault_root, file.metadata().ok())
 }
 
 fn read_note_entry_from_str(
     raw: &str,
     path: &Path,
     vault_root: &Path,
+    fs_meta: Option<fs::Metadata>,
 ) -> Result<NoteEntry, String> {
     let filename = path
         .file_name()
@@ -444,7 +469,7 @@ fn read_note_entry_from_str(
     // Use filesystem times only if frontmatter didn't have created/modified fields
     let has_created = raw.contains("\ncreated:") || raw.starts_with("created:");
     let has_modified = raw.contains("\nmodified:") || raw.starts_with("modified:");
-    if let Ok(fs_meta) = fs::metadata(path) {
+    if let Some(fs_meta) = fs_meta {
         if !has_modified {
             if let Ok(modified) = fs_meta.modified() {
                 meta.modified = modified.into();
@@ -467,6 +492,7 @@ fn read_note_entry_from_str(
         relative_path: relative,
         meta,
         preview,
+        unread: false,
     })
 }
 
@@ -795,6 +821,7 @@ pub fn saved_note_entry(vault_path: &str, note: &NoteContent) -> NoteEntry {
         ),
         meta: note.meta.clone(),
         preview: frontmatter::extract_preview(&note.content, 120),
+        unread: false,
     }
 }
 
@@ -861,6 +888,7 @@ pub fn create_note(
         relative_path: relative,
         meta,
         preview: String::new(),
+        unread: false,
     })
 }
 
@@ -926,6 +954,7 @@ pub fn create_web_clipping(
             relative_path: relative,
             meta,
             preview: markdown.lines().next().unwrap_or_default().to_string(),
+            unread: false,
         });
     }
     unreachable!("the unbounded filename collision loop always returns")
@@ -2776,19 +2805,20 @@ pub fn save_vault_state(vault_path: &str, state: &VaultState) -> Result<(), Stri
     Ok(())
 }
 
-pub fn get_all_tags(vault_path: &str) -> Result<Vec<(String, usize)>, String> {
+/// Tags with how many notes use each, without opening the notes in `unread`.
+pub fn get_all_tags(
+    vault_path: &str,
+    unread: &HashSet<PathBuf>,
+) -> Result<Vec<(String, usize)>, String> {
     let hn_dir = helixnotes_dir(vault_path);
     let md_files: Vec<PathBuf> = WalkDir::new(vault_path)
         .into_iter()
         .filter_map(|e| e.ok())
         .filter(|e| {
             let p = e.path();
-            p.is_file()
-                && p.extension().and_then(|x| x.to_str()) == Some("md")
-                && !is_hidden(p)
-                && !p.starts_with(&hn_dir)
+            is_markdown_file(e) && !is_hidden(p) && !p.starts_with(&hn_dir) && !unread.contains(p)
         })
-        .map(|e| e.path().to_path_buf())
+        .map(|e| e.into_path())
         .collect();
 
     // Read frontmatter in parallel (only need tags, so partial read is fine)
@@ -2963,6 +2993,9 @@ pub fn save_quick_access(vault_path: &str, paths: &[String]) -> Result<(), Strin
 }
 
 pub fn add_quick_access(vault_path: &str, note_relative: &str) -> Result<(), String> {
+    if !Path::new(vault_path).join(note_relative).is_file() {
+        return Err(format!("There is no note at {note_relative}"));
+    }
     let mut list = load_quick_access(vault_path)?;
     if !list.contains(&note_relative.to_string()) {
         list.push(note_relative.to_string());
@@ -3678,6 +3711,7 @@ mod tests {
         let projects = super::scan_notes(
             &vault_str,
             Some(vault.join("Projects").to_string_lossy().as_ref()),
+            &std::collections::HashSet::new(),
         )
         .unwrap();
 
@@ -3688,6 +3722,42 @@ mod tests {
         assert!(projects
             .iter()
             .all(|note| note.path != mismatched_path.to_string_lossy()));
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn an_unread_note_is_listed_from_its_name_and_folder_without_its_contents() {
+        let vault = scaffolded_vault("unread-entries");
+        let vault_str = vault.to_string_lossy().to_string();
+        let text = "---\ntitle: \"Real title\"\ntags: [alpha]\ncategory: Areas\n---\nbody\n";
+        let (read, unread) = (
+            vault.join("Areas").join("read.md"),
+            vault.join("Areas").join("un-read.md"),
+        );
+        fs::write(&read, text).unwrap();
+        fs::write(&unread, text).unwrap();
+        // Unread but deleted since: listed neither from the set nor from the disk.
+        let skip =
+            std::collections::HashSet::from([unread.clone(), vault.join("Areas").join("gone.md")]);
+
+        let areas = vault.join("Areas");
+        for scope in [None, areas.to_str()] {
+            let notes = super::scan_notes(&vault_str, scope, &skip).unwrap();
+            assert_eq!(notes.len(), 2);
+            let entry = |path: &std::path::Path| {
+                let path = path.to_str().unwrap();
+                notes.iter().find(|note| note.path == path).unwrap()
+            };
+            assert_eq!(entry(&read).meta.title, "Real title");
+            assert!(!entry(&read).unread);
+            let listed = entry(&unread);
+            assert!(listed.unread);
+            assert_eq!(listed.meta.title, "un read");
+            assert_eq!(listed.meta.category, Some(ParaCategory::Areas));
+            assert!(listed.meta.tags.is_empty() && listed.preview.is_empty());
+        }
+        let tags = super::get_all_tags(&vault_str, &skip).unwrap();
+        assert_eq!(tags, [("alpha".to_string(), 1)]);
         fs::remove_dir_all(vault).unwrap();
     }
 
@@ -3704,6 +3774,7 @@ mod tests {
         let notes = super::scan_notes(
             &vault_str,
             Some(vault.join("Projects").to_string_lossy().as_ref()),
+            &std::collections::HashSet::new(),
         )
         .unwrap();
         assert_eq!(notes.len(), 1);

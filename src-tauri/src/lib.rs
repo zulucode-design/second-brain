@@ -97,6 +97,7 @@ fn perform_shutdown(app: &tauri::AppHandle, intent: shutdown::ShutdownIntent) {
             }
         }
         shutdown::ShutdownIntent::ExitApp => {
+            commands::end_catch_up_moves(&app.state::<AppState>());
             if let Ok(mut state) = app.state::<AppState>().shutdown.lock() {
                 state.authorize_exit();
             }
@@ -540,6 +541,7 @@ pub fn run() {
             commands::get_semantic_status,
             commands::rebuild_semantic_index,
             commands::reindex,
+            commands::get_catch_up_progress,
             commands::get_repair_status,
             commands::retry_repairs,
             commands::dismiss_restore_notice,

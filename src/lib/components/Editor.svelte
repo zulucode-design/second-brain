@@ -2593,6 +2593,7 @@
 						void refreshWikiLinkTitles();
 					} catch (e) {
 						console.error('Failed to rename note from wiki-link edit:', e);
+						showToast(`Renaming the note failed: ${e}`);
 					}
 				}
 			},

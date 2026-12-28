@@ -59,6 +59,7 @@
 		noteOrder,
 		compactLayout,
 		unfiledNotes,
+		catchUp,
 		aiStatus,
 		hotkeyStatus,
 	} from '$lib/stores/app';
@@ -72,9 +73,10 @@
 	import { PARA_CATEGORIES } from '$lib/types';
 
 	const appWindow = getCurrentWindow();
-	import { loadVaultState, saveVaultState, readNote, readExternalNote, readUnfiledNote, deleteNote, createBackup, getPendingOpenFile, addQuickAccess, removeQuickAccess, getQuickAccess, setTheme, notionStatus, notionPublishNow, setTaskDone, setTaskPriority, setTaskDue, findOrphanedAttachments, trashOrphanedAttachments, listUnfiledNotes, getAiStatus, getHotkeyStatus, getRepairStatus, retryRepairs, dismissRestoreNotice, clipWebPage, beginVaultSwitch, endVaultSwitch } from '$lib/api';
+	import { loadVaultState, saveVaultState, readNote, readExternalNote, readUnfiledNote, deleteNote, createBackup, getPendingOpenFile, addQuickAccess, removeQuickAccess, getQuickAccess, setTheme, notionStatus, notionPublishNow, setTaskDone, setTaskPriority, setTaskDue, findOrphanedAttachments, trashOrphanedAttachments, listUnfiledNotes, getAiStatus, getHotkeyStatus, getRepairStatus, getCatchUpProgress, retryRepairs, dismissRestoreNotice, clipWebPage, beginVaultSwitch, endVaultSwitch } from '$lib/api';
 	import { isDarkTheme } from '$lib/theme';
 	import { debounce } from '$lib/utils/debounce';
+	import { followCatchUp, UNKNOWN_PROGRESS } from '$lib/utils/catch-up';
 	import { openNoteWindow, closeSecondaryWindowsForVaultSwitch } from '$lib/utils/window';
 	import { normalizeStartupView, resolveStartupTarget } from '$lib/utils/startup-view';
 	import { NAVIGATE_NOTE_EVENT, isExpectedNote, type NavigateNoteRequest, type NoteNavigationResult } from '$lib/utils/navigation';
@@ -467,6 +469,16 @@
 		return true;
 	}
 
+	/**
+	 * Call when an action on a listed note failed: while new notes are read they are also filed
+	 * under their category, so the note may no longer be where the list shows it.
+	 */
+	function relistFiledNotes() {
+		if (!$catchUp) return;
+		showToast('New notes are still being filed, so this note may have moved. Look for it in the list again.');
+		void noteList?.refresh(true);
+	}
+
 	async function navigateToPathResult(path: string, task?: TaskItem, holding = false, expectedId?: string | null): Promise<NoteNavigationResult> {
 		if (!path || $shutdownPending) return 'blocked';
 		if ($activeNotePath === path && !$viewerNote) {
@@ -485,6 +497,7 @@
 				content = holding ? await readUnfiledNote(path) : await readNote(path);
 			} catch (error) {
 				console.error('Failed to navigate to note:', error);
+				relistFiledNotes();
 				return 'not-found';
 			}
 			if (!isExpectedNote(content, expectedId)) return 'not-found';
@@ -518,6 +531,7 @@
 				return commitNote(path, content);
 			} catch (error) {
 				console.error('Failed to navigate history:', error);
+				relistFiledNotes();
 				return false;
 			}
 		});
@@ -597,6 +611,14 @@
 		persistState();
 	}
 
+	// Focus mode takes both lists off the page, so they miss every refresh until it ends.
+	$effect(() => {
+		if (!$focusMode) return;
+		return () => {
+			tick().then(() => Promise.all([sidebar?.refresh(), noteList?.refresh()]));
+		};
+	});
+
 	function revealNoteList() {
 		$notelistCollapsed = false;
 		tick().then(() => noteList?.refresh());
@@ -659,6 +681,14 @@
 		return true;
 	}
 
+	async function loadRepairStatus(): Promise<void> {
+		try {
+			repairStatus = await getRepairStatus();
+		} catch (error) {
+			repairError = String(error);
+		}
+	}
+
 	async function refreshAfterRestore(): Promise<void> {
 		await Promise.all([sidebar?.refresh(), noteList?.refresh(true)]);
 	}
@@ -671,7 +701,7 @@
 
 	function requestNoteCreation() {
 		if ($shutdownPending || $viewMode === 'quickaccess' || $viewMode === 'trash' || $viewMode === 'unfiled') return;
-		if (!isCompact && $notelistCollapsed) $notelistCollapsed = false;
+		if (!isCompact && $notelistCollapsed) revealNoteList();
 		noteCreationTitle = 'Untitled';
 		noteCreationSource = 'list';
 		openNoteCreationDialog();
@@ -700,7 +730,7 @@
 
 	function requestWebClip() {
 		if ($shutdownPending || $viewMode === 'quickaccess' || $viewMode === 'trash' || $viewMode === 'unfiled') return;
-		if (!isCompact && $notelistCollapsed) $notelistCollapsed = false;
+		if (!isCompact && $notelistCollapsed) revealNoteList();
 		suggestedWebClipNotebook = suggestedNotebookForCreation(
 			$viewMode,
 			$activeNotebook?.relative_path
@@ -1085,6 +1115,12 @@
 		});
 		if (!alive()) { unlistenSyncDone(); unlistenSyncDone = null; return; }
 
+		// Asked before anything is listed: whatever is listed while a pass runs is refreshed when
+		// it ends, once startup has settled.
+		$catchUp = await getCatchUpProgress().catch(() => UNKNOWN_PROGRESS);
+		if (!alive()) return;
+		const followNewNotes = $catchUp !== null;
+
 		let lastNotePath: string | null = null;
 		let lastViewMode = '';
 		let lastNotebook: string | null = null;
@@ -1118,12 +1154,6 @@
 		// have set notes aside for want of one. Load them so the user is told.
 		await refreshUnfiled(alive);
 		if (!alive()) return;
-		try {
-			repairStatus = await getRepairStatus();
-		} catch (error) {
-			repairError = String(error);
-		}
-		if (!alive()) return;
 		const repairUnlisten = await listenAppEvent('repairStatusChanged', (event) => {
 			if (!alive()) return;
 			repairStatus = event.payload;
@@ -1131,6 +1161,8 @@
 		});
 		if (!alive()) { repairUnlisten(); return; }
 		unlistenRepairStatus = repairUnlisten;
+		await loadRepairStatus();
+		if (!alive()) return;
 
 		const restoreLastSession = $appConfig?.restore_last_session === true;
 
@@ -1195,6 +1227,19 @@
 		restorationSettled = true;
 		persistState();
 		void markStartupReady();
+		if (followNewNotes) {
+			void followCatchUp({
+				read: getCatchUpProgress,
+				show: (progress) => { $catchUp = progress; },
+				refresh: async () => {
+					await loadRepairStatus();
+					await refreshAfterSync();
+				},
+				alive
+			}).catch((error) => {
+				console.error('Failed to refresh after the indexing of new notes:', error);
+			});
+		}
 		void sidebar?.refreshTags();
 		void installEditorKeyProbe();
 
@@ -1385,7 +1430,7 @@
 	<Sidebar bind:this={sidebar} onViewChanged={handleViewChanged} onRelocateActiveDocument={relocateActiveDocument} />
 {/snippet}
 {#snippet noteListView()}
-	<NoteList bind:this={noteList} onOpenNote={navigateToPath} onBeforeNoteSwitch={() => ensureCurrentNoteSaved('Navigation')} onBeforeNoteDuplicate={() => ensureCurrentNoteSaved('Duplicating the note')} onBeforeOpenWindow={() => ensureCurrentNoteSaved('Opening a secondary window')} onRelocateActiveDocument={relocateActiveDocument} onUpdateActiveMetadata={updateActiveMetadata} onNoteMoved={() => sidebar?.refresh()} onNoteCreated={() => { editor?.focusTitle(); }} onRequestCreateNote={requestNoteCreation} onToggleTask={toggleTask} onSetTaskPriority={changeTaskPriority} onSetTaskDue={changeTaskDue} />
+	<NoteList bind:this={noteList} onOpenNote={navigateToPath} onBeforeNoteSwitch={() => ensureCurrentNoteSaved('Navigation')} onBeforeNoteDuplicate={() => ensureCurrentNoteSaved('Duplicating the note')} onBeforeOpenWindow={() => ensureCurrentNoteSaved('Opening a secondary window')} onRelocateActiveDocument={relocateActiveDocument} onUpdateActiveMetadata={updateActiveMetadata} onNoteMoved={() => sidebar?.refresh()} onNoteActionFailed={relistFiledNotes} onNoteCreated={() => { editor?.focusTitle(); }} onRequestCreateNote={requestNoteCreation} onToggleTask={toggleTask} onSetTaskPriority={changeTaskPriority} onSetTaskDue={changeTaskDue} />
 {/snippet}
 
 <!-- One shell for both layouts, so Editor stays mounted when the window crosses the compact

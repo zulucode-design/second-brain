@@ -19,7 +19,8 @@
 		tags,
 		compactView,
 		unfiledNotes,
-		holdingPreview
+		holdingPreview,
+		catchUp
 	} from '$lib/stores/app';
 	import {
 		getNotes,
@@ -49,6 +50,7 @@
 	import { noteRowPolicy } from '$lib/utils/note-row-policy';
 	import { noteListWindow } from '$lib/utils/note-list-virtualization';
 	import { showToast } from '$lib/utils/toast';
+	import { catchUpCount } from '$lib/utils/catch-up';
 	import type { NoteEntry, TrashNotebookEntry, SortMode, TaskItem, ParaCategory, NoteMeta, RelocationOutcome } from '$lib/types';
 	import { PARA_CATEGORIES } from '$lib/types';
 	import TasksView from './TasksView.svelte';
@@ -58,9 +60,11 @@
 	import { withRenamedFile } from '$lib/utils/paths';
 	const isCompact = $derived($compactLayout);
 
-	let { onOpenNote = async (_path: string, _task?: TaskItem, _holding?: boolean) => false, onNoteMoved = () => {}, onBeforeNoteSwitch = async () => true, onBeforeNoteDuplicate = async () => true, onBeforeOpenWindow = async () => true, onRelocateActiveDocument = async (_path: string, _reason: string, _mutation: () => Promise<RelocationOutcome>) => null, onUpdateActiveMetadata = async (_path: string, _patch: Partial<NoteMeta>, _reason: string) => false, onNoteCreated = () => {}, onRequestCreateNote = () => {}, onToggleTask = async (_t: TaskItem) => {}, onSetTaskPriority = async (_t: TaskItem, _p: string | null) => {}, onSetTaskDue = async (_t: TaskItem, _d: string | null) => {} }: {
+	let { onOpenNote = async (_path: string, _task?: TaskItem, _holding?: boolean) => false, onNoteMoved = () => {}, onNoteActionFailed = () => {}, onBeforeNoteSwitch = async () => true, onBeforeNoteDuplicate = async () => true, onBeforeOpenWindow = async () => true, onRelocateActiveDocument = async (_path: string, _reason: string, _mutation: () => Promise<RelocationOutcome>) => null, onUpdateActiveMetadata = async (_path: string, _patch: Partial<NoteMeta>, _reason: string) => false, onNoteCreated = () => {}, onRequestCreateNote = () => {}, onToggleTask = async (_t: TaskItem) => {}, onSetTaskPriority = async (_t: TaskItem, _p: string | null) => {}, onSetTaskDue = async (_t: TaskItem, _d: string | null) => {} }: {
 		onOpenNote?: (path: string, task?: TaskItem, holding?: boolean) => Promise<boolean>;
 		onNoteMoved?: () => void;
+		/** An action on a listed note failed, perhaps because the note is no longer there. */
+		onNoteActionFailed?: () => void;
 		onBeforeNoteSwitch?: () => Promise<boolean>;
 		onBeforeNoteDuplicate?: () => Promise<boolean>;
 		onBeforeOpenWindow?: () => Promise<boolean>;
@@ -320,59 +324,65 @@
 	}
 
 	export async function refresh(invalidate = false) {
-		if ($viewMode === 'tasks') { $notes = []; return; } // Tasks view fetches its own data
 		if (invalidate) {
-			noteCache.clear();
+			noteCache = new Map();
 		}
+		const cache = noteCache;
+		if ($viewMode === 'tasks') { $notes = []; return; } // Tasks view fetches its own data
 
 		const key = cacheKey();
 		// Never serve the trash view from cache: emptying / restoring / deleting changes it,
 		// and a stale cache left it showing cleared items until an app restart. Always re-read.
-		const cached = $viewMode === 'trash' ? undefined : noteCache.get(key);
+		const cached = $viewMode === 'trash' ? undefined : cache.get(key);
 		if (cached) {
 			$notes = cached;
 			return;
 		}
 
 		try {
+			let listed: NoteEntry[];
 			if ($viewMode === 'trash') {
 				const trash = await getTrash();
-				$notes = trash.notes;
+				listed = trash.notes;
 				trashNotebooks = trash.notebooks;
 			} else if ($viewMode === 'unfiled') {
 				// Notes with no category, waiting to be filed.
-				$notes = await listUnfiledNotes();
-				$unfiledNotes = $notes;
+				listed = await listUnfiledNotes();
 			} else if ($viewMode === 'quickaccess') {
-				$notes = await getQuickAccess();
+				listed = await getQuickAccess();
 			} else if ($viewMode === 'tag' && $activeTag) {
 				// Reuse cached "all" notes if available, otherwise fetch and cache them
-				let all = noteCache.get('all');
+				let all = cache.get('all');
 				if (!all) {
 					all = await getNotes(null);
-					noteCache.set('all', all);
+					cache.set('all', all);
 				}
-				$notes = all.filter((n) => n.meta.tags.includes($activeTag!));
+				listed = all.filter((n) => n.meta.tags.includes($activeTag!));
 			} else {
 				const nbPath = $viewMode === 'notebook' ? $activeNotebook?.path ?? null : null;
-				$notes = await getNotes(nbPath);
+				listed = await getNotes(nbPath);
 			}
-			noteCache.set(key, $notes);
+			// An invalidating refresh began since, so these rows may be old.
+			if (cache !== noteCache) return;
+			$notes = listed;
+			if (key === 'unfiled') $unfiledNotes = listed;
+			cache.set(key, $notes);
 		} catch (e) {
 			console.error('Failed to refresh notes:', e);
 		}
 	}
 
-	async function selectNote(note: NoteEntry) {
+	async function selectNote(note: NoteEntry): Promise<boolean> {
 		if ($activeNotePath === note.path) {
 			if (isCompact) $compactView = 'editor';
-			return;
+			return true;
 		}
 		try {
 			const holding = rowPolicy.holdingPreview;
-			await onOpenNote(note.path, undefined, holding);
+			return await onOpenNote(note.path, undefined, holding);
 		} catch (e) {
 			console.error('Failed to open note:', e);
+			return false;
 		}
 	}
 
@@ -426,6 +436,7 @@
 			await selectNote(entry);
 		} catch (e) {
 			console.error('Failed to duplicate note:', e);
+			onNoteActionFailed();
 		}
 	}
 
@@ -460,6 +471,7 @@
 			);
 		} catch (e) {
 			console.error('Failed to rename:', e);
+			showToast(`Renaming the note failed: ${e}`);
 		}
 	}
 
@@ -477,6 +489,7 @@
 			}
 		} catch (e) {
 			console.error('Failed to delete:', e);
+			onNoteActionFailed();
 		}
 	}
 
@@ -516,6 +529,7 @@
 			await refresh();
 		} catch (e) {
 			console.error('Failed to restore notebook:', e);
+			showToast(`Restoring the notebook failed: ${e}`);
 		} finally {
 			trashBusy = null;
 		}
@@ -534,8 +548,15 @@
 		}
 	}
 
+	/** For an action that would act on what the list only guesses about a note nothing has read. */
+	function refuseUnread(note: NoteEntry): boolean {
+		if (note.unread) showToast('Your new notes are still being read. Try again when that is done.');
+		return !!note.unread;
+	}
+
 	async function handleTogglePin(note: NoteEntry) {
 		contextMenu = null;
+		if (refuseUnread(note)) return;
 		try {
 			const pinned = !($activeNotePath === note.path && $activeNote
 				? $activeNote.meta.pinned
@@ -553,12 +574,28 @@
 			);
 		} catch (e) {
 			console.error('Failed to toggle pin:', e);
+			onNoteActionFailed();
 		}
 	}
 
-	function openTagEdit(note: NoteEntry) {
+	async function openTagEdit(note: NoteEntry) {
+		let current = note.meta.tags;
+		if (note.unread) {
+			// Saving tags replaces the whole list, and the list does not know these yet.
+			try {
+				current = $activeNotePath === note.path && $activeNote
+					? $activeNote.meta.tags
+					: (await readNote(note.path)).meta.tags;
+			} catch (e) {
+				console.error('Failed to read note tags:', e);
+				if ($catchUp) onNoteActionFailed();
+				else showToast('Could not read the note.');
+				return;
+			}
+			if (contextMenu?.note.path !== note.path) return;
+		}
 		tagEditNote = note;
-		tagEditTags = [...note.meta.tags];
+		tagEditTags = [...current];
 		refreshTags();
 	}
 
@@ -591,6 +628,7 @@
 			await refreshTags();
 		} catch (e) {
 			console.error('Failed to save tags:', e);
+			onNoteActionFailed();
 		}
 	}
 
@@ -609,58 +647,41 @@
 		if (!tag.trim()) return;
 		const cleaned = tag.trim().toLowerCase();
 		if (!tagEditTags.includes(cleaned)) tagEditTags = [...tagEditTags, cleaned];
-		try {
-			for (const path of selectedPaths) {
-				if ($activeNotePath === path && $activeNote) {
-					if ($activeNote.meta.tags.includes(cleaned)) continue;
-					const tags = [...$activeNote.meta.tags, cleaned];
-					if (!(await onUpdateActiveMetadata(path, { tags }, 'Updating note tags'))) continue;
-					$notes = $notes.map(n =>
-						n.path === path ? { ...n, meta: { ...n.meta, tags } } : n
-					);
-					continue;
-				}
-				const content = await readNote(path);
-				if (!content.meta.tags.includes(cleaned)) {
-					content.meta.tags = [...content.meta.tags, cleaned];
-					content.revision = (await saveNote(path, content.meta, content.content, content.revision)).revision;
-					$notes = $notes.map(n =>
-						n.path === path ? { ...n, meta: { ...n.meta, tags: content.meta.tags } } : n
-					);
-				}
-			}
-			await refreshTags();
-		} catch (e) {
-			console.error('Failed to add tag to batch:', e);
-		}
+		await changeBatchTags((tags) => tags.includes(cleaned) ? tags : [...tags, cleaned]);
 	}
 
 	async function removeTagFromBatch(tag: string) {
 		tagEditTags = tagEditTags.filter(t => t !== tag);
-		try {
-			for (const path of selectedPaths) {
+		await changeBatchTags((tags) => tags.includes(tag) ? tags.filter(t => t !== tag) : tags);
+	}
+
+	/** `change` returns the same array for a note whose tags stay as they are. */
+	async function changeBatchTags(change: (tags: string[]) => string[]) {
+		let failed = 0;
+		for (const path of selectedPaths) {
+			// One note that cannot be changed must not keep the others from it.
+			try {
+				let tags: string[];
 				if ($activeNotePath === path && $activeNote) {
-					if (!$activeNote.meta.tags.includes(tag)) continue;
-					const tags = $activeNote.meta.tags.filter((value) => value !== tag);
+					tags = change($activeNote.meta.tags);
+					if (tags === $activeNote.meta.tags) continue;
 					if (!(await onUpdateActiveMetadata(path, { tags }, 'Updating note tags'))) continue;
-					$notes = $notes.map(n =>
-						n.path === path ? { ...n, meta: { ...n.meta, tags } } : n
-					);
-					continue;
+				} else {
+					const content = await readNote(path);
+					tags = change(content.meta.tags);
+					if (tags === content.meta.tags) continue;
+					await saveNote(path, { ...content.meta, tags }, content.content, content.revision);
 				}
-				const content = await readNote(path);
-				if (content.meta.tags.includes(tag)) {
-					content.meta.tags = content.meta.tags.filter((value: string) => value !== tag);
-					content.revision = (await saveNote(path, content.meta, content.content, content.revision)).revision;
-					$notes = $notes.map(n =>
-						n.path === path ? { ...n, meta: { ...n.meta, tags: content.meta.tags } } : n
-					);
-				}
+				$notes = $notes.map(n => n.path === path ? { ...n, meta: { ...n.meta, tags } } : n);
+			} catch (e) {
+				failed += 1;
+				console.error('Failed to change the tags of a selected note:', path, e);
 			}
-			await refreshTags();
-		} catch (e) {
-			console.error('Failed to remove tag from batch:', e);
 		}
+		await refreshTags();
+		if (failed === 0) return;
+		if ($catchUp) onNoteActionFailed();
+		else showToast(`The tags of ${failed} selected ${failed === 1 ? 'note' : 'notes'} could not be changed.`);
 	}
 
 	async function handleAddQuickAccess(note: NoteEntry) {
@@ -671,6 +692,7 @@
 			$quickAccessPaths = qaNotes.map(n => n.relative_path);
 		} catch (e) {
 			console.error('Failed to add to quick access:', e);
+			onNoteActionFailed();
 		}
 	}
 
@@ -770,6 +792,7 @@
 			onNoteMoved();
 		} catch (e) {
 			console.error('Failed to move note:', e);
+			showToast(`Moving the note failed: ${e}`);
 		}
 	}
 
@@ -790,6 +813,8 @@
 	async function startRename(note: NoteEntry) {
 		if (!rowPolicy.rename) return;
 		contextMenu = null;
+		// Its title is only a guess from the file name, which leaving the box could save.
+		if (refuseUnread(note)) return;
 		editingNote = note.path;
 		editValue = note.meta.title;
 		await tick();
@@ -875,13 +900,19 @@
 			$activeNotePath = null;
 		}
 		clearSelection();
-		await Promise.all([...toDelete].map(p => deleteNote(p).catch(e => console.error('Failed to delete:', p, e))));
+		let failed = false;
+		await Promise.all([...toDelete].map(p => deleteNote(p).catch(e => {
+			failed = true;
+			console.error('Failed to delete:', p, e);
+		})));
+		if (failed) onNoteActionFailed();
 		onNoteMoved();
 	}
 
 	async function handleBatchMove(destPath: string) {
 		const toMove = new Set(selectedPaths);
 		const moved = new Set<string>();
+		let failure: unknown = null;
 		const activePath = $activeNotePath && toMove.has($activeNotePath) ? $activeNotePath : null;
 		if (activePath) {
 			const newPath = await onRelocateActiveDocument(
@@ -899,8 +930,10 @@
 				moved.add(path);
 			} catch (e) {
 				console.error('Failed to move:', path, e);
+				failure = e;
 			}
 		}
+		if (failure) showToast(`Moving the selected notes failed: ${failure}`);
 		noteCache.clear();
 		$notes = $notes.filter(n => !moved.has(n.path));
 		clearSelection();
@@ -1110,6 +1143,13 @@
 					{/if}
 				</div>
 			</div>
+		</div>
+	{/if}
+
+	{#if $catchUp && $viewMode !== 'trash'}
+		<div class="catch-up-notice">
+			<span role="status">Reading your new notes. Tags, pins and previews appear when done.</span>
+			<span aria-hidden="true">{catchUpCount($catchUp)}</span>
 		</div>
 	{/if}
 
@@ -1524,7 +1564,7 @@
 				Open in New Window
 			</button>
 			{#if !isCompact}
-			<button onclick={async () => { const n = contextMenu!.note; contextMenu = null; try { await revealFile(n.path); } catch (e) { console.error('Failed to reveal in file manager:', e); } }}>
+			<button onclick={async () => { const n = contextMenu!.note; contextMenu = null; try { await revealFile(n.path); } catch (e) { console.error('Failed to reveal in file manager:', e); onNoteActionFailed(); } }}>
 				<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
 					<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
 				</svg>
@@ -1550,7 +1590,7 @@
 				Move to...
 			</button>
 			{#if !isCompact}
-			<button onclick={async () => { const n = contextMenu!.note; contextMenu = null; await selectNote(n); setTimeout(() => window.print(), 300); }}>
+			<button onclick={async () => { const n = contextMenu!.note; contextMenu = null; if (await selectNote(n)) setTimeout(() => window.print(), 300); }}>
 				<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
 					<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/>
 				</svg>
@@ -1728,6 +1768,18 @@
 		background: color-mix(in srgb, var(--accent) 10%, var(--bg-primary));
 		border-bottom: 1px solid var(--border-light);
 		flex-shrink: 0;
+	}
+
+	.catch-up-notice {
+		display: flex;
+		justify-content: space-between;
+		gap: 12px;
+		padding: 6px 12px;
+		border-bottom: 1px solid var(--border-light);
+		flex-shrink: 0;
+		font-size: 12px;
+		font-variant-numeric: tabular-nums;
+		color: var(--text-secondary);
 	}
 
 	.selection-count {
