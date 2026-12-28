@@ -1160,7 +1160,7 @@ pub fn read_note(state: State<'_, AppState>, path: String) -> Result<NoteContent
         .map_err(|error| error.to_string())?
         .as_ref()
     {
-        catch_up.note_opened(Path::new(&path));
+        catch_up.note_opened(Path::new(&path))?;
     }
     operations::read_note(vault_path, &path)
 }

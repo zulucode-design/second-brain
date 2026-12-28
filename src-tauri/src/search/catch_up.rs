@@ -62,9 +62,9 @@ pub struct Progress {
 struct Shared {
     /// New or changed notes nothing has read yet.
     unread: Mutex<HashSet<PathBuf>>,
-    /// Notes opened since the vault opened. The pass leaves them where they are, because
-    /// moving a note out from under the editor would fail its next save; the next open files
-    /// them instead.
+    /// Notes opened since the vault opened, each [`ignoring_case`]. The pass leaves them where
+    /// they are, because moving a note out from under the editor would fail its next save; the
+    /// next open files them instead.
     opened: Mutex<HashSet<PathBuf>>,
     cancelled: AtomicBool,
 }
@@ -191,21 +191,21 @@ impl CatchUp {
     }
 
     /// Record that the app is about to read `path` for the user.
+    /// After an error the note must not be opened, as the pass could still move it.
     ///
     /// The app may know the note by another spelling than the pass, which goes by how the vault
     /// lists it: Windows still opens `note.md` after another program renamed it to `Note.md`.
-    pub fn note_opened(&self, path: &Path) {
-        let listed = self.as_listed(path);
-        lock(&self.shared.unread).remove(listed.as_deref().unwrap_or(path));
-        lock(&self.shared.opened).extend(listed.into_iter().chain([path.to_path_buf()]));
-    }
-
-    /// `path` as listing the vault spells it, or `None` when it is not a file in the vault.
-    fn as_listed(&self, path: &Path) -> Option<PathBuf> {
+    pub fn note_opened(&self, path: &Path) -> Result<(), String> {
         let root = Path::new(&self.vault_path);
-        let real_root = crate::vault::path::canonicalize(root, "vault path").ok()?;
-        let real = crate::vault::path::canonicalize(path, "note path").ok()?;
-        Some(root.join(real.strip_prefix(real_root).ok()?))
+        let real_root = crate::vault::path::canonicalize(root, "vault path")?;
+        let real = crate::vault::path::canonicalize(path, "note path")?;
+        // The pass moves nothing that is really outside the vault.
+        if let Ok(inside) = real.strip_prefix(real_root) {
+            let listed = root.join(inside);
+            lock(&self.shared.opened).insert(ignoring_case(&listed));
+            lock(&self.shared.unread).remove(&listed);
+        }
+        Ok(())
     }
 
     pub fn waiter(&self) -> Waiter {
@@ -234,6 +234,16 @@ impl CatchUp {
         if self.worker.join().is_err() {
             log::error!("The background indexing pass ended unexpectedly");
         }
+    }
+}
+
+/// The same for every spelling Windows takes for one file, so a note renamed only in case while
+/// the pass runs is still known.
+fn ignoring_case(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        path.to_string_lossy().to_lowercase().into()
+    } else {
+        path.to_path_buf()
     }
 }
 
@@ -490,7 +500,7 @@ impl Pass {
         if self.cancelled() {
             return Err(Cancelled);
         }
-        let outcome = if opened.contains(Path::new(path)) {
+        let outcome = if opened.contains(&ignoring_case(Path::new(path))) {
             Ok(())
         } else {
             para::refile_note(&self.vault_path, Path::new(path))
@@ -774,7 +784,7 @@ mod tests {
 
         let (result, _) = run(&root, &search, &Default::default(), true, |pass| {
             assert!(pass.unread().contains(&note));
-            pass.note_opened(&note);
+            pass.note_opened(&note).unwrap();
             assert!(pass.unread().is_empty());
         });
 
@@ -797,12 +807,46 @@ mod tests {
         assert!(spelling.is_file() && spelling != note);
 
         let (result, _) = run(&root, &search, &Default::default(), true, |pass| {
-            pass.note_opened(&spelling);
+            pass.note_opened(&spelling).unwrap();
             assert!(pass.unread().is_empty());
         });
 
         assert_eq!(result, Ok(Vec::new()));
         assert_eq!(hits(&search, "marmalade"), [note.to_str().unwrap()]);
+        close(root, search);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_open_note_stays_where_it_is_after_a_rename_in_case_only() {
+        let root = vault("renamed");
+        let note = root.join("Areas").join("Wrong.md");
+        let renamed = root.join("Areas").join("WRONG.md");
+        write(&note, Some("Projects"), "marmalade");
+        let search = open(&root);
+
+        let (result, _) = run(&root, &search, &Default::default(), true, |pass| {
+            std::fs::rename(&note, &renamed).unwrap();
+            pass.note_opened(&renamed).unwrap();
+        });
+
+        assert_eq!(result, Ok(Vec::new()));
+        assert_eq!(hits(&search, "marmalade"), [renamed.to_str().unwrap()]);
+        close(root, search);
+    }
+
+    #[test]
+    fn a_note_the_pass_cannot_be_told_about_is_not_opened() {
+        let root = vault("untold");
+        let note = root.join("Areas").join("note.md");
+        write(&note, Some("Areas"), "marmalade");
+        let search = open(&root);
+        run(&root, &search, &Default::default(), true, |pass| {
+            assert!(pass.note_opened(&note.with_file_name("gone.md")).is_err());
+            pass.note_opened(&note).unwrap();
+        })
+        .0
+        .unwrap();
         close(root, search);
     }
 
