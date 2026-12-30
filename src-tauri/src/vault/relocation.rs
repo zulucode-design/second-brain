@@ -15,6 +15,10 @@ const ORIGIN_MARKER: &str = "origin";
 /// The rewritten copy a `rewrite_file` transaction stages before publishing it.
 pub(crate) const STAGED_REPLACEMENT: &str = "replacement.md";
 
+/// The finished copy `relocate_file` stages before giving it its name. Not a Markdown name, so the
+/// claimed source beside it can never have it.
+const STAGED_COPY: &str = "copy";
+
 /// Subdirectory holding the note `rewrite_file` claimed from the vault.
 ///
 /// Its own filename is the one thing in a rewrite transaction we do not control — a note
@@ -60,6 +64,8 @@ pub struct DirectoryRelocation {
     transaction_dir: PathBuf,
     ownership_marker: String,
     ownership_token: String,
+    /// Whether the manifest and the marker are still on disk.
+    recorded: bool,
 }
 
 #[derive(Debug)]
@@ -69,62 +75,93 @@ pub struct DirectoryRecoveryFailure {
 }
 
 impl DirectoryRelocation {
-    pub fn commit(self) -> Result<PathBuf, String> {
-        remove_ownership_marker(
+    /// Drop the record that the next start would finish the move from, and its marker in the
+    /// notebook. Nothing is left to finish once every note has its new category, and a note that
+    /// changes after that could only make recovery refuse. This process can still roll back.
+    pub fn forget_record(&mut self) -> Result<(), String> {
+        // In this order: a record whose marker is gone can never be settled.
+        cleanup_directory_manifest(&self.transaction_dir)
+            .map_err(|error| format!("Could not finish the notebook move: {error}"))?;
+        self.recorded = false;
+        if let Err(error) = remove_ownership_marker(
             &self.destination,
-            &self.ownership_marker,
-            &self.ownership_token,
-        )
-        .map_err(|error| {
-            format!(
-                "Repair required: notebook move completed, but ownership cleanup failed: {error}"
-            )
-        })?;
-        cleanup_directory_manifest(&self.transaction_dir).map_err(|error| {
-            format!(
-                "Repair required: notebook move completed, but its recovery manifest remains: {error}"
-            )
-        })?;
-        Ok(self.destination)
-    }
-
-    pub fn rollback(self) -> Result<(), String> {
-        if let Err(error) = verify_directory_owner(
-            &self.destination,
-            &self.source_identity,
             &self.ownership_marker,
             &self.ownership_token,
         ) {
+            log::warn!("Could not remove the marker of a finished notebook move: {error}");
+        }
+        Ok(())
+    }
+
+    /// Whether the notebook is still the one this move put there. While `source_identity` is
+    /// open, no other directory can have it.
+    fn verify_owner(&self) -> Result<(), String> {
+        if self.recorded {
+            return verify_directory_owner(
+                &self.destination,
+                &self.source_identity,
+                &self.ownership_marker,
+                &self.ownership_token,
+            );
+        }
+        match Handle::from_path(&self.destination) {
+            Ok(identity) if identity == self.source_identity => Ok(()),
+            Ok(_) => Err("directory identity changed".to_string()),
+            Err(error) => Err(format!("could not identify directory owner: {error}")),
+        }
+    }
+
+    pub fn rollback(self) -> Result<(), String> {
+        if let Err(error) = self.verify_owner() {
             return Err(format!(
                 "Repair required: notebook move rollback preserved an unowned destination: {error}"
             ));
         }
-        let mut failures = rollback_directory_rewrites(
-            &self.vault,
-            &self.destination,
-            &self.source_identity,
-            &self.ownership_marker,
-            &self.ownership_token,
-            self.rewrites.iter().rev(),
-        );
+        let mut failures = self.rollback_rewrites();
         if let Err(error) = fs::rename(&self.destination, &self.source) {
             failures.push(format!("could not restore notebook directory: {error}"));
         }
-        if failures.is_empty() {
-            remove_ownership_marker(&self.source, &self.ownership_marker, &self.ownership_token)?;
-            cleanup_directory_manifest(&self.transaction_dir)
-        } else {
-            Err(format!(
+        if !failures.is_empty() {
+            return Err(format!(
                 "Repair required: notebook move rollback incomplete: {}",
                 failures.join("; ")
-            ))
+            ));
         }
+        if self.recorded {
+            // In the order of `forget_record`.
+            cleanup_directory_manifest(&self.transaction_dir)?;
+            remove_ownership_marker(&self.source, &self.ownership_marker, &self.ownership_token)?;
+        }
+        Ok(())
+    }
+
+    fn rollback_rewrites(&self) -> Vec<String> {
+        let mut failures = Vec::new();
+        for rewrite in self.rewrites.iter().rev() {
+            if let Err(error) = self.verify_owner() {
+                failures.push(format!("destination ownership changed: {error}"));
+                break;
+            }
+            let path = self.destination.join(&rewrite.relative_path);
+            if let Err(error) = rewrite_file(&self.vault, &path, |current| {
+                if current == rewrite.after {
+                    Ok(rewrite.before.clone())
+                } else if current == rewrite.before {
+                    Ok(current.to_vec())
+                } else {
+                    Err("note changed during notebook-move rollback; it was preserved".to_string())
+                }
+            }) {
+                failures.push(format!("{}: {error}", path.display()));
+            }
+        }
+        failures
     }
 }
 
 /// Move a directory as one recoverable operation and durably rewrite its Markdown files.
 ///
-/// A manifest is synced before the directory changes location. Until `commit` succeeds,
+/// A manifest is synced before the directory changes location. Until `forget_record` succeeds,
 /// startup recovery can finish the destination rewrites without guessing which notes were
 /// updated. Rollback only touches the directory whose identity was captured here.
 pub fn relocate_directory(
@@ -197,32 +234,17 @@ pub fn relocate_directory(
             .collect(),
     };
     if let Err(error) = write_directory_manifest(&transaction_dir, &manifest) {
+        // Its last step can fail with the manifest in place.
+        let _ = cleanup_directory_manifest(&transaction_dir);
         let _ = remove_ownership_marker(&source, &ownership_marker, &ownership_token);
-        let _ = fs::remove_dir(&transaction_dir);
         return Err(error);
     }
 
     if let Err(error) = fs::rename(&source, &destination) {
-        let _ = remove_ownership_marker(&source, &ownership_marker, &ownership_token);
         let _ = cleanup_directory_manifest(&transaction_dir);
+        let _ = remove_ownership_marker(&source, &ownership_marker, &ownership_token);
         return Err(format!("Could not move notebook directory: {error}"));
     }
-    let destination_identity = Handle::from_path(&destination).map_err(|error| {
-        format!("Repair required: could not identify moved notebook directory: {error}")
-    })?;
-    if destination_identity != source_identity {
-        return Err(
-            "Repair required: the directory relocation destination is not the source directory"
-                .to_string(),
-        );
-    }
-    verify_directory_owner(
-        &destination,
-        &source_identity,
-        &ownership_marker,
-        &ownership_token,
-    )?;
-
     let transaction = DirectoryRelocation {
         vault,
         source,
@@ -232,7 +254,16 @@ pub fn relocate_directory(
         transaction_dir,
         ownership_marker,
         ownership_token,
+        recorded: true,
     };
+    if let Err(error) = transaction.verify_owner() {
+        return Err(match transaction.rollback() {
+            Ok(()) => format!("Could not verify the moved notebook: {error}"),
+            Err(rollback) => {
+                format!("Repair required: could not verify the moved notebook: {error}. {rollback}")
+            }
+        });
+    }
     for rewrite in &transaction.rewrites {
         let path = transaction.destination.join(&rewrite.relative_path);
         if let Err(error) = rewrite_file(&transaction.vault, &path, |current| {
@@ -591,42 +622,36 @@ where
             result_summary(cleanup)
         ));
     }
-    if let Some(parent) = source.parent() {
-        sync_directory(parent)
-            .map_err(|error| format!("Repair required: could not sync rewritten note: {error}"))?;
+    let installed = || {
+        ensure_unchanged(&source, &replacement_identity, &output_hash)
+            .map_err(|error| format!("the installed rewrite {error}"))
+    };
+    let settled = source
+        .parent()
+        .map_or(Ok(()), sync_directory)
+        .and_then(|_| sync_directory(&transaction_dir))
+        .map_err(|error| format!("could not sync the rewritten note: {error}"))
+        .and_then(|_| installed());
+    if let Err(error) = settled {
+        // Take the rewrite back, unless another writer already has the note.
+        return match installed()
+            .and_then(|_| remove_redundant_file(&source))
+            .and_then(|_| restore_recovery_source(&recovery_source, &source))
+        {
+            Ok(()) => {
+                cleanup_transaction_dir(&transaction_dir);
+                Err(format!("The note was not rewritten: {error}"))
+            }
+            Err(rollback) => Err(format!(
+                "Repair required: {error}. The original recovery copy was preserved: {rollback}"
+            )),
+        };
     }
-    sync_directory(&transaction_dir).map_err(|error| {
-        format!("Repair required: could not sync the rewrite recovery directory: {error}")
-    })?;
-    let mut installed = File::open(&source).map_err(|error| {
-        format!("Repair required: could not open the installed rewrite: {error}")
-    })?;
-    let installed_identity = Handle::from_file(installed.try_clone().map_err(|error| {
-        format!("Repair required: could not identify the installed rewrite: {error}")
-    })?)
-    .map_err(|error| {
-        format!("Repair required: could not identify the installed rewrite: {error}")
-    })?;
-    let mut installed_bytes = Vec::new();
-    installed
-        .read_to_end(&mut installed_bytes)
-        .map_err(|error| {
-            format!("Repair required: could not verify the installed rewrite: {error}")
-        })?;
-    if installed_identity != replacement_identity || digest(&installed_bytes) != output_hash {
-        return Err(
-            "Repair required: the installed rewrite was replaced or changed; the original recovery copy was preserved"
-                .to_string(),
-        );
+    // The new text is in place and safe, so what is left of the old one is litter, which the next
+    // start sweeps away when it cannot be removed here.
+    if let Err(error) = remove_redundant_file(&recovery_source) {
+        log::warn!("Could not remove the old copy of a rewritten note: {error}");
     }
-    remove_redundant_file(&recovery_source).map_err(|error| {
-        format!(
-            "Repair required: rewritten note is durable, but its recovery copy remains: {error}"
-        )
-    })?;
-    sync_directory(&transaction_dir).map_err(|error| {
-        format!("Repair required: could not sync recovery cleanup after rewrite: {error}")
-    })?;
     cleanup_transaction_dir(&transaction_dir);
     Ok(())
 }
@@ -666,34 +691,36 @@ where
     let source_hash = digest(&source_bytes);
     let output = rewrite(&source_bytes)?;
 
+    // Written in full before it gets its name: a note under its own name is never half written,
+    // whatever stops the app.
     let transaction_dir = create_staging_dir(&vault)?;
-    let (destination, mut destination_file) =
-        match reserve_destination(&destination_dir, preferred_name) {
-            Ok(reservation) => reservation,
-            Err(error) => {
-                let _ = fs::remove_dir(&transaction_dir);
-                return Err(error);
-            }
-        };
-    let destination_identity = Handle::from_file(
-        destination_file
-            .try_clone()
-            .map_err(|error| format!("Could not identify relocation destination: {error}"))?,
-    )
-    .map_err(|error| format!("Could not identify relocation destination: {error}"))?;
-    let publish = destination_file
-        .write_all(&output)
-        .and_then(|_| destination_file.set_permissions(source_metadata.permissions()))
-        .and_then(|_| destination_file.sync_all());
-    drop(destination_file);
-    if let Err(error) = publish {
-        return cleanup_before_claim_error(
-            &destination,
-            &destination_identity,
-            &transaction_dir,
-            format!("Could not publish relocated note: {error}"),
-        );
-    }
+    let staged = transaction_dir.join(STAGED_COPY);
+    let staged_identity = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .and_then(|mut file| {
+            file.write_all(&output)?;
+            file.set_permissions(source_metadata.permissions())?;
+            file.sync_all()?;
+            Handle::from_file(file)
+        });
+    let published = staged_identity
+        .map_err(|error| format!("Could not publish relocated note: {error}"))
+        .and_then(|identity| {
+            let name = |path: &Path| crate::durable::publish_new(&staged, path);
+            Ok((
+                claim_free_name(&destination_dir, preferred_name, name)?,
+                identity,
+            ))
+        });
+    let (destination, destination_identity) = match published {
+        Ok(published) => published,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&transaction_dir);
+            return Err(error);
+        }
+    };
     if let Err(error) = sync_directory(&destination_dir) {
         return cleanup_before_claim_error(
             &destination,
@@ -725,25 +752,28 @@ where
             format!("Could not claim relocation source: {error}"),
         );
     }
-    if let Some(parent) = source.parent() {
-        sync_directory(parent)
-            .map_err(|error| format!("Could not sync claimed source location: {error}"))?;
-    }
-
-    let claimed_identity = Handle::from_path(&recovery_source)
-        .map_err(|error| format!("Could not identify claimed relocation source: {error}"))?;
-    let claimed_bytes = fs::read(&recovery_source)
-        .map_err(|error| format!("Could not verify claimed relocation source: {error}"))?;
-    if claimed_identity != source_identity || digest(&claimed_bytes) != source_hash {
+    let verified = source
+        .parent()
+        .map_or(Ok(()), sync_directory)
+        .map_err(|error| format!("Could not sync claimed source location: {error}"))
+        .and_then(|_| {
+            ensure_unchanged(&recovery_source, &source_identity, &source_hash).map_err(|error| {
+                format!("The note changed during relocation, or could not be checked: it {error}")
+            })
+        });
+    if let Err(error) = verified {
         let restore = restore_recovery_source(&recovery_source, &source);
-        let cleanup = remove_owned_file(&destination, &destination_identity);
+        // Never both: the next start sweeps the staging folder, so the destination may by then be
+        // the only copy.
+        let cleanup = match &restore {
+            Ok(()) => remove_owned_file(&destination, &destination_identity),
+            Err(_) => Err("skipped, because the source was not recovered".to_string()),
+        };
         let _ = fs::remove_dir(&transaction_dir);
         return match (restore, cleanup) {
-            (Ok(()), Ok(())) => Err(
-                "The note changed during relocation; the current source was preserved".to_string(),
-            ),
+            (Ok(()), Ok(())) => Err(format!("{error}; the current source was preserved")),
             (restore, cleanup) => Err(format!(
-                "The note changed during relocation. Source recovery: {}. Destination cleanup: {}. Recovery artifact: {}",
+                "Repair required: {error}. Source recovery: {}. Destination cleanup: {}. Recovery artifact: {}",
                 result_summary(restore),
                 result_summary(cleanup),
                 recovery_source.display()
@@ -751,17 +781,28 @@ where
         };
     }
 
+    // The note is safe at its new place, so the claimed source is litter, which the next start
+    // sweeps away when it cannot be removed here.
     if let Err(error) = remove_redundant_file(&recovery_source) {
-        return Err(format!(
-            "Relocation destination is durable at {}, but a recoverable source copy remains at {}: {error}",
-            destination.display(),
-            recovery_source.display()
-        ));
+        log::warn!("Could not remove the old copy of a relocated note: {error}");
     }
     let _ = fs::remove_dir(&transaction_dir);
-    sync_directory(&destination_dir)
-        .map_err(|error| format!("Could not finish syncing relocation: {error}"))?;
     Ok(destination)
+}
+
+/// Check that a file is still the one this process put there or took, with the same bytes.
+fn ensure_unchanged(path: &Path, identity: &Handle, hash: &[u8; 32]) -> Result<(), String> {
+    let mut bytes = Vec::new();
+    let current = File::open(path)
+        .and_then(|mut file| {
+            file.read_to_end(&mut bytes)?;
+            Handle::from_file(file)
+        })
+        .map_err(|error| format!("could not be verified: {error}"))?;
+    if &current != identity || &digest(&bytes) != hash {
+        return Err("was replaced or changed by another writer".to_string());
+    }
+    Ok(())
 }
 
 fn canonical_directory(path: &Path, label: &str) -> Result<PathBuf, String> {
@@ -825,10 +866,17 @@ fn validate_preferred_name(name: &OsStr) -> Result<(), String> {
 
 /// Claim a free name in the vault's holding area, returning the path to rename onto.
 ///
-/// Shares `reserve_destination`'s policy so a rescued note collides the same way any other
+/// Shares `claim_free_name`'s policy so a rescued note collides the same way any other
 /// note does, and claims the name by creating it rather than by testing and hoping.
 pub(crate) fn reserve_holding_slot(holding: &Path, name: &OsStr) -> Result<PathBuf, String> {
-    reserve_destination(holding, name).map(|(path, _file)| path)
+    let reserve = |path: &Path| {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map(|_| ())
+    };
+    claim_free_name(holding, name, reserve)
 }
 
 /// Whether this transaction directory carries the manifest that authorizes replaying it.
@@ -836,10 +884,12 @@ pub(crate) fn is_manifest_transaction(transaction_dir: &Path) -> bool {
     transaction_dir.join(DIRECTORY_MANIFEST).is_file()
 }
 
-fn reserve_destination(
+/// Run `claim` on the preferred name, or on the first numbered one it does not find taken.
+fn claim_free_name(
     destination_dir: &Path,
     preferred_name: &OsStr,
-) -> Result<(PathBuf, File), String> {
+    claim: impl Fn(&Path) -> io::Result<()>,
+) -> Result<PathBuf, String> {
     let preferred = Path::new(preferred_name);
     let stem = preferred.file_stem().unwrap_or_else(|| OsStr::new("note"));
     let extension = preferred.extension();
@@ -856,12 +906,8 @@ fn reserve_destination(
             value
         };
         let destination = destination_dir.join(filename);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&destination)
-        {
-            Ok(file) => return Ok((destination, file)),
+        match claim(&destination) {
+            Ok(()) => return Ok(destination),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(format!("Could not reserve relocation destination: {error}")),
         }
@@ -1146,48 +1192,10 @@ fn cleanup_directory_manifest(transaction_dir: &Path) -> Result<(), String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("Could not remove directory-move manifest: {error}")),
     }
-    fs::remove_dir(transaction_dir)
-        .map_err(|error| format!("Could not remove directory-move recovery directory: {error}"))?;
-    if let Some(parent) = transaction_dir.parent() {
-        sync_directory(parent)
-            .map_err(|error| format!("Could not sync directory-move cleanup: {error}"))?;
-    }
+    // The manifest is what counts: the next start discards a folder without one.
+    let _ = fs::remove_dir(transaction_dir);
+    let _ = transaction_dir.parent().map(sync_directory);
     Ok(())
-}
-
-fn rollback_directory_rewrites<'a>(
-    vault: &Path,
-    destination: &Path,
-    destination_identity: &Handle,
-    ownership_marker: &str,
-    ownership_token: &str,
-    rewrites: impl Iterator<Item = &'a DirectoryRewrite>,
-) -> Vec<String> {
-    let mut failures = Vec::new();
-    for rewrite in rewrites {
-        if let Err(error) = verify_directory_owner(
-            destination,
-            destination_identity,
-            ownership_marker,
-            ownership_token,
-        ) {
-            failures.push(format!("destination ownership changed: {error}"));
-            break;
-        }
-        let path = destination.join(&rewrite.relative_path);
-        if let Err(error) = rewrite_file(vault, &path, |current| {
-            if current == rewrite.after {
-                Ok(rewrite.before.clone())
-            } else if current == rewrite.before {
-                Ok(current.to_vec())
-            } else {
-                Err("note changed during notebook-move rollback; it was preserved".to_string())
-            }
-        }) {
-            failures.push(format!("{}: {error}", path.display()));
-        }
-    }
-    failures
 }
 
 /// Best-effort teardown of a `rewrite_file` transaction directory, once nothing upstream
@@ -1201,20 +1209,24 @@ fn rollback_directory_rewrites<'a>(
 /// own, pre-claim, call sites — safe there because the real note is provably still in the
 /// vault at that point — but that would be wrong here for exactly the reason above.
 fn cleanup_transaction_dir(transaction_dir: &Path) {
+    let claimed = fs::remove_dir(transaction_dir.join(CLAIMED_DIR));
+    if claimed.is_err_and(|error| error.kind() != io::ErrorKind::NotFound) {
+        // The next start needs the origin marker to put the claimed note back.
+        return;
+    }
     let _ = fs::remove_file(transaction_dir.join(ORIGIN_MARKER));
-    let _ = fs::remove_dir(transaction_dir.join(CLAIMED_DIR));
     let _ = fs::remove_dir(transaction_dir);
 }
 
 fn restore_recovery_source(recovery: &Path, source: &Path) -> Result<(), String> {
-    fs::hard_link(recovery, source).map_err(|error| {
+    crate::durable::publish_new(recovery, source).map_err(|error| {
         format!("could not restore without overwriting another writer ({error})")
     })?;
     if let Some(parent) = source.parent() {
         sync_directory(parent)
             .map_err(|error| format!("Could not sync restored source: {error}"))?;
     }
-    remove_redundant_file(recovery)
+    Ok(())
 }
 
 fn cleanup_destination_error<T>(

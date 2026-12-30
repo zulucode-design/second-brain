@@ -87,6 +87,38 @@ pub fn replace(path: &Path, data: &[u8], mode: Mode) -> Result<(), String> {
     result
 }
 
+/// Move a finished file to `destination` in one step, so that nobody sees a part of it there, and
+/// only if that name is free: otherwise this fails with `AlreadyExists`.
+///
+/// The caller syncs the destination's directory.
+#[cfg(not(windows))]
+pub fn publish_new(source: &Path, destination: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(source, destination) {
+        Ok(()) => {
+            // The file has its name. A second one for it in the caller's scratch folder is litter.
+            let _ = std::fs::remove_file(source);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
+        // shortcut: a filesystem without hard links (exFAT, some network mounts) shows an empty
+        // file for a moment, use renameat2 with RENAME_NOREPLACE if that proves to matter.
+        Err(_) => {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(destination)?;
+            std::fs::rename(source, destination).inspect_err(|_| {
+                let _ = std::fs::remove_file(destination);
+            })
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn publish_new(source: &Path, destination: &Path) -> std::io::Result<()> {
+    move_file(source, destination, 0)
+}
+
 #[cfg(not(windows))]
 fn atomic_replace(source: &Path, destination: &Path) -> Result<(), String> {
     std::fs::rename(source, destination).map_err(|error| error.to_string())
@@ -94,9 +126,14 @@ fn atomic_replace(source: &Path, destination: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn atomic_replace(source: &Path, destination: &Path) -> Result<(), String> {
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    move_file(source, destination, MOVEFILE_REPLACE_EXISTING).map_err(|error| error.to_string())
+}
+
+#[cfg(windows)]
+fn move_file(source: &Path, destination: &Path, flags: u32) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
 
     #[link(name = "kernel32")]
@@ -114,13 +151,12 @@ fn atomic_replace(source: &Path, destination: &Path) -> Result<(), String> {
     const ERROR_SHARING_VIOLATION: i32 = 32;
 
     for attempt in 1..=REPLACE_ATTEMPTS {
-        // SAFETY: both buffers are NUL-terminated, remain alive for the call, and the flags
-        // request an atomic replacement with write-through durability.
+        // SAFETY: both buffers are NUL-terminated and remain alive for the call.
         let replaced = unsafe {
             MoveFileExW(
                 source.as_ptr(),
                 destination.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                flags | MOVEFILE_WRITE_THROUGH,
             )
         };
         if replaced != 0 {
@@ -132,7 +168,7 @@ fn atomic_replace(source: &Path, destination: &Path) -> Result<(), String> {
             Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
         );
         if !transient || attempt == REPLACE_ATTEMPTS {
-            return Err(error.to_string());
+            return Err(error);
         }
         std::thread::sleep(REPLACE_RETRY_WAIT);
     }

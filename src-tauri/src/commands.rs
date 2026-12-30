@@ -1891,10 +1891,29 @@ pub fn move_note(
         .lock()
         .map_err(|error| error.to_string())?;
     refuse_while_catching_up(&state)?;
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
+    let vault_path = {
+        let config = state.config.lock().map_err(|e| e.to_string())?;
+        config
+            .active_vault
+            .as_ref()
+            .ok_or("No active vault")?
+            .clone()
+    };
 
-    let outcome = operations::move_note_with_outcome(vault_path, &note_path, &dest_notebook)?;
+    let outcome = match operations::move_note_with_outcome(&vault_path, &note_path, &dest_notebook)
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            record_transaction_repair_if_needed(
+                &state,
+                &vault_path,
+                "move-note",
+                vec![note_path, dest_notebook],
+                &error,
+            );
+            return Err(error);
+        }
+    };
 
     let mut warnings = Vec::new();
     record_projection_warning(
@@ -1902,7 +1921,7 @@ pub fn move_note(
         "Search projection",
         reindex_moved_note_now(
             &state,
-            vault_path,
+            &vault_path,
             &note_path,
             &outcome.path,
             &outcome.rewritten_paths,
