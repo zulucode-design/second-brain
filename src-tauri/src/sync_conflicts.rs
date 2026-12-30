@@ -92,13 +92,15 @@ fn trash_path(vault: &Path, source: &Path) -> Result<PathBuf, String> {
 
 /// Take from the conflict copy, which is about to become the note, the access that the note does
 /// not give.
-#[cfg(unix)]
-fn drop_wider_access(conflict: &Path, note: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = |path| std::fs::metadata(path).map(|found| found.permissions().mode());
-    let (copy, note) = (mode(conflict)?, mode(note)?);
-    if copy & note != copy {
-        std::fs::set_permissions(conflict, std::fs::Permissions::from_mode(copy & note))?;
+fn drop_wider_access(_conflict: &Path, _note: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path| std::fs::metadata(path).map(|found| found.permissions().mode());
+        let (copy, note) = (mode(_conflict)?, mode(_note)?);
+        if copy & note != copy {
+            std::fs::set_permissions(_conflict, std::fs::Permissions::from_mode(copy & note))?;
+        }
     }
     Ok(())
 }
@@ -117,11 +119,6 @@ fn resolve_files(vault: &Path, conflict: &Path, choice: ConflictChoice) -> Resul
                 .map_err(|error| format!("Could not archive conflict copy: {error}"))?
         }
         ConflictChoice::Conflict => {
-            #[cfg(unix)]
-            if original.exists() {
-                drop_wider_access(conflict, &original)
-                    .map_err(|error| format!("Could not keep the note as private: {error}"))?;
-            }
             let archived = original
                 .exists()
                 .then(|| trash_path(vault, &original))
@@ -130,7 +127,12 @@ fn resolve_files(vault: &Path, conflict: &Path, choice: ConflictChoice) -> Resul
                 rename_new(&original, archived)
                     .map_err(|error| format!("Could not preserve original: {error}"))?;
             }
-            if let Err(error) = rename_new(conflict, &original) {
+            let chosen = match &archived {
+                Some(archived) => drop_wider_access(conflict, archived),
+                None => Ok(()),
+            }
+            .and_then(|()| rename_new(conflict, &original));
+            if let Err(error) = chosen {
                 let undone = archived.map_or(Ok(()), |archived| {
                     rename_new(&archived, &original)
                         .map_err(|undo| format!(". The current version is in Trash: {undo}"))
@@ -258,6 +260,23 @@ mod tests {
             .unwrap()
             .path();
         assert_eq!(std::fs::read_to_string(archived).unwrap(), "current");
+        std::fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_conflict_copy_that_cannot_be_chosen_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let (vault, original, conflict) = conflict_fixture();
+        for (path, mode) in [(&original, 0o600), (&conflict, 0o644)] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        std::fs::create_dir(vault.join(".helixnotes")).unwrap();
+        std::fs::write(vault.join(".helixnotes/trash"), "not a folder").unwrap();
+        resolve_files(&vault, &conflict, ConflictChoice::Conflict).unwrap_err();
+        let mode = std::fs::metadata(&conflict).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        assert_eq!(std::fs::read_to_string(original).unwrap(), "current");
         std::fs::remove_dir_all(vault).unwrap();
     }
 
