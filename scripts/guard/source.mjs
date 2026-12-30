@@ -291,18 +291,30 @@ function imported(tree, path = []) {
   });
 }
 
+/** Where a `use` holds: from the brace around `at` to its end, as offsets of the file. */
+function scopeOf({ code, from }, at) {
+  let [start, depth] = [at, 0];
+  while (start > 0 && depth >= 0) {
+    start -= 1;
+    depth += code[start] === '}' ? 1 : code[start] === '{' ? -1 : 0;
+  }
+  return depth < 0 ? [from[start], from[closing(code, start) - 1]] : [0, Infinity];
+}
+
 /** Canonical Rust in which a call through an imported name shows its whole path, as `std::fs::write(` for `write(`. */
-function withPaths({ code, from }, whole) {
-  const uses = Map.groupBy([...whole.code.matchAll(/(?<=^|[;{}\])]|\bpub )use\b ?([^;]*);/g)].flatMap(({ 1: tree, index }) => imported(tree).map((one) => ({ ...one, at: whole.from[index] }))), ({ local }) => local);
+function withPaths({ code, from }, seen) {
+  const uses = Map.groupBy([...seen.code.matchAll(/(?<=^|[;{}\])]|\bpub )use\b ?([^;]*);/g)].flatMap(({ 1: tree, index }) => { const scope = scopeOf(seen, index); return imported(tree).map((one) => ({ ...one, scope })); }), ({ local }) => local);
   let out = '';
   const back = [];
   let done = 0;
   const copy = (end) => { out += code.slice(done, end); while (done < end) back.push(from[done++]); };
-  for (const { 0: word, index } of code.matchAll(/(?<![\w.:$]|\bfn )\w+(?=::|\()/g)) {
-    const meant = uses.get(word);
-    if (!meant) continue;
-    // Two scopes may each have a name of this kind. The one before the call and nearest to it counts.
-    const { path } = meant.findLast(({ at }) => at < from[index]) ?? meant[0];
+  for (const { 0: word, index } of code.matchAll(/(?<![\w.$]|::|\bfn )\w+(?=::|\(|=Default::default\()/g)) {
+    const meant = (uses.get(word) ?? []).filter(({ scope: [start, end] }) => start <= from[index] && from[index] < end);
+    if (!meant.length) continue;
+    // The innermost scope counts. Where two systems import one name there, the library's is judged, not our own.
+    const inner = Math.max(...meant.map(({ scope }) => scope[0]));
+    const nearest = meant.filter(({ scope }) => scope[0] === inner);
+    const { path } = nearest.find(({ path: one }) => !/^(?:crate|super|self)\b/.test(one)) ?? nearest[0];
     copy(index);
     out += path;
     for (let i = 1; i <= path.length; i += 1) back.push(from[index + (i === path.length ? word.length : 1) - 1]);
@@ -363,8 +375,9 @@ export function rust(path, text) {
       tests += blank(all.slice(from, start)) + all.slice(start, end);
       from = end;
     }
-    const part = (masked) => ({ path, text, ...withPaths(canonical(masked, true), whole) });
-    parsed.set(text, { path, all, shipped: part(code + all.slice(from)), tests: part(tests + blank(all.slice(from))) });
+    // What ships sees no import that only tests have.
+    const shipped = canonical(code + all.slice(from), true);
+    parsed.set(text, { path, all, shipped: { path, text, ...withPaths(shipped, shipped) }, tests: { path, text, ...withPaths(canonical(tests + blank(all.slice(from)), true), whole) } });
   }
   return parsed.get(text);
 }

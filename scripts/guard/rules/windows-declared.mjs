@@ -42,7 +42,11 @@ export default {
       const { app } = parsed(path);
       know(path, 'app', app);
       know(path, 'security', app?.security);
-      for (const window of app?.windows ?? []) know(path, 'window', window);
+      for (const window of app?.windows ?? []) {
+        know(path, 'window', window);
+        // A capability is for the app's own pages unless it says otherwise.
+        if (/^[a-z][\w+.-]*:/i.test(window.url ?? '')) strange(path, `the address ${window.url} of a window`);
+      }
       return [path, app?.windows];
     }));
     const capabilities = [];
