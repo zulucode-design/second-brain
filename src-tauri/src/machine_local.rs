@@ -559,7 +559,18 @@ fn move_onto(source: &Path, destination: &Path) -> Result<(), String> {
     if std::fs::rename(source, destination).is_ok() {
         return Ok(());
     }
-    copy_recursively(source, destination)
+    move_by_copy(source, destination)
+}
+
+/// The destination gets its name once all of it is there: `move_path` takes one that exists for a
+/// finished move, and deletes the source.
+fn move_by_copy(source: &Path, destination: &Path) -> Result<(), String> {
+    let copy = destination.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    copy_recursively(source, &copy)
+        .and_then(|()| std::fs::rename(&copy, destination))
+        .inspect_err(|_| {
+            let _ = remove_any(&copy);
+        })
         .map_err(|error| format!("Could not migrate vault state out of the vault: {error}"))?;
     remove_any(source).map_err(|error| format!("Could not clear migrated vault state: {error}"))
 }
@@ -581,13 +592,38 @@ fn copy_recursively(source: &Path, destination: &Path) -> std::io::Result<()> {
         }
         Ok(())
     } else {
-        std::fs::copy(source, destination).map(|_| ())
+        crate::durable::copy(source, destination)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn state_copied_to_another_disk_is_there_whole_or_not_at_all() {
+        crate::fault_sweep::interrupt(
+            |folder| {
+                std::fs::create_dir(folder.join("old")).unwrap();
+                std::fs::write(folder.join("old/one.json"), "one").unwrap();
+                std::fs::write(folder.join("old/two.json"), "two").unwrap();
+            },
+            |folder| drop(move_by_copy(&folder.join("old"), &folder.join("new"))),
+            |folder, step| {
+                let read = |path: &str| std::fs::read_to_string(folder.join(path)).ok();
+                let new = folder.join("new");
+                if new.exists() {
+                    // The next start takes what is there for all of it, and drops the old one.
+                    assert_eq!(read("new/one.json").as_deref(), Some("one"), "{step}");
+                    assert_eq!(read("new/two.json").as_deref(), Some("two"), "{step}");
+                } else {
+                    assert_eq!(read("old/one.json").as_deref(), Some("one"), "{step}");
+                    assert_eq!(read("old/two.json").as_deref(), Some("two"), "{step}");
+                }
+            },
+        );
+    }
 
     /// A vault directory with the legacy layout: machine-local state still inside
     /// `.helixnotes/`, exactly as an app built before this change would leave it.
