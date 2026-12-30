@@ -399,6 +399,12 @@ fn recover_notebook_move(
     transaction_dir: &Path,
     whole: bool,
 ) -> Result<(), RecoveryFailure> {
+    let name = transaction_dir.file_name().unwrap_or_default();
+    if crate::durable::is_temporary_name(name) {
+        // A copy on its way here from the vault, where the whole of it still is.
+        let _ = fs::remove_dir_all(transaction_dir);
+        return Ok(());
+    }
     let manifest_path = transaction_dir.join(DIRECTORY_MANIFEST);
     match fs::metadata(&manifest_path) {
         // Before #61 the final manifest path was created before its bytes were
@@ -981,7 +987,11 @@ fn validate_preferred_name(name: &OsStr) -> Result<(), String> {
 
 /// Whether this transaction directory carries the manifest that authorizes replaying it.
 pub(crate) fn is_manifest_transaction(transaction_dir: &Path) -> Result<bool, String> {
-    is_there(&transaction_dir.join(DIRECTORY_MANIFEST))
+    match fs::metadata(transaction_dir.join(DIRECTORY_MANIFEST)) {
+        Ok(_) => Ok(true),
+        Err(error) if is_absent(&error) => Ok(false),
+        Err(error) => Err(format!("could not look for a move manifest: {error}")),
+    }
 }
 
 /// Whether a rename failed because the two folders are on different filesystems: a mounted one or
@@ -1796,7 +1806,7 @@ fn result_summary(result: Result<(), String>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::sync::{Arc, Barrier};
@@ -2101,9 +2111,24 @@ mod tests {
         }
     }
 
+    /// The app died while it copied a record here from the vault.
+    #[test]
+    fn an_unfinished_copy_of_a_record_is_not_taken_for_one() {
+        let root = vault("unfinished-copy");
+        let records = crate::machine_local::relocation_dir(&root).unwrap();
+        let copy = records.join(crate::durable::temporary_name());
+        fs::create_dir(&copy).unwrap();
+        fs::write(copy.join(DIRECTORY_MANIFEST), "{\"sour").unwrap();
+
+        assert!(recover_interrupted(&root).1.is_empty());
+
+        assert_eq!(move_records(&root), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// Move the folder at `from` to `to`, and put a link to it in its place: a junction on Windows,
     /// where a symlink needs rights that a test may not have.
-    fn move_and_link(from: &Path, to: &Path) {
+    pub(crate) fn move_and_link(from: &Path, to: &Path) {
         fs::rename(from, to).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(to, from).unwrap();
