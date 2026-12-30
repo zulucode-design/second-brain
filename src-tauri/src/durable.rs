@@ -402,6 +402,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_copy_of_a_read_only_file_replaces_one_only_where_it_may() {
+        let dir = scratch();
+        let (source, taken) = (dir.join("source"), dir.join("taken"));
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::write(&taken, b"old").unwrap();
+        let writable = std::fs::metadata(&source).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&source, read_only).unwrap();
+
+        let error = copy_new(&source, &taken).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&taken).unwrap(), b"old");
+        copy(&source, &taken).unwrap();
+        assert_eq!(std::fs::read(&taken).unwrap(), b"new");
+        assert_eq!(entries(&dir), 2, "no temporary is left behind");
+
+        for path in [&source, &taken] {
+            std::fs::set_permissions(path, writable.clone()).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn rename_new_moves_a_folder_and_refuses_a_name_that_is_taken() {
         type Rename = fn(&Path, &Path) -> std::io::Result<()>;
         let renames: &[Rename] = &[
