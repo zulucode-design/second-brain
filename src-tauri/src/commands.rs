@@ -648,10 +648,10 @@ fn open_vault_path(
 
     // Replace the configured vault only after the new one is ready. The old directory is
     // never modified or deleted by this configuration change.
+    let mut config = state.config.lock().map_err(|e| e.to_string())?;
     let mut search_slot = state.search_index.lock().map_err(|e| e.to_string())?;
     let mut semantic_slot = state.semantic_index.lock().map_err(|e| e.to_string())?;
     let mut watcher_slot = state.watcher.lock().map_err(|e| e.to_string())?;
-    let mut config = state.config.lock().map_err(|e| e.to_string())?;
     let mut next = config.clone();
     let name = Path::new(&path)
         .file_name()
@@ -1019,8 +1019,7 @@ pub fn rename_notebook(
         .lock()
         .map_err(|error| error.to_string())?;
     refuse_while_catching_up(&state)?;
-    let config = state.config.lock().map_err(|error| error.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
+    let vault_path = &active_vault(&state)?;
     let active_note = match active_note_path.as_ref() {
         Some(active) => {
             let suffix = active
@@ -1348,8 +1347,7 @@ pub fn create_note(
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
+    let vault_path = &active_vault(&state)?;
     let entry = operations::create_note(vault_path, notebook_relative.as_deref(), &title)?;
 
     index_note_now(&state, vault_path, &entry.path)?;
@@ -1490,6 +1488,98 @@ pub fn append_to_similar_note(
                 format!("Added to the note, but your capture could not be moved to trash: {error}")
             }),
     )
+}
+
+#[cfg(test)]
+mod lock_order_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Run `command` while the semantic index slot is taken, as it is while a vault opens, and
+    /// look at the config lock once `done` says that the files are as the command leaves them.
+    fn frees_config_before_the_indexes(
+        done: impl Fn(&Path) -> bool,
+        command: impl FnOnce(State<'_, AppState>, &Path) -> Result<(), String> + Send,
+    ) {
+        let vault = std::env::temp_dir().join(format!("sb-lock-order-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(vault.join("Projects/Kit")).unwrap();
+        let vault = crate::vault::path::canonicalize(&vault, "test vault").unwrap();
+        operations::ensure_vault_structure(vault.to_str().unwrap()).unwrap();
+        std::fs::create_dir_all(vault.join(".helixnotes/unfiled")).unwrap();
+        for note in ["Projects/Plan.md", ".helixnotes/unfiled/Loose.md"] {
+            std::fs::write(vault.join(note), "---\nid: 1\ntitle: A\n---\nText\n").unwrap();
+        }
+        let app = tauri::test::mock_app();
+        app.manage(AppState::new(AppConfig {
+            active_vault: Some(vault.to_string_lossy().into_owned()),
+            ..Default::default()
+        }));
+        let state = app.state::<AppState>();
+
+        let slot = state.semantic_index.lock().unwrap();
+        let (handle, root) = (app.handle(), &vault);
+        std::thread::scope(|threads| {
+            let running = threads.spawn(move || command(handle.state::<AppState>(), root));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let wait = |ready: &dyn Fn() -> bool| {
+                while !ready() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                ready()
+            };
+            let changed = wait(&|| done(&vault));
+            let free = wait(&|| state.config.try_lock().is_ok());
+            let waiting = !running.is_finished();
+            drop(slot);
+            running.join().unwrap().unwrap();
+            assert!(changed, "the command changed no file");
+            assert!(waiting, "the command does not use the semantic index");
+            assert!(free, "the config lock is held while the index is waited for");
+        });
+        std::fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn renaming_a_notebook() {
+        frees_config_before_the_indexes(
+            |vault| vault.join("Projects/Set").is_dir(),
+            |state, vault| {
+                let kit = vault.join("Projects/Kit").to_string_lossy().into_owned();
+                rename_notebook(state, kit, "Set".into(), None).map(drop)
+            },
+        );
+    }
+
+    #[test]
+    fn creating_a_note() {
+        frees_config_before_the_indexes(
+            |vault| vault.join("Projects/New.md").is_file(),
+            |state, _| create_note(state, Some("Projects".into()), "New".into()).map(drop),
+        );
+    }
+
+    #[test]
+    fn filing_a_note() {
+        frees_config_before_the_indexes(
+            |vault| vault.join("Areas/Loose.md").is_file(),
+            |state, vault| {
+                let note = vault.join(".helixnotes/unfiled/Loose.md");
+                let note = note.to_string_lossy().into_owned();
+                file_unfiled_note(state, note, "Areas".into()).map(drop)
+            },
+        );
+    }
+
+    #[test]
+    fn deleting_a_note() {
+        frees_config_before_the_indexes(
+            |vault| !vault.join("Projects/Plan.md").exists(),
+            |state, vault| {
+                let note = vault.join("Projects/Plan.md");
+                delete_note(state, note.to_string_lossy().into_owned())
+            },
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1769,8 +1859,7 @@ pub fn file_unfiled_note(
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
+    let vault_path = &active_vault(&state)?;
     let new_path = operations::file_unfiled_note(vault_path, &note_path, &category)?;
 
     index_note_now(&state, vault_path, &new_path)?;
@@ -1850,8 +1939,7 @@ fn delete_note_held(
     let _notion_deletions = state.notion_deletions.try_lock().map_err(|_| {
         "Notion is processing deletions; try the note deletion again in a moment".to_string()
     })?;
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
+    let vault_path = &active_vault(state)?;
 
     // Before the file goes: the note id that identifies its Notion page lives inside it,
     // and once it is deleted there is nothing left to read. Deleting the map entry here
