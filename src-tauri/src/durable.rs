@@ -28,16 +28,6 @@ pub enum Mode {
 }
 
 pub fn replace(path: &Path, data: &[u8], mode: Mode) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("{} has no valid filename", path.display()))?;
-    let temporary = parent.join(format!(".{filename}.{}.tmp", uuid::Uuid::new_v4()));
-
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -45,11 +35,8 @@ pub fn replace(path: &Path, data: &[u8], mode: Mode) -> Result<(), String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-
-    let result = (|| {
-        let mut file = options
-            .open(&temporary)
-            .map_err(|error| error.to_string())?;
+    stage(path, Name::Any, |temporary| {
+        let mut file = options.open(temporary)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -58,33 +45,79 @@ pub fn replace(path: &Path, data: &[u8], mode: Mode) -> Result<(), String> {
                 Mode::Shared => std::fs::metadata(path).ok().map(|meta| meta.permissions()),
             };
             if let Some(permissions) = permissions {
-                file.set_permissions(permissions)
-                    .map_err(|error| error.to_string())?;
+                file.set_permissions(permissions)?;
             }
         }
         #[cfg(not(unix))]
         let _ = mode;
-        file.write_all(data).map_err(|error| error.to_string())?;
-        file.sync_all().map_err(|error| error.to_string())?;
-        drop(file);
+        file.write_all(data)?;
+        file.sync_all()?;
 
         #[cfg(test)]
         if tests::FAIL_BEFORE_REPLACE.with(|fail| fail.get()) {
-            return Err("injected failure before replace".to_string());
+            return Err(std::io::Error::other("injected failure before replace"));
         }
-
-        atomic_replace(&temporary, path)?;
-        #[cfg(unix)]
-        std::fs::File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| error.to_string())?;
         Ok(())
-    })();
+    })
+    .map_err(|error| error.to_string())
+}
 
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+/// Create a file that nobody ever sees a part of. Fails with `AlreadyExists` if there is one.
+pub fn create(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    stage(path, Name::Free, |temporary| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(temporary)?;
+        file.write_all(data)?;
+        file.sync_all()
+    })
+}
+
+/// Whether a finished file may take the place of another one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Name {
+    Any,
+    Free,
+}
+
+/// Let `fill` make a whole file beside `path`, and then give it that name.
+fn stage(
+    path: &Path,
+    name: Name,
+    fill: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    // Sync ignores hidden `.tmp` files. Without the file's name in it, which may be as long as the
+    // filesystem allows.
+    let temporary = path.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    fill(&temporary)
+        .and_then(|()| match name {
+            Name::Any => atomic_replace(&temporary, path),
+            Name::Free => publish_new(&temporary, path),
+        })
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&temporary);
+        })?;
+    sync_folder_of(path).inspect_err(|_| {
+        if name == Name::Free {
+            let _ = std::fs::remove_file(path);
+        }
+    })
+}
+
+/// Make the names in the folder of `path` last. NTFS has no such flush.
+#[cfg(unix)]
+pub fn sync_folder_of(path: &Path) -> std::io::Result<()> {
+    let folder = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::File::open(folder)?.sync_all()
+}
+
+#[cfg(not(unix))]
+pub fn sync_folder_of(_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Move a finished file to `destination` in one step, so that nobody sees a part of it there, and
@@ -188,14 +221,14 @@ fn rename_if_free(source: &Path, destination: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn atomic_replace(source: &Path, destination: &Path) -> Result<(), String> {
-    std::fs::rename(source, destination).map_err(|error| error.to_string())
+fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::rename(source, destination)
 }
 
 #[cfg(windows)]
-fn atomic_replace(source: &Path, destination: &Path) -> Result<(), String> {
+fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-    move_file(source, destination, MOVEFILE_REPLACE_EXISTING).map_err(|error| error.to_string())
+    move_file(source, destination, MOVEFILE_REPLACE_EXISTING)
 }
 
 #[cfg(windows)]

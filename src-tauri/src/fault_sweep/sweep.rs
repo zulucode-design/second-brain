@@ -31,6 +31,8 @@ pub type App = tauri::App<tauri::test::MockRuntime>;
 pub type Tree = BTreeMap<String, Option<String>>;
 
 const MACHINE: &str = "machine/";
+/// When every note of the vault was made.
+const MADE: &str = "2026-01-01T00:00:00Z";
 const STAGING: &str = ".helixnotes/staging/";
 const RELOCATION: &str = "machine/relocation/";
 /// Written by opening a vault, or telling the user what happened. No operation answers for them.
@@ -64,6 +66,7 @@ const NOTES: [(&str, &str); 7] = [
     ("Resources/Plan 1.md", "Somebody else's note."),
 ];
 
+const NOT_THE_APPS: &str = "not the app's";
 /// Files the app did not write, next to where it writes its own and named like them.
 const FOREIGN: [&str; 8] = [
     "Projects/.Plan.md.tmp",
@@ -115,14 +118,14 @@ impl Vault {
             let category = path.split('/').next().unwrap();
             vault.write(
                 path,
-                &format!("---\nid: id-{title}\ntitle: {title}\ncategory: {category}\ncreated: 2026-01-01T00:00:00Z\nmodified: 2026-01-01T00:00:00Z\n---\n{body}\n\nThe end.\n"),
+                &format!("---\nid: id-{title}\ntitle: {title}\ncategory: {category}\ncreated: {MADE}\nmodified: {MADE}\n---\n{body}\n\nThe end.\n"),
             );
         }
         for (path, text) in STATE {
             vault.write(path, text);
         }
         for path in FOREIGN {
-            vault.write(path, "not the app's");
+            vault.write(path, NOT_THE_APPS);
         }
         vault
     }
@@ -162,9 +165,12 @@ impl Vault {
                     if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                         return json.to_string();
                     }
-                    String::from_utf8_lossy(&bytes)
+                    // A new note has a new id.
+                    without_ids(&String::from_utf8_lossy(&bytes))
                         .lines()
                         .filter(|line| !line.starts_with("modified:"))
+                        // Only a new note was made at another time than the vault's.
+                        .filter(|line| !line.starts_with("created:") || line.contains(MADE))
                         .collect::<Vec<_>>()
                         .join("\n")
                 });
@@ -226,9 +232,13 @@ fn without_ids(text: &str) -> String {
     use std::sync::LazyLock;
     static ID: LazyLock<regex::Regex> = LazyLock::new(|| {
         let uuid = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}";
-        regex::Regex::new(&format!(r"{uuid}|\d{{17}}|\d{{8}}-\d{{6}}-[0-9A-F]{{7}}")).unwrap()
+        let snapshot = r"\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d";
+        regex::Regex::new(&format!(
+            r"{uuid}|{snapshot}|\d{{17}}|\d{{14}}|\d{{8}}-\d{{6}}-[0-9A-F]{{7}}"
+        ))
+        .unwrap()
     });
-    if text.len() < 17 {
+    if text.len() < 14 {
         return text.to_string();
     }
     ID.replace_all(text, "<id>").into_owned()
@@ -274,7 +284,9 @@ fn difference(now: &Tree, expected: &Tree) -> String {
 fn damage(now: &Tree, before: &Tree, after: &Tree) -> Vec<String> {
     let mut found = Vec::new();
     for (path, text) in now.iter().filter(|(path, _)| is_note(path)) {
-        if text.as_ref().is_some_and(|text| !is_whole(text)) {
+        // A new one is whole when it is what the operation makes of it.
+        let made = after.get(path) == Some(text);
+        if text.as_ref().is_some_and(|text| !made && !is_whole(text)) {
             found.push(format!("{path} is cut short"));
         }
     }
@@ -296,7 +308,8 @@ fn damage(now: &Tree, before: &Tree, after: &Tree) -> Vec<String> {
             // A notebook takes the files in it along.
             let moved = after.get(path) != before.get(path)
                 && now.iter().any(|(at, text)| {
-                    at.rsplit('/').next() == path.rsplit('/').next() && *text == before[path]
+                    at.rsplit('/').next() == path.rsplit('/').next()
+                        && text.as_deref() == Some(NOT_THE_APPS)
                 });
             if !moved {
                 found.push(format!("{path}, which is not the app's, did not survive"));

@@ -23,9 +23,21 @@ const LITTER: Known = Known {
 const MARKER_FIRST: &str = "no issue yet: the marker is written before the record that names it";
 const MARKER_LAST: &str = "no issue yet: the marker outlives the record that names it by one step";
 
-const ONE_DELETE: &str =
-    "no issue yet: a file made by `write_new_file_durable` first has a second \
+const ONE_DELETE: &str = "no issue yet: a file made by `durable::create` first has a second \
      name, and a failed delete of that is not worth failing a finished operation";
+
+const IN_AREAS: Known = Known {
+    fault: "error: it said that it worked, but Areas/.<id>.tmp is there",
+    why: ONE_DELETE,
+};
+const IN_TRASH: Known = Known {
+    fault: "error: it said that it worked, but .helixnotes/trash/.<id>.tmp is there",
+    why: ONE_DELETE,
+};
+const IN_ATTACHMENTS: Known = Known {
+    fault: "error: it said that it worked, but .helixnotes/attachments/.<id>.tmp is there",
+    why: ONE_DELETE,
+};
 
 #[test]
 fn rename_note() {
@@ -179,15 +191,7 @@ fn delete_note() {
         "delete_note",
         |_| {},
         |vault| commands::delete_note(vault.state(), vault.at("Projects/Plan.md")),
-        &[
-            TWICE,
-            HALF_DONE,
-            LITTER,
-            Known {
-                fault: "error: it said that it worked, but .helixnotes/trash/.<id>.tmp is there",
-                why: ONE_DELETE,
-            },
-        ],
+        &[TWICE, HALF_DONE, LITTER, IN_TRASH],
     );
 }
 
@@ -264,13 +268,67 @@ fn save_note_in_conflict() {
         "save_note_in_conflict",
         |_| {},
         |vault| save(vault, "an older one", true),
-        &[
-            LITTER,
-            Known {
-                fault: "error: it said that it worked, but Areas/.<id>.tmp is there",
-                why: ONE_DELETE,
-            },
-        ],
+        &[LITTER, IN_AREAS],
+    );
+}
+
+#[test]
+fn create_note() {
+    sweep(
+        "create_note",
+        |_| {},
+        |vault| {
+            commands::create_note(vault.state(), Some("Areas".into()), "One".into()).map(|_| ())
+        },
+        &[LITTER, IN_AREAS],
+    );
+}
+
+#[test]
+fn duplicate_note() {
+    sweep(
+        "duplicate_note",
+        |_| {},
+        |vault| commands::duplicate_note(vault.state(), vault.at("Areas/One.md")).map(|_| ()),
+        &[LITTER, IN_AREAS],
+    );
+}
+
+#[test]
+fn create_version() {
+    sweep(
+        "create_version",
+        |_| {},
+        |vault| commands::create_version(vault.state(), vault.at("Areas/One.md"), "id-One".into()),
+        &[LITTER, Known {
+            fault: "error: it said that it worked, but .helixnotes/history/id-One/.<id>.tmp is there",
+            why: ONE_DELETE,
+        }],
+    );
+}
+
+#[test]
+fn save_attachment() {
+    sweep(
+        "save_attachment",
+        |_| {},
+        |vault| {
+            commands::save_attachment(vault.state(), "a.txt".into(), b"attached".to_vec())
+                .map(|_| ())
+        },
+        &[LITTER, IN_ATTACHMENTS],
+    );
+}
+
+#[test]
+fn save_image() {
+    sweep(
+        "save_image",
+        |_| {},
+        |vault| {
+            commands::save_image(vault.state(), "a.png".into(), b"attached".to_vec()).map(|_| ())
+        },
+        &[LITTER, IN_ATTACHMENTS],
     );
 }
 

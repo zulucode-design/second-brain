@@ -9,8 +9,8 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -140,8 +140,12 @@ pub fn ensure_vault_structure(vault_path: &str) -> Result<(), String> {
 
     let gitignore_path = hn_dir.join(".gitignore");
     if !gitignore_path.exists() {
-        fs::write(&gitignore_path, "trash/\nindex.json\nstate.json\n")
-            .map_err(|e| e.to_string())?;
+        match crate::durable::create(&gitignore_path, b"trash/\nindex.json\nstate.json\n") {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(error.to_string())
+            }
+            _ => {}
+        }
     }
 
     Ok(())
@@ -771,7 +775,7 @@ fn preserve_draft(note: &Path, requested: Option<&str>, raw: &[u8]) -> Result<Pa
             Utc::now().format("%Y%m%d-%H%M%S")
         );
         let copy = folder.join(name);
-        match write_new_file_durable(&copy, raw) {
+        match crate::durable::create(&copy, raw) {
             Ok(()) => return Ok(copy),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
@@ -809,7 +813,7 @@ fn create_folders_durable(folder: &Path) -> Result<(), String> {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.to_string()),
         }
-        sync_parent_directory(folder).map_err(|error| error.to_string())?;
+        crate::durable::sync_folder_of(folder).map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -857,16 +861,6 @@ pub fn create_note(
     let requested_dir = Path::new(vault_path).join(safe_relative_path(notebook_relative)?);
     let dir = ensure_vault_content_dir(vault_path, &requested_dir)?;
 
-    let filename = note_file_stem(title);
-    let mut file_path = dir.join(format!("{}.md", filename));
-
-    // Deduplicate filename
-    let mut counter = 1;
-    while file_path.exists() {
-        file_path = dir.join(format!("{} {}.md", filename, counter));
-        counter += 1;
-    }
-
     let now = Utc::now();
     let meta = NoteMeta {
         id: Uuid::new_v4().to_string(),
@@ -880,7 +874,11 @@ pub fn create_note(
     };
 
     let raw = frontmatter::update_note_raw(&meta, "\n");
-    fs::write(&file_path, raw).map_err(|e| e.to_string())?;
+    let file_path = create_file(
+        &dir,
+        &format!("{}.md", note_file_stem(title)),
+        raw.as_bytes(),
+    )?;
 
     let vault_root = Path::new(vault_path);
     let relative = crate::vault::path::to_portable_string(
@@ -898,8 +896,8 @@ pub fn create_note(
 
 /// Write a fully formed web clipping in one file-creation operation.
 ///
-/// Fetching and extraction happen before this function is called. A write failure removes the
-/// newly-created file, so a failed clipping never leaves a blank or partial note behind.
+/// Fetching and extraction happen before this function is called, and a file gets its name once it
+/// is whole, so a failed clipping never leaves a blank or partial note behind.
 pub fn create_web_clipping(
     vault_path: &str,
     notebook_relative: &str,
@@ -913,7 +911,6 @@ pub fn create_web_clipping(
     })?;
     let requested_dir = Path::new(vault_path).join(safe_relative_path(notebook_relative)?);
     let dir = ensure_vault_content_dir(vault_path, &requested_dir)?;
-    let filename = note_file_stem(title);
     let now = Utc::now();
     let meta = NoteMeta {
         id: Uuid::new_v4().to_string(),
@@ -927,39 +924,41 @@ pub fn create_web_clipping(
     };
     let raw = frontmatter::update_note_raw(&meta, markdown);
 
-    for counter in 0.. {
-        let suffix = if counter == 0 {
-            String::new()
-        } else {
-            format!(" {counter}")
-        };
-        let file_path = dir.join(format!("{filename}{suffix}.md"));
-        let mut file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&file_path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.to_string()),
-        };
-        if let Err(error) = file.write_all(raw.as_bytes()).and_then(|_| file.sync_all()) {
-            drop(file);
-            let _ = fs::remove_file(&file_path);
-            return Err(error.to_string());
-        }
+    let file_path = create_file(
+        &dir,
+        &format!("{}.md", note_file_stem(title)),
+        raw.as_bytes(),
+    )?;
 
-        let vault_root = Path::new(vault_path);
-        let relative = crate::vault::path::to_portable_string(
-            file_path.strip_prefix(vault_root).unwrap_or(&file_path),
-        );
-        return Ok(NoteEntry {
-            path: file_path.to_string_lossy().to_string(),
-            relative_path: relative,
-            meta,
-            preview: markdown.lines().next().unwrap_or_default().to_string(),
-            unread: false,
+    let vault_root = Path::new(vault_path);
+    let relative = crate::vault::path::to_portable_string(
+        file_path.strip_prefix(vault_root).unwrap_or(&file_path),
+    );
+    Ok(NoteEntry {
+        path: file_path.to_string_lossy().to_string(),
+        relative_path: relative,
+        meta,
+        preview: markdown.lines().next().unwrap_or_default().to_string(),
+        unread: false,
+    })
+}
+
+/// Create a file under the first name that is free: `a.md`, `a 1.md`, `a 2.md` and so on.
+fn create_file(dir: &Path, name: &str, data: &[u8]) -> Result<PathBuf, String> {
+    let (stem, extension) = name.split_at(name.rfind('.').unwrap_or(name.len()));
+    for counter in 0.. {
+        let path = dir.join(match counter {
+            0 => name.to_string(),
+            _ => format!("{stem} {counter}{extension}"),
         });
+        // Only saves work: it also says no when it could not look.
+        if path.exists() {
+            continue;
+        }
+        match crate::durable::create(&path, data) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            written => return written.map(|()| path).map_err(|error| error.to_string()),
+        }
     }
     unreachable!("the unbounded filename collision loop always returns")
 }
@@ -980,31 +979,38 @@ pub fn duplicate_note(path: &str, vault_path: &str) -> Result<NoteEntry, String>
     let (mut meta, body) = frontmatter::parse_note(&raw, &filename);
     let source_title = meta.title.clone();
     let base_title = format!("{} copy", source_title.trim_end());
-    let mut copy_title = base_title.clone();
-    let mut copy_number = 2;
     // The number goes after the capped stem, not into the title before capping: on a long title
     // the cap would cut it off again, and every candidate would be the same taken name.
     let stem = note_file_stem(&base_title);
-    let mut copy_path = parent.join(format!("{stem}.md"));
-
-    while copy_path.exists() {
-        copy_title = format!("{} {}", base_title, copy_number);
-        copy_path = parent.join(format!("{stem} {copy_number}.md"));
-        copy_number += 1;
-    }
 
     let now = Utc::now();
     meta.id = Uuid::new_v4().to_string();
-    meta.title = copy_title;
     meta.pinned = false;
     meta.created = now;
     meta.modified = now;
 
-    let body = retitle_leading_heading(&body, &source_title, &meta.title);
-    let copy_raw = frontmatter::merge_frontmatter(&raw, &meta, &body);
-    fs::write(&copy_path, copy_raw).map_err(|e| e.to_string())?;
-
-    read_note_entry(&copy_path, Path::new(vault_path))
+    for copy_number in 1.. {
+        let (copy_title, copy_path) = match copy_number {
+            1 => (base_title.clone(), parent.join(format!("{stem}.md"))),
+            _ => (
+                format!("{base_title} {copy_number}"),
+                parent.join(format!("{stem} {copy_number}.md")),
+            ),
+        };
+        if copy_path.exists() {
+            continue;
+        }
+        meta.title = copy_title;
+        let body = retitle_leading_heading(&body, &source_title, &meta.title);
+        let copy_raw = frontmatter::merge_frontmatter(&raw, &meta, &body);
+        match crate::durable::create(&copy_path, copy_raw.as_bytes()) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            written => written.map_err(|error| error.to_string())?,
+        }
+        let written = fs::metadata(&copy_path).ok();
+        return read_note_entry_from_str(&copy_raw, &copy_path, Path::new(vault_path), written);
+    }
+    unreachable!("the unbounded filename collision loop always returns")
 }
 
 fn retitle_leading_heading(body: &str, old_title: &str, new_title: &str) -> String {
@@ -1090,36 +1096,6 @@ pub(crate) fn content_sha256(content: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
-}
-
-/// Create a file that nobody ever sees a part of. Fails with `AlreadyExists` if there is one.
-fn write_new_file_durable(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    // Sync ignores hidden `.tmp` files. Without the note's name in it, which may be as long as the
-    // filesystem allows.
-    let temporary = path.with_file_name(format!(".{}.tmp", Uuid::new_v4()));
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .and_then(|mut file| file.write_all(content).and_then(|_| file.sync_all()))
-        .and_then(|_| crate::durable::publish_new(&temporary, path));
-    if let Err(error) = written {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
-    sync_parent_directory(path).inspect_err(|_| {
-        let _ = fs::remove_file(path);
-    })
-}
-
-#[cfg(unix)]
-fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
-    File::open(path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_parent_directory(_path: &Path) -> std::io::Result<()> {
-    Ok(())
 }
 
 fn ensure_file_identity(
@@ -1307,7 +1283,7 @@ fn delete_note_inner(
             "the note in Trash",
         )
         .and_then(|_| {
-            write_new_file_durable(&manifest_path, &manifest_data)
+            crate::durable::create(&manifest_path, &manifest_data)
                 .map_err(|error| error.to_string())
         })
         .and_then(|_| {
@@ -2852,7 +2828,7 @@ fn restore_note_inner(
     if manifest.is_some() {
         // Too late to take the restore back, and a power cut could only bring back metadata for a
         // note that is no longer in Trash.
-        if let Err(error) = sync_parent_directory(&manifest_path) {
+        if let Err(error) = crate::durable::sync_folder_of(&manifest_path) {
             log::warn!("Could not sync the removal of Trash restore metadata: {error}");
         }
     }
@@ -3016,16 +2992,17 @@ pub fn save_attachment(vault_path: &str, name: &str, data: &[u8]) -> Result<Stri
     let attachments_dir = helixnotes_dir(vault_path).join("attachments");
     fs::create_dir_all(&attachments_dir).map_err(|e| e.to_string())?;
 
-    let timestamp = Utc::now().format("%Y%m%d%H%M%S");
-    let safe_name = sanitize_filename(name);
-    let filename = format!("{}_{}", timestamp, safe_name);
-    let dest = attachments_dir.join(&filename);
-
-    fs::write(&dest, data).map_err(|e| e.to_string())?;
+    // Two files pasted at once can have the same name in the same second.
+    let name = format!(
+        "{}_{}",
+        Utc::now().format("%Y%m%d%H%M%S"),
+        sanitize_filename(name)
+    );
+    let path = create_file(&attachments_dir, &name, data)?;
 
     // Return relative path from vault root
-    let relative = format!(".helixnotes/attachments/{}", filename);
-    Ok(relative)
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    Ok(format!(".helixnotes/attachments/{name}"))
 }
 
 pub(crate) fn normalize_notebook_icon_key(path: &str) -> String {
@@ -3825,10 +3802,25 @@ mod tests {
     }
 
     #[test]
+    fn attachments_of_one_name_and_second_are_both_kept() {
+        let vault = scaffolded_vault("attachment-names");
+        let vault_str = vault.to_string_lossy().to_string();
+        let saved = ["one", "two", "three"].map(|text| {
+            let path = super::save_attachment(&vault_str, "a.b.png", text.as_bytes()).unwrap();
+            (path, text)
+        });
+        for (path, text) in saved {
+            assert!(path.ends_with(".png"), "{path}");
+            assert_eq!(fs::read_to_string(vault.join(path)).unwrap(), text);
+        }
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
     fn a_new_file_can_have_the_longest_name_there_is() {
         let vault = scaffolded_vault("longest-name");
         let path = vault.join("Areas").join("n".repeat(255));
-        super::write_new_file_durable(&path, b"text").unwrap();
+        crate::durable::create(&path, b"text").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"text");
         fs::remove_dir_all(vault).unwrap();
     }
