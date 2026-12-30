@@ -14,7 +14,8 @@
 //! A reader therefore sees either the complete previous file or the complete new one, never a
 //! truncated mix. On any failure the temporary is removed and the destination is untouched.
 //! Unix permissions: `Private` files are created `0600`; `Shared` files keep the mode of the
-//! file they replace (a new file gets the process umask default).
+//! file they replace (a new file gets the process umask default). When that mode cannot be read,
+//! nothing is written. No temporary is ever more open than the file it is for.
 
 use std::io::Write;
 use std::path::Path;
@@ -27,53 +28,58 @@ pub enum Mode {
     Shared,
 }
 
-pub fn replace(path: &Path, data: &[u8], mode: Mode) -> Result<(), String> {
-    let mut options = std::fs::OpenOptions::new();
-    #[expect(clippy::disallowed_methods, reason = "this is the temporary file")]
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    if mode == Mode::Private {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    stage(path, Name::Any, |temporary| {
-        let mut file = options.open(temporary)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let permissions = match mode {
-                Mode::Private => Some(std::fs::Permissions::from_mode(0o600)),
-                Mode::Shared => std::fs::metadata(path).ok().map(|meta| meta.permissions()),
-            };
-            if let Some(permissions) = permissions {
-                file.set_permissions(permissions)?;
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
-        file.write_all(data)?;
-        file.sync_all()?;
+/// Who can read a new file on Unix. On Windows its folder decides.
+pub enum Readers {
+    /// Its owner: for the text of a note without a file to go by.
+    Owner,
+    /// Those of another file.
+    Of(std::fs::Permissions),
+    /// Those of any new file. Not for the text of a note that is there already.
+    Default,
+}
 
-        #[cfg(test)]
-        if tests::FAIL_BEFORE_REPLACE.with(|fail| fail.get()) {
-            return Err(std::io::Error::other("injected failure before replace"));
-        }
-        Ok(())
-    })
-    .map_err(|error| error.to_string())
+impl Readers {
+    /// Those of a note, for another file with its text.
+    pub fn of(note: &Path) -> std::io::Result<Self> {
+        Ok(permissions_of(note)?.map_or(Self::Owner, Self::Of))
+    }
+}
+
+pub fn replace(path: &Path, data: &[u8], mode: Mode) -> Result<(), String> {
+    let readers = match mode {
+        Mode::Private => Ok(Readers::Owner),
+        Mode::Shared => permissions_of(path).map(|old| old.map_or(Readers::Default, Readers::Of)),
+    };
+    readers
+        .and_then(|readers| {
+            stage(path, Name::Any, |temporary| {
+                fill(temporary, data, &readers)?;
+                #[cfg(test)]
+                if tests::FAIL_BEFORE_REPLACE.with(|fail| fail.get()) {
+                    return Err(std::io::Error::other("injected failure before replace"));
+                }
+                Ok(())
+            })
+        })
+        .map_err(|error| error.to_string())
 }
 
 /// Create a file that nobody ever sees a part of. Fails with `AlreadyExists` if there is one.
-#[expect(clippy::disallowed_methods, reason = "this is the temporary file")]
-pub fn create(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    stage(path, Name::Free, |temporary| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(temporary)?;
-        file.write_all(data)?;
-        file.sync_all()
-    })
+pub fn create(path: &Path, data: &[u8], readers: &Readers) -> std::io::Result<()> {
+    stage(path, Name::Free, |temporary| fill(temporary, data, readers))
+}
+
+fn fill(temporary: &Path, data: &[u8], readers: &Readers) -> std::io::Result<()> {
+    let mut file = match readers {
+        #[expect(clippy::disallowed_methods, reason = "this is the temporary file")]
+        Readers::Default => std::fs::File::create_new(temporary)?,
+        Readers::Owner | Readers::Of(_) => create_private(temporary)?,
+    };
+    if let Readers::Of(permissions) = readers {
+        file.set_permissions(permissions.clone())?;
+    }
+    file.write_all(data)?;
+    file.sync_all()
 }
 
 /// `std::fs::copy`, but nobody ever sees a part of the copy, and a file that was there before stays
@@ -94,14 +100,14 @@ enum Name {
     Free,
 }
 
-/// Let `fill` make a whole file beside `path`, and then give it that name.
+/// Let `fill_in` make a whole file beside `path`, and then give it that name.
 fn stage(
     path: &Path,
     name: Name,
-    fill: impl FnOnce(&Path) -> std::io::Result<()>,
+    fill_in: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let temporary = path.with_file_name(temporary_name());
-    fill(&temporary)
+    fill_in(&temporary)
         .and_then(|()| match name {
             Name::Any => atomic_replace(&temporary, path),
             Name::Free => publish_new(&temporary, path),
@@ -174,6 +180,34 @@ pub fn sync_folder_of(path: &Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 pub fn sync_folder_of(_path: &Path) -> std::io::Result<()> {
     Ok(())
+}
+
+/// The permissions that the next version of a file has to get. `None` if there is no file yet, and
+/// always on Windows, where a new file gets those of its folder.
+pub fn permissions_of(path: &Path) -> std::io::Result<Option<std::fs::Permissions>> {
+    if cfg!(windows) {
+        return Ok(None);
+    }
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some(metadata.permissions())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // Not known to be open to others, so the next version must not be.
+        Err(error) => Err(error),
+    }
+}
+
+/// Create a file that only its owner can read on Unix, for text that is to get the permissions of
+/// another file, or that nobody else has to read.
+pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "for the unfinished files of callers that publish them"
+    )]
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
 }
 
 /// A name for a file that is not finished yet. Sync ignores hidden `.tmp` files. Not made from the
@@ -618,6 +652,36 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
         assert_eq!(entries(&dir), 1, "the temporary is cleaned up");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Whatever step fails, in a lookup too, a private file is never published with the
+    /// permissions of a new one.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_failed_step_never_opens_a_private_file_to_others() {
+        use crate::fault_sweep::libc_hooks::{files, watch, Fault};
+        use std::os::unix::fs::PermissionsExt;
+        for step in 1.. {
+            let dir = scratch();
+            let path = dir.join("note.md");
+            std::fs::write(&path, "old").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let roots = std::slice::from_ref(&dir);
+            let run = watch(roots, Fault::Error(step), false, || {
+                replace(&path, b"new", Mode::Shared)
+            });
+            let text = if run.result.is_ok() { "new" } else { "old" };
+            assert_eq!(
+                files(roots).into_values().flatten().collect::<Vec<_>>(),
+                [(text.into(), 0o600)],
+                "{step} of {:?}",
+                run.steps
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+            if step > run.steps.len() {
+                break;
+            }
+        }
     }
 
     #[cfg(unix)]

@@ -2,7 +2,7 @@
 
 #![cfg(test)]
 
-use super::sweep::{run_beside, sweep, Known, NewText, Vault};
+use super::sweep::{run_beside, set_mode, sweep, Known, NewText, Vault};
 use crate::commands;
 use crate::vault::operations;
 
@@ -235,9 +235,8 @@ fn rename_notebook() {
         ("notebook_icons", r#""Projects/Set/Deep":"gem""#),
         ("quick_access", "Projects/Set/Inner.md"),
     ] {
-        let text = after[&format!(".helixnotes/{holder}.json")]
-            .as_ref()
-            .unwrap();
+        let file = after[&format!(".helixnotes/{holder}.json")].as_ref();
+        let text = &file.unwrap().text;
         assert!(text.contains(expected), "{expected} is not in {text}");
         assert!(!text.contains("Projects/Kit"), "{text}");
     }
@@ -472,7 +471,7 @@ fn create_note() {
 
 #[test]
 fn duplicate_note() {
-    sweep(
+    let after = sweep(
         "duplicate_note",
         |_| {},
         |vault| commands::duplicate_note(vault.state(), vault.at("Areas/One.md")).map(|_| ()),
@@ -485,6 +484,8 @@ fn duplicate_note() {
         )],
         &litter(&["Areas"]),
     );
+    let copy = after["Areas/One copy.md"].as_ref().unwrap();
+    assert_eq!(copy.mode, 0o600, "the copy of a private note is private");
 }
 
 #[test]
@@ -635,6 +636,7 @@ const CONFLICT: &str = "Areas/One.sync-conflict-20260101-000000-ABCDEFG.md";
 fn make_a_conflict(vault: &Vault) {
     let text = std::fs::read_to_string(vault.at("Areas/One.md")).unwrap();
     vault.write(CONFLICT, &text.replace("Links", "Linked"));
+    set_mode(vault.at(CONFLICT).as_ref(), 0o600);
 }
 
 fn choose(vault: &Vault, choice: &str) -> Result<(), String> {

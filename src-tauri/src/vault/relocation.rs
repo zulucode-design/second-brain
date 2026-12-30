@@ -533,15 +533,7 @@ where
 
     let transaction_dir = create_staging_dir(&vault)?;
     let replacement = transaction_dir.join(STAGED_REPLACEMENT);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the staging folder is this call's own"
-    )]
-    let mut replacement_file = match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&replacement)
-    {
+    let mut replacement_file = match crate::durable::create_private(&replacement) {
         Ok(file) => file,
         Err(error) => {
             let _ = fs::remove_dir(&transaction_dir);
@@ -731,20 +723,12 @@ where
     // whatever stops the app.
     let transaction_dir = create_staging_dir(&vault)?;
     let staged = transaction_dir.join(STAGED_COPY);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the staging folder is this call's own"
-    )]
-    let staged_identity = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&staged)
-        .and_then(|mut file| {
-            file.write_all(&output)?;
-            file.set_permissions(source_metadata.permissions())?;
-            file.sync_all()?;
-            Handle::from_file(file)
-        });
+    let staged_identity = crate::durable::create_private(&staged).and_then(|mut file| {
+        file.write_all(&output)?;
+        file.set_permissions(source_metadata.permissions())?;
+        file.sync_all()?;
+        Handle::from_file(file)
+    });
     let published = staged_identity
         .map_err(|error| format!("Could not publish relocated note: {error}"))
         .and_then(|identity| {
@@ -1240,11 +1224,8 @@ fn write_directory_manifest(
     let path = transaction_dir.join(DIRECTORY_MANIFEST);
     let temporary_path = transaction_dir.join(DIRECTORY_MANIFEST_TEMP);
     let bytes = serde_json::to_vec(manifest).map_err(|error| error.to_string())?;
-    #[expect(clippy::disallowed_methods, reason = "this is the temporary file")]
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary_path)
+    // It has the text of every note that changes, which may be private.
+    let mut file = crate::durable::create_private(&temporary_path)
         .map_err(|error| format!("Could not reserve directory-move manifest: {error}"))?;
     if let Err(error) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
         drop(file);

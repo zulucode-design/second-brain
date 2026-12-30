@@ -63,7 +63,12 @@ pub fn maybe_snapshot(vault_path: &str, note_id: &str, raw_content: &str, max_ve
 
     // Never over an existing snapshot: one forced in this same second (an append's undo point,
     // #9) holds newer text than this one, which a save queued before it.
-    match crate::durable::create(&path, raw_content.as_bytes()) {
+    // The note may be private.
+    match crate::durable::create(
+        &path,
+        raw_content.as_bytes(),
+        &crate::durable::Readers::Owner,
+    ) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return,
         Err(e) => {
@@ -101,7 +106,12 @@ pub fn force_snapshot(
         }
     }
     let path = dir.join(format!("{}.md", at.format("%Y-%m-%dT%H-%M-%S")));
-    crate::durable::create(&path, raw_content.as_bytes()).map_err(|error| error.to_string())?;
+    crate::durable::create(
+        &path,
+        raw_content.as_bytes(),
+        &crate::durable::Readers::Owner,
+    )
+    .map_err(|error| error.to_string())?;
 
     // The snapshot is there, and the next one prunes again.
     if max_versions > 0 {
@@ -248,6 +258,28 @@ mod tests {
         force_snapshot(&vault_path, "note", "fourth", 1).unwrap();
         assert_eq!(texts(&vault_path), ["fourth"]);
 
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    /// A snapshot has the text of a note that may be private.
+    #[cfg(unix)]
+    #[test]
+    fn snapshots_can_only_be_read_by_their_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let vault =
+            std::env::temp_dir().join(format!("helixnotes-history-test-{}", Uuid::new_v4()));
+        let vault_path = vault.to_string_lossy();
+        super::maybe_snapshot(&vault_path, "one", "text", 0);
+        force_snapshot(&vault_path, "two", "text", 0).unwrap();
+        let files: Vec<_> = walkdir::WalkDir::new(&vault)
+            .into_iter()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_type().is_file())
+            .collect();
+        assert_eq!(files.len(), 2);
+        for file in files {
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
         fs::remove_dir_all(vault).unwrap();
     }
 }

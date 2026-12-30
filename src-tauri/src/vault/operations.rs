@@ -1,3 +1,4 @@
+use crate::durable::Readers;
 use crate::types::{
     NoteContent, NoteEntry, NoteMeta, NoteTitleEntry, NotebookEntry, TrashContents,
     TrashNotebookEntry, VaultState,
@@ -140,7 +141,11 @@ pub fn ensure_vault_structure(vault_path: &str) -> Result<(), String> {
 
     let gitignore_path = hn_dir.join(".gitignore");
     if !gitignore_path.exists() {
-        match crate::durable::create(&gitignore_path, b"trash/\nindex.json\nstate.json\n") {
+        match crate::durable::create(
+            &gitignore_path,
+            b"trash/\nindex.json\nstate.json\n",
+            &Readers::Default,
+        ) {
             Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
                 return Err(error.to_string())
             }
@@ -761,6 +766,8 @@ fn preserve_draft(note: &Path, requested: Option<&str>, raw: &[u8]) -> Result<Pa
         crate::durable::replace(&copy, raw, crate::durable::Mode::Shared)?;
         return Ok(copy);
     }
+    // The copy is as private as the note.
+    let readers = Readers::of(note).map_err(|error| error.to_string())?;
     let folder = note.parent().ok_or("Note has no folder")?;
     create_folders_durable(folder)?;
     let stem = note
@@ -775,7 +782,7 @@ fn preserve_draft(note: &Path, requested: Option<&str>, raw: &[u8]) -> Result<Pa
             Utc::now().format("%Y%m%d-%H%M%S")
         );
         let copy = folder.join(name);
-        match crate::durable::create(&copy, raw) {
+        match crate::durable::create(&copy, raw, &readers) {
             Ok(()) => return Ok(copy),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
@@ -943,7 +950,8 @@ pub fn create_web_clipping(
     })
 }
 
-/// Create a file under the first name that is free: `a.md`, `a 1.md`, `a 2.md` and so on.
+/// Create a file under the first name that is free: `a.md`, `a 1.md`, `a 2.md` and so on. For
+/// something new, which anybody can read who can read any new file.
 fn create_file(dir: &Path, name: &str, data: &[u8]) -> Result<PathBuf, String> {
     let (stem, extension) = name.split_at(name.rfind('.').unwrap_or(name.len()));
     for counter in 0.. {
@@ -955,7 +963,7 @@ fn create_file(dir: &Path, name: &str, data: &[u8]) -> Result<PathBuf, String> {
         if path.exists() {
             continue;
         }
-        match crate::durable::create(&path, data) {
+        match crate::durable::create(&path, data, &Readers::Default) {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             written => return written.map(|()| path).map_err(|error| error.to_string()),
         }
@@ -971,6 +979,7 @@ pub fn duplicate_note(path: &str, vault_path: &str) -> Result<NoteEntry, String>
         .parent()
         .ok_or_else(|| "Note has no parent directory".to_string())?;
     let raw = fs::read_to_string(src).map_err(|e| e.to_string())?;
+    let readers = Readers::of(src).map_err(|error| error.to_string())?;
     let filename = src
         .file_name()
         .unwrap_or_default()
@@ -1003,7 +1012,7 @@ pub fn duplicate_note(path: &str, vault_path: &str) -> Result<NoteEntry, String>
         meta.title = copy_title;
         let body = retitle_leading_heading(&body, &source_title, &meta.title);
         let copy_raw = frontmatter::merge_frontmatter(&raw, &meta, &body);
-        match crate::durable::create(&copy_path, copy_raw.as_bytes()) {
+        match crate::durable::create(&copy_path, copy_raw.as_bytes(), &readers) {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             written => written.map_err(|error| error.to_string())?,
         }
@@ -1275,7 +1284,7 @@ fn delete_note_inner(
             "the note in Trash",
         )
         .and_then(|_| {
-            crate::durable::create(&manifest_path, &manifest_data)
+            crate::durable::create(&manifest_path, &manifest_data, &Readers::Default)
                 .map_err(|error| error.to_string())
         })
         .and_then(|_| {
@@ -1333,7 +1342,7 @@ pub fn delete_notebook(vault_path: &str, notebook_path: &str) -> Result<(), Stri
             .map_err(|error| error.to_string())?,
     );
     let meta_path = trash_dir.join(format!("{}.meta", trash_name));
-    crate::durable::create(&meta_path, relative.as_bytes())
+    crate::durable::create(&meta_path, relative.as_bytes(), &Readers::Default)
         .map_err(|error| format!("Could not record where the notebook was: {error}"))?;
 
     crate::durable::rename_new(src, &dest).map_err(|error| {
@@ -3886,7 +3895,7 @@ mod tests {
     fn a_new_file_can_have_the_longest_name_there_is() {
         let vault = scaffolded_vault("longest-name");
         let path = vault.join("Areas").join("n".repeat(255));
-        crate::durable::create(&path, b"text").unwrap();
+        crate::durable::create(&path, b"text", &super::Readers::Default).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"text");
         fs::remove_dir_all(vault).unwrap();
     }
