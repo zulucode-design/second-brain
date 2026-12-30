@@ -3976,7 +3976,8 @@ mod tests {
         assert_eq!(said, Ok(()));
         let plan = std::fs::read_to_string(root.join("Plan.md")).unwrap();
         assert_eq!(plan, "conflict");
-        drop(app);
+        // The app keeps its state when it is dropped.
+        *app.state::<AppState>().semantic_index.lock().unwrap() = None;
         drop(index);
         cleanup(root);
     }
