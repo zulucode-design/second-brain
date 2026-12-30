@@ -181,6 +181,23 @@ test('a field, an argument or a statement for tests only hides nothing after it'
   assert.equal(after(`#[cfg(test)]\nimpl<A, B> C<A, B> for D {\n    ${write}}`), 1);
 });
 
+test('a rule that lost what it reads says so', () => {
+  const state = { ...STATE, [A]: 'fn a() {}\n' };
+  const renamed = { ...state, 'src-tauri/src/state.rs': STATE['src-tauri/src/state.rs'].replace('AppState', 'Shared') };
+  assert.throws(() => found('lock-order', renamed, state), /no lock of AppState/);
+  assert.throws(() => found('lock-order', { [A]: 'fn b() {}\n' }, state), /no lock of AppState/);
+  const hidden = { ...state, 'src-tauri/src/state.rs': STATE['src-tauri/src/state.rs'].replace('Mutex<C>', 'SharedConfig') };
+  assert.match(found('lock-order', hidden, state).join(), /state\.rs:2/);
+  const long = { ...state, 'src-tauri/src/state.rs': STATE['src-tauri/src/state.rs'].replace('config: Mutex<C>', 'config:\n        Mutex<\n            C,\n        >') };
+  assert.deepEqual(found('lock-order', long, state), []);
+  const conf = { 'src-tauri/tauri.conf.json': '{"app":{"windows":[{"label":"main"}]}}' };
+  assert.throws(() => found('windows-declared', { 'src-tauri/tauri.conf.json5': '{}' , 'src-tauri/tauri.linux.conf.json': '{}' }, conf), /tauri\.conf\.json/);
+  // Rust outside src-tauri/src is read too, except the build script.
+  assert.equal(found('raw-write', { 'crates/a/src/lib.rs': write }, {}).length, 1);
+  assert.equal(found('raw-write', { 'src-tauri/build.rs': write }, {}).length, 0);
+  assert.equal(found('editor-update-flag', { 'src/a.js': 'e.setContent(html);' }, {}).length, 1);
+});
+
 const FORMS = 'docs/agents/defects/forms.json';
 const form = (id, more = {}) => ({ id, title: `Title of ${id}`, rule: 'Do the right thing.', signs: '', globs: ['src/**'], helper: '', count: 2, p1: 0, block: { state: 'part', by: ['test:it holds'], left: 'x' }, ...more });
 const listed = (forms, files = {}) => tree({
@@ -215,7 +232,10 @@ test('a block must exist', () => {
   assert.equal(clippy('disallowed-methods = [{ reason = "see #294", path = "std::fs::write" }]'), 0);
   assert.equal(clippy('disallowed-methods = [ # "std::fs::write",\n]'), 1);
   const cites = (name, files) => problems([form('race/a', block('part', [`test:${name}`]))], [], files).length;
-  for (const text of ["// test('gone', () => {});", "test('gone', { skip: true }, () => {});", "const code = `test('gone', f)`;"]) assert.equal(cites('gone', { 'tests/b.test.mjs': text }), 1, text);
+  const never = ['{skip:true}', '{ timeout: 100, skip: true }', "{skip:'not available'}", "{ 'skip': 1 }", '{ todo: true }', '{ skip: `later` }', '{ timeout: f({ a: 1 }), todo: "x" }'].map((options) => `test('gone', ${options}, () => {});`);
+  for (const text of ["// test('gone', () => {});", "const code = `test('gone', f)`;", ...never, "test('gone');", "test.skip('gone', f);", "test.todo('gone', f);", "test('gone', (t) => { t.skip('x'); });",
+    "describe('a', { skip: true }, () => { test('gone', f); });", "describe.skip('a', () => { test('gone', f); });"]) assert.equal(cites('gone', { 'tests/b.test.mjs': text }), 1, text);
+  for (const options of ["{ skip: process.platform === 'win32' && 'no links' }", '{ skip: false }', "{ skip: on ? false : 'x' }", '{ timeout: 5 }', '{ skip: reason }', "{ name: 'skip: true' }"]) assert.equal(cites('gone', { 'tests/b.test.mjs': `test('gone', ${options}, f);` }), 0, options);
   for (const text of ['// #[test]\n// fn gone() {}', '#[ignore]\n#[test]\nfn gone() {}', '/*\n#[test]\nfn gone() {}\n*/']) assert.equal(cites('gone', { [B]: text }), 1, text);
 });
 
@@ -419,8 +439,23 @@ test('no file escapes by its encoding, a rename or a link', { skip: process.plat
   linked('--staged');
   commit('link');
   linked('--head', 'HEAD');
+  // A whole folder can be a link too, or a repository of its own.
   git('rm', '-qf', B);
   commit('no link');
+  const clean = git('rev-parse', 'HEAD');
+  for (const folder of ['src', 'src-tauri', 'scripts', 'tests', 'docs', '.github']) {
+    git('rm', '-rqf', '--ignore-unmatch', folder);
+    rmSync(join(root, folder), { recursive: true, force: true });
+    symlinkSync('elsewhere', join(root, folder));
+    const outside = (...args) => run(process.execPath, [join(repo, 'scripts/guard.mjs'), ...args]).stderr;
+    assert.ok(outside().includes(`${folder} is a link`), folder);
+    git('add', '-A');
+    assert.ok(outside('--staged').includes(`${folder} is a link`), folder);
+    git('update-index', '--cacheinfo', `160000,${clean},${folder}`);
+    assert.ok(outside('--staged').includes(`${folder} is a link`), folder);
+    rmSync(join(root, folder));
+    git('reset', '-q', '--hard');
+  }
   assert.equal(run('git', ['init', '-q', 'src/inner']).status, 0);
   put('src/inner/a.ts', 'x');
   assert.match(guard().stderr, /src\/inner\/ is a link or a repository of its own/);
@@ -433,7 +468,13 @@ test('no file escapes by its encoding, a rename or a link', { skip: process.plat
 });
 
 test('pnpm guard fails closed', (t) => {
-  const { root, git, guard } = makeRepository(t);
+  const { root, git, put, guard } = makeRepository(t);
+  for (const [path, text] of [['src/a.ts', "if (a) /'/.test(b"], [B, 'fn a() { "'], ['tests/b.test.mjs', 'f(`']]) {
+    put(path, text);
+    assert.equal(guard().status, 2, path);
+    assert.match(guard().stderr, new RegExp(`${path.replaceAll('.', '\\.')}:1 cannot be read`));
+    rmSync(join(root, path));
+  }
   assert.equal(guard('--base', 'no-such-commit').status, 2);
   assert.equal(guard('--unknown').status, 2);
   assert.equal(guard('stray').status, 2);

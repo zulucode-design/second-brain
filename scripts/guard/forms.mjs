@@ -1,5 +1,5 @@
 // The list of known mistakes: the check that nothing in it is lost, and the guide made from it.
-import { bannedPaths, maskScript, rustFiles } from './source.mjs';
+import { bannedPaths, closing, mask, rustFiles, splitArguments } from './source.mjs';
 
 export const FORMS = 'docs/agents/defects/forms.json';
 export const CHECKLIST = 'docs/agents/defect-checklist.md';
@@ -12,6 +12,38 @@ function claims(files) {
     if (!rule || /^\s*warning: true/m.test(text)) return [];
     return [[rule, [...(text.match(/^\s*forms: \[([^\]]*)\]/m)?.[1] ?? '').matchAll(/'([^']+)'/g)].map((match) => match[1])]];
   }));
+}
+
+/** The parts between the commas of `code` from one offset to another, each as [start, end]. */
+function partsOf(code, start, end) {
+  let at = start;
+  return splitArguments(code.slice(start, end)).map((part) => {
+    const from = at + (part.search(/\S/) + 1 || 1) - 1;
+    at += part.length + 1;
+    return [from, from + part.trim().length];
+  }).filter(([from, to]) => to > from);
+}
+
+/** The names of the tests in a script that run somewhere. A condition that skips a test skips it only there. */
+function testNames(path, text) {
+  const code = mask(path, text);
+  const calls = [...code.matchAll(/(?<![\w$])(test|it|describe|suite)(\.\w+)?\s*\(/g)].map((match) => {
+    const open = match.index + match[0].length - 1;
+    const end = closing(code, open);
+    const parts = partsOf(code, open + 1, end - 1);
+    const [first, second] = parts;
+    const skips = second && code[second[0]] === '{' && partsOf(code, second[0] + 1, second[1] - 1).some(([from, to]) => {
+      const key = text.slice(from, to).match(/^(['"]?)(?:skip|todo)\1\s*:\s*/);
+      if (!key) return false;
+      const value = text.slice(from + key[0].length, to);
+      // Without a name in it the value is the same everywhere.
+      const fixed = !/[\w$]/.test(code.slice(from + key[0].length, to).replace(/\b(?:true|false|null|undefined|\d+)\b/g, ''));
+      return fixed && !/^(?:false|null|undefined|0|''|""|``)$/.test(value);
+    });
+    const body = parts.length > 1 && /^(?:async\s*)?(?:function\s*\w*\s*)?\(?\s*\w*\s*\)?\s*(?:=>)?\s*\{\s*(?:return\s+)?\w+\.(?:skip|todo)\(/.test(code.slice(...parts.at(-1)));
+    return { kind: match[1], start: match.index, end, never: /^\.(?:skip|todo)$/.test(match[2]) || skips || body, name: parts.length > 1 && text.slice(...first).match(/^(['"`])([^]*)\1$/)?.[2] };
+  });
+  return calls.filter(({ kind, name, start }) => kind === 'test' && name && !calls.some((outer) => outer.never && outer.start <= start && start < outer.end)).map(({ name }) => name);
 }
 
 /** What is wrong with the list, as sentences. */
@@ -35,12 +67,9 @@ export function checkForms(files, base) {
   const bans = new Set(bannedPaths(files));
   // Only a test that runs counts: not one in a comment or a text, and not a skipped one.
   const tests = new Set([
-    ...[...files].filter(([path]) => /^tests\/.*\.mjs$/.test(path)).flatMap(([path, text]) => {
-      const code = maskScript(path, text);
-      return [...text.matchAll(/\btest\(\s*(['"`])((?:\\.|(?!\1).)+)\1(?!\s*,\s*\{\s*skip: true)/g)].filter((match) => code[match.index] === 't');
-    })
+    ...[...files].filter(([path]) => /^tests\/.*\.mjs$/.test(path)).flatMap(([path, text]) => testNames(path, text))
       // `${platform}: it holds` runs once per platform, so its fixed part is the name to cite.
-      .flatMap((match) => match[2].replace(/\\(.)/g, '$1').split(/\$\{[^}]*\}/).map((part) => part.replace(/^[:\s]+/, ''))),
+      .flatMap((name) => name.replace(/\\(.)/g, '$1').split(/\$\{[^}]*\}/).map((part) => part.replace(/^[:\s]+/, ''))),
     ...rustFiles(files).flatMap(({ tests: code }) => [...code.matchAll(/((?:#\[[^\]]*\]\s*)+)(?:async )?fn (\w+)/g)])
       .filter(([, attributes]) => /#\[(?:tokio::)?test\b/.test(attributes) && !/#\[ignore\b/.test(attributes)).map((match) => match[2]),
   ]);
