@@ -1,2 +1,0 @@
-# sh cannot run a script whose lines end in CRLF, which is how Git for Windows may check it out.
-* text eol=lf
