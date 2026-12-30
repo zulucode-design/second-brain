@@ -18,6 +18,8 @@
 //! in shell history. Use a disposable workspace: the four databases created here are trashed
 //! at the end, but a run killed part-way leaves them behind.
 
+#![cfg(test)]
+
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
