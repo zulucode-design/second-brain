@@ -48,7 +48,24 @@ for (const [rule, [path, fn, statement]] of Object.entries(STATEMENTS)) {
     assert.equal(count(old, {}), 1);
     assert.equal(count({ [other]: `\n\n${old[path]}` }, old), 0, 'the function moved');
     assert.equal(count({ [path]: body('temporary', 'more();', statement('scratch')) }, old), 0, 'the function got another name');
-    assert.equal(count({ [path]: body('scratch', 'more();', statement('folder')) }, old), 0, 'edited where it stood');
+    assert.equal(count({ [path]: body('scratch', statement('folder')) }, old), 0, 'edited where it stood');
+    assert.equal(count({ [path]: body('scratch', statement('scratch'), 'more();') }, old), 0, 'something new beside it');
+    // The line beside it can be the old statement repaired, and nothing tells.
+    const repaired = 'repaired(scratch);';
+    for (const now of [[repaired, statement('note')], [statement('note'), repaired], [`${repaired} ${statement('note')}`], [`${statement('note')} ${repaired}`]]) {
+      assert.equal(count({ [path]: body('scratch', ...now) }, old), 1, `the old one repaired, and a new one: ${now}`);
+      const alone = (text) => ({ [path]: `${fn} scratch() {\n  ${text}\n}\n` });
+      assert.equal(count(alone(now.join('\n  ')), alone(statement('scratch'))), 1, `with no other line: ${now}`);
+    }
+    if (fn === 'function') {
+      const bare = (...lines) => ({ [path]: body('scratch', ...lines).replaceAll(';', '') });
+      // That rule reads from the last semicolon, so it reports the edit too, which hides nothing.
+      assert.equal(count(bare(statement('folder')), bare(statement('scratch'))), Number(rule === 'assign-awaited'), 'edited, without semicolons');
+      assert.equal(count(bare(repaired, statement('note')), bare(statement('scratch'))), 1, 'repaired, and a new one, without semicolons');
+    }
+    const spread = (text) => text.replace(/\((?!\))/, '(\n    ').replace(/\)(?=[^)]*$)/, ',\n  )');
+    assert.equal(count({ [path]: body('scratch', spread(statement('folder'))) }, { [path]: body('scratch', spread(statement('scratch'))) }), 0, 'edited over more lines');
+    assert.equal(count({ [path]: body('scratch', repaired, spread(statement('note'))) }, { [path]: body('scratch', spread(statement('scratch'))) }), 1, 'repaired, and a new one over more lines');
     assert.equal(count({ [path]: body('scratch', statement('scratch'), statement('note')) }, old), 1, 'a second one beside it');
     assert.equal(count({ [path]: body('save_note', 'more();', statement('note')) }, old), 1, 'another function took its place');
     assert.equal(count({ [path]: body('scratch'), [other]: body('save_note', statement('scratch')) }, old), 1, 'the same words in a function of another file');

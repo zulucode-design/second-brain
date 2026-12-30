@@ -42,7 +42,7 @@ const excused = (files, rule, hit) => {
 /**
  * The hits that `files` has and `base` has not. An old hit excuses one new one: the same words in the
  * same function, also when it moved to another file or got another name, or the same statement edited
- * where it stood. The same words in another function are new.
+ * where it stood with nothing else changed beside it. The same words in another function are new.
  */
 export function newHits(rule, files, base) {
   // A file that did not change has the same hits on both sides. A rule that follows calls between
