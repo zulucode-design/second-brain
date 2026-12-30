@@ -1378,7 +1378,7 @@ fn is_there(path: &Path) -> Result<bool, String> {
         .map_err(|error| format!("could not look at {}: {error}", path.display()))
 }
 
-fn same_bytes(one: &Path, other: &Path) -> Result<bool, String> {
+pub(crate) fn same_bytes(one: &Path, other: &Path) -> Result<bool, String> {
     let read = |path: &Path| {
         fs::read(path).map_err(|error| format!("could not read {}: {error}", path.display()))
     };

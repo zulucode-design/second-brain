@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
@@ -9,6 +10,9 @@ use uuid::Uuid;
 use crate::types::{ImportResult, NoteMeta};
 use crate::vault::frontmatter;
 use crate::vault::para::ParaCategory;
+use crate::vault::relocation::same_bytes;
+
+const ATTACHMENTS: &str = ".helixnotes/attachments";
 
 fn has_excluded_component(path: &Path, root: &Path, names: &[&str]) -> bool {
     path.strip_prefix(root)
@@ -23,18 +27,15 @@ fn has_excluded_component(path: &Path, root: &Path, names: &[&str]) -> bool {
 pub fn import(vault_path: &str) -> Result<ImportResult, String> {
     let vault = Path::new(vault_path);
 
-    let file_index = build_file_index(vault);
-
-    let md_files: Vec<_> = walkdir::WalkDir::new(vault)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let p = e.path();
-            p.is_file()
-                && p.extension().and_then(|x| x.to_str()) == Some("md")
-                && !has_excluded_component(p, vault, &[".helixnotes", ".trash"])
+    let mut failed = Vec::new();
+    let files = list_files(vault, &mut failed)?;
+    let file_index = build_file_index(vault, &files);
+    let md_files: Vec<_> = files
+        .iter()
+        .filter(|path| {
+            path.extension().and_then(|x| x.to_str()) == Some("md")
+                && !has_excluded_component(path, vault, &[".helixnotes", ".trash"])
         })
-        .map(|e| e.path().to_path_buf())
         .collect();
 
     let wiki_embed_re =
@@ -52,7 +53,7 @@ pub fn import(vault_path: &str) -> Result<ImportResult, String> {
         frontmatter_normalized: 0,
         syntax_converted: 0,
         attachments_moved: 0,
-        failed: Vec::new(),
+        failed,
     };
 
     for path in &md_files {
@@ -220,10 +221,21 @@ pub fn import(vault_path: &str) -> Result<ImportResult, String> {
     // Attachment relocation runs after every note has already been rewritten, so a failure
     // here leaves the vault changed but incomplete. Both steps record what they could not do
     // and carry on: returning early would discard the record of what did change.
-    let moved = move_attachments(vault, &mut result.failed);
+    let mut moved = move_attachments(vault, &files, &mut result.failed);
     result.attachments_moved = moved.len() as u64;
+    // An import that was cut short has moved attachments that notes still look for at the old place.
+    for new_rel in files
+        .iter()
+        .filter_map(|path| path.strip_prefix(vault).ok())
+    {
+        if let Ok(old_rel) = new_rel.strip_prefix(ATTACHMENTS) {
+            if !vault.join(old_rel).exists() {
+                moved.insert(old_rel.into(), new_rel.into());
+            }
+        }
+    }
     if !moved.is_empty() {
-        rewrite_attachment_refs(vault, &moved, &mut result.failed);
+        rewrite_attachment_refs(vault, &md_files, &moved, &mut result.failed);
     }
 
     cleanup_empty_dirs(vault);
@@ -231,16 +243,34 @@ pub fn import(vault_path: &str) -> Result<ImportResult, String> {
     Ok(result)
 }
 
-fn build_file_index(vault: &Path) -> HashMap<String, String> {
-    let mut index = HashMap::new();
-    for entry in walkdir::WalkDir::new(vault)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
+/// Every file in the vault. A folder that the user may not open is reported and left out. After any
+/// other error the files in it would be taken for missing, and the links to them written wrong.
+fn list_files(vault: &Path, failed: &mut Vec<String>) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    for entry in walkdir::WalkDir::new(vault) {
+        match entry {
+            Ok(entry) => {
+                let kind = entry.file_type();
+                if kind.is_file() || kind.is_symlink() && entry.path().is_file() {
+                    files.push(entry.into_path());
+                }
+            }
+            Err(error)
+                if error
+                    .io_error()
+                    .is_some_and(|error| error.kind() == ErrorKind::PermissionDenied) =>
+            {
+                failed.push(error.to_string())
+            }
+            Err(error) => return Err(format!("Could not look through the vault: {error}")),
         }
+    }
+    Ok(files)
+}
+
+fn build_file_index(vault: &Path, files: &[PathBuf]) -> HashMap<String, String> {
+    let mut index = HashMap::new();
+    for path in files {
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             if let Ok(rel) = path.strip_prefix(vault) {
                 index.insert(name.to_string(), rel.to_string_lossy().to_string());
@@ -612,45 +642,37 @@ fn fix_md_link_refs(
 /// Move every non-Markdown file into the vault's attachments directory, reporting what it
 /// could not move through `failed` — the same channel the note rewrites use, so the caller
 /// has one place to look rather than a `Result` it has to funnel back into the list.
-fn move_attachments(vault: &Path, failed: &mut Vec<String>) -> HashMap<String, String> {
-    let mut moved: HashMap<String, String> = HashMap::new();
-    let attachments_dir = vault.join(".helixnotes").join("attachments");
-    if let Err(error) = std::fs::create_dir_all(&attachments_dir) {
+fn move_attachments(
+    vault: &Path,
+    files: &[PathBuf],
+    failed: &mut Vec<String>,
+) -> HashMap<PathBuf, PathBuf> {
+    let mut moved = HashMap::new();
+    if let Err(error) = std::fs::create_dir_all(vault.join(ATTACHMENTS)) {
         failed.push(format!(
             "Failed to create the attachments directory: {error}"
         ));
         return moved;
     }
 
-    let attachment_files: Vec<_> = walkdir::WalkDir::new(vault)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let p = e.path();
-            if !p.is_file() {
-                return false;
-            }
-            if p.extension().and_then(|x| x.to_str()) == Some("md") {
-                return false;
-            }
-            !has_excluded_component(
-                p,
+    let attachment_files = files.iter().filter(|path| {
+        path.extension().and_then(|x| x.to_str()) != Some("md")
+            && !has_excluded_component(
+                path,
                 vault,
                 &[".helixnotes", ".obsidian", ".trash", ".stfolder", ".claude"],
             )
-        })
-        .map(|e| e.path().to_path_buf())
-        .collect();
+    });
 
-    for src_path in &attachment_files {
+    for src_path in attachment_files {
         let old_rel = match src_path.strip_prefix(vault) {
-            Ok(r) => r.to_string_lossy().to_string(),
+            Ok(r) => r,
             Err(error) => {
                 failed.push(format!("{}: {error}", src_path.display()));
                 continue;
             }
         };
-        let new_rel = format!(".helixnotes/attachments/{}", old_rel);
+        let new_rel = Path::new(ATTACHMENTS).join(old_rel);
         let dest_path = vault.join(&new_rel);
 
         if let Some(parent) = dest_path.parent() {
@@ -662,21 +684,27 @@ fn move_attachments(vault: &Path, failed: &mut Vec<String>) -> HashMap<String, S
 
         // A rename across filesystems fails, so fall back to copy-then-remove; only report
         // the failure when neither route moved the file. Neither replaces a file that is there.
-        match crate::durable::rename_new(src_path, &dest_path) {
-            Ok(()) => {
-                moved.insert(old_rel, new_rel);
-            }
-            Err(rename_error) => match crate::durable::copy_new(src_path, &dest_path)
-                .and_then(|_| std::fs::remove_file(src_path))
-            {
-                Ok(()) => {
-                    moved.insert(old_rel, new_rel);
+        let result = crate::durable::rename_new(src_path, &dest_path).or_else(|rename_error| {
+            match crate::durable::copy_new(src_path, &dest_path) {
+                Ok(()) => std::fs::remove_file(src_path).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&dest_path);
+                }),
+                // The copy of an import that was cut short before it removed the attachment.
+                Err(error)
+                    if error.kind() == ErrorKind::AlreadyExists
+                        && src_path.canonicalize().ok() != dest_path.canonicalize().ok()
+                        && same_bytes(src_path, &dest_path) == Ok(true) =>
+                {
+                    std::fs::remove_file(src_path)
                 }
-                Err(copy_error) => failed.push(format!(
-                    "{}: {rename_error}; {copy_error}",
-                    src_path.display()
-                )),
-            },
+                Err(error) => Err(std::io::Error::other(format!("{rename_error}; {error}"))),
+            }
+        });
+        match result {
+            Ok(()) => {
+                moved.insert(old_rel.into(), new_rel);
+            }
+            Err(error) => failed.push(format!("{}: {error}", src_path.display())),
         }
     }
     moved
@@ -699,7 +727,8 @@ fn without_dots(path: &Path) -> PathBuf {
 /// same reason `move_attachments` does.
 fn rewrite_attachment_refs(
     vault: &Path,
-    moved: &HashMap<String, String>,
+    md_files: &[&PathBuf],
+    moved: &HashMap<PathBuf, PathBuf>,
     failed: &mut Vec<String>,
 ) {
     let md_ref = match Regex::new(r"(!?\[[^\]]*\])\(([^)]+)\)") {
@@ -710,19 +739,7 @@ fn rewrite_attachment_refs(
         }
     };
 
-    let md_files: Vec<_> = walkdir::WalkDir::new(vault)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let p = e.path();
-            p.is_file()
-                && p.extension().and_then(|x| x.to_str()) == Some("md")
-                && !has_excluded_component(p, vault, &[".helixnotes", ".trash"])
-        })
-        .map(|e| e.path().to_path_buf())
-        .collect();
-
-    for path in &md_files {
+    for path in md_files {
         let content = match std::fs::read_to_string(path) {
             Ok(c) => c,
             Err(error) => {
@@ -742,35 +759,20 @@ fn rewrite_attachment_refs(
                     return format!("{}({})", prefix, href);
                 }
 
-                let abs_from_note = without_dots(&note_dir.join(&decoded_href));
-                let rel_from_note = abs_from_note
+                let from_note = without_dots(&note_dir.join(&decoded_href));
+                let new_rel = from_note
                     .strip_prefix(vault)
                     .ok()
-                    .map(|r| r.to_string_lossy().to_string());
-                let rel_from_vault = decoded_href.clone();
+                    .and_then(|old_rel| moved.get(old_rel))
+                    .or_else(|| moved.get(Path::new(&decoded_href)));
 
-                let old_vault_rel = rel_from_note
-                    .as_ref()
-                    .filter(|r| moved.contains_key(r.as_str()))
-                    .cloned()
-                    .or_else(|| {
-                        if moved.contains_key(&rel_from_vault) {
-                            Some(rel_from_vault)
-                        } else {
-                            None
-                        }
-                    });
-
-                if let Some(old_rel) = old_vault_rel {
-                    if let Some(new_rel) = moved.get(&old_rel) {
-                        let new_abs = vault.join(new_rel);
-                        let new_note_rel = pathdiff(
-                            new_abs.to_str().unwrap_or(""),
-                            note_dir.to_str().unwrap_or(""),
-                        )
-                        .unwrap_or(new_rel.clone());
-                        return format!("{}({})", prefix, new_note_rel.replace(' ', "%20"));
-                    }
+                if let Some(new_rel) = new_rel {
+                    let new_note_rel = pathdiff(
+                        vault.join(new_rel).to_str().unwrap_or(""),
+                        note_dir.to_str().unwrap_or(""),
+                    )
+                    .unwrap_or_else(|()| new_rel.to_string_lossy().into_owned());
+                    return format!("{}({})", prefix, new_note_rel.replace(' ', "%20"));
                 }
                 format!("{}({})", prefix, href)
             })
@@ -1265,7 +1267,8 @@ mod tests {
         std::fs::write(vault.join("picture.png"), "the imported one").unwrap();
 
         let mut failed = Vec::new();
-        let moved = move_attachments(&vault, &mut failed);
+        let files = list_files(&vault, &mut failed).unwrap();
+        let moved = move_attachments(&vault, &files, &mut failed);
 
         assert_eq!(
             std::fs::read_to_string(&there).unwrap(),
@@ -1290,9 +1293,10 @@ mod tests {
         std::fs::write(&picture, "the imported one").unwrap();
 
         let mut failed = Vec::new();
+        let files = list_files(&vault, &mut failed).unwrap();
         let roots = std::slice::from_ref(&vault);
         let moved = watch(roots, Fault::None, false, || {
-            apart("Mounted", || move_attachments(&vault, &mut failed))
+            apart("Mounted", || move_attachments(&vault, &files, &mut failed))
         })
         .result;
 
@@ -1302,6 +1306,62 @@ mod tests {
         let there = vault.join(".helixnotes/attachments/Mounted/picture.png");
         assert_eq!(std::fs::read_to_string(there).unwrap(), "the imported one");
         std::fs::remove_dir_all(vault).unwrap();
+    }
+
+    /// Import with every step failing or being the last, and then once more.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn an_import_that_was_cut_short_loses_nothing_and_can_be_repeated() {
+        use crate::fault_sweep::{interrupt, libc_hooks::apart};
+        const HEADER: &str = "---\nid: id-One\ntitle: One\ntags: []\npinned: false\ncreated: 2026-01-01T00:00:00+00:00\nmodified: 2026-01-01T00:00:00+00:00\ncategory: Areas\n---\n";
+        let bodies = [
+            "See ![[picture.png]] and [[Two]].",
+            "See ![](../Pictures/picture.png) and [Two](Two.md).",
+            "See ![](../.helixnotes/attachments/Pictures/picture.png) and [Two](Two.md).",
+        ];
+        for elsewhere in ["no such folder", "Pictures"] {
+            let failed = std::cell::RefCell::new(Vec::new());
+            interrupt(
+                |vault| {
+                    for folder in ["Areas", "Pictures", ".helixnotes"] {
+                        std::fs::create_dir(vault.join(folder)).unwrap();
+                    }
+                    std::fs::write(vault.join("Areas/One.md"), format!("{HEADER}{}", bodies[0]))
+                        .unwrap();
+                    std::fs::write(vault.join("Areas/Two.md"), HEADER.replace("One", "Two"))
+                        .unwrap();
+                    std::fs::write(vault.join("Pictures/picture.png"), "a picture").unwrap();
+                },
+                |vault| {
+                    let result = apart(elsewhere, || import(vault.to_str().unwrap()));
+                    failed.replace(result.map_or_else(|error| vec![error], |done| done.failed));
+                },
+                |vault, at| {
+                    let failed = failed.borrow();
+                    let at = format!("{elsewhere}, {at}, {failed:?}");
+                    let texts = bodies.map(|body| format!("{HEADER}{body}"));
+                    let note = || std::fs::read_to_string(vault.join("Areas/One.md")).unwrap();
+                    let is_there = |path: &str| {
+                        std::fs::read_to_string(vault.join(path))
+                            .is_ok_and(|text| text == "a picture")
+                    };
+                    let old = || is_there("Pictures/picture.png");
+                    let new = || is_there(".helixnotes/attachments/Pictures/picture.png");
+
+                    assert!(texts.contains(&note()), "{at}: {}", note());
+                    assert!(old() || new(), "{at}: the picture is lost");
+                    if at.contains("error at") {
+                        assert!(old() != new(), "{at}: the picture is there twice");
+                        let is_done = note() == texts[2] && new();
+                        assert!(is_done || !failed.is_empty(), "{at}: not reported");
+                    }
+                    let again = import(vault.to_str().unwrap()).unwrap();
+                    assert_eq!(again.failed, [""; 0], "{at}");
+                    assert_eq!(note(), texts[2], "{at}");
+                    assert!(new() && !old(), "{at}");
+                },
+            );
+        }
     }
 
     #[test]
@@ -1318,7 +1378,8 @@ mod tests {
         std::fs::write(&attachment, "image").unwrap();
 
         let mut failed = Vec::new();
-        let moved = move_attachments(&vault, &mut failed);
+        let files = list_files(&vault, &mut failed).unwrap();
+        let moved = move_attachments(&vault, &files, &mut failed);
         assert!(failed.is_empty(), "nothing should fail to move: {failed:?}");
         let moved_attachment = vault
             .join(".helixnotes")
