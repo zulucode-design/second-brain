@@ -305,28 +305,47 @@ pub fn publish_new(source: &Path, destination: &Path) -> std::io::Result<()> {
 
 /// Give a file or folder another name or place, and only if that name is free: otherwise this fails
 /// with `AlreadyExists`. `fs::rename` would take the place of a file or of an empty folder.
+///
+/// After any failure it still has its old name. Unlike with [`publish_new`], that is a name people
+/// know, so a file that cannot give it up has not moved.
+#[cfg(not(windows))]
 pub fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
-    match publish_new(source, destination) {
-        // A folder has no hard links, which a filesystem without the one-step rename needs.
-        #[cfg(not(windows))]
-        Err(error)
-            if error.kind() != std::io::ErrorKind::AlreadyExists
-                && std::fs::symlink_metadata(source).is_ok_and(|found| found.is_dir()) =>
-        {
-            rename_folder_if_free(source, destination)
-        }
-        result => result,
+    match rename_exclusive(source, destination) {
+        Err(error) if is_unsupported(&error) => {}
+        result => return result,
+    }
+    // Nothing gives a folder a hard link.
+    match std::fs::hard_link(source, destination) {
+        Ok(()) => std::fs::remove_file(source).inspect_err(|_| {
+            let _ = std::fs::remove_file(destination);
+        }),
+        Err(error) if is_unsupported(&error) => rename_if_free(source, destination),
+        Err(error) => Err(error),
     }
 }
 
-// shortcut: an empty folder that appears between the two steps is replaced, use the system's own
-// exclusive rename if that proves to matter. A file or a folder with something in it is safe.
+#[cfg(windows)]
+pub fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
+    publish_new(source, destination)
+}
+
+/// Whether the filesystem has no such call. Linux says `EINVAL` for the one-step rename and `EPERM`
+/// for a hard link, also to a folder. Any other error is one that another way must not hide.
+#[cfg(not(windows))]
+fn is_unsupported(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{InvalidInput, Unsupported};
+    const EPERM: i32 = 1;
+    matches!(error.kind(), InvalidInput | Unsupported) || error.raw_os_error() == Some(EPERM)
+}
+
+// shortcut: what appears under the name between the two steps is replaced, if it is a file or an
+// empty folder. Only where the filesystem has no better way, so there is nothing to change to.
 #[cfg(not(windows))]
 #[expect(
     clippy::disallowed_methods,
     reason = "the name was free one step before"
 )]
-fn rename_folder_if_free(source: &Path, destination: &Path) -> std::io::Result<()> {
+fn rename_if_free(source: &Path, destination: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(destination) {
         Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -534,22 +553,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rename_new_moves_a_folder_and_refuses_a_name_that_is_taken() {
+    fn rename_new_moves_a_file_or_a_folder_and_refuses_a_name_that_is_taken() {
         type Rename = fn(&Path, &Path) -> std::io::Result<()>;
         let renames: &[Rename] = &[
             rename_new,
-            // A filesystem without the one-step rename.
+            // Filesystems without the one-step rename, and without hard links either.
             #[cfg(all(target_os = "linux", target_env = "gnu"))]
-            |source, destination| {
-                use crate::fault_sweep::libc_hooks::{watch, without, Fault};
-                let folder = [source.parent().unwrap().to_path_buf()];
-                without(&["publish"], || {
-                    watch(&folder, Fault::None, false, || {
-                        rename_new(source, destination)
-                    })
-                    .result
-                })
-            },
+            |source, destination| rename_new_without(&["publish"], source, destination),
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            |source, destination| rename_new_without(&["publish", "link"], source, destination),
         ];
         for rename in renames {
             let dir = scratch();
@@ -557,19 +569,66 @@ pub(crate) mod tests {
             for folder in [&kit, &set] {
                 std::fs::create_dir(folder).unwrap();
             }
-            std::fs::write(kit.join("note.md"), "text").unwrap();
+            let (note, taken) = (kit.join("note.md"), kit.join("taken.md"));
+            std::fs::write(&note, "text").unwrap();
+            std::fs::write(&taken, "other").unwrap();
 
             // An empty folder, which `fs::rename` replaces on Unix.
-            let error = rename(&kit, &set).unwrap_err();
-            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
-            assert!(kit.join("note.md").exists());
+            for (source, destination) in [(&kit, &set), (&note, &taken)] {
+                let error = rename(source, destination).unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            }
+            assert_eq!(std::fs::read(&note).unwrap(), b"text");
+            assert_eq!(std::fs::read(&taken).unwrap(), b"other");
 
             std::fs::remove_dir(&set).unwrap();
+            rename(&note, &kit.join("free.md")).unwrap();
             rename(&kit, &set).unwrap();
-            assert!(set.join("note.md").exists());
-            assert_eq!(entries(&dir), 1);
+            assert_eq!(std::fs::read(set.join("free.md")).unwrap(), b"text");
+            assert_eq!((entries(&set), entries(&dir)), (2, 1));
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn rename_new_without(
+        steps: &'static [&'static str],
+        source: &Path,
+        destination: &Path,
+    ) -> std::io::Result<()> {
+        use crate::fault_sweep::libc_hooks::{watch, without, Fault};
+        let folder = [source.parent().unwrap().to_path_buf()];
+        let run = || {
+            watch(&folder, Fault::None, false, || {
+                rename_new(source, destination)
+            })
+        };
+        without(steps, run).result
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn rename_new_tries_nothing_else_after_an_error() {
+        use crate::fault_sweep::libc_hooks::{watch, Fault};
+        let dir = scratch();
+        let (kit, set) = (dir.join("Kit"), dir.join("Set"));
+        std::fs::create_dir(&kit).unwrap();
+        let mut refused = false;
+        for at in 1.. {
+            let run = watch(std::slice::from_ref(&dir), Fault::Error(at), false, || {
+                rename_new(&kit, &set)
+            });
+            if run.steps.len() < at {
+                break;
+            }
+            if run.steps[at - 1].starts_with("publish ") {
+                assert!(run.result.is_err(), "{:?}", run.steps);
+                assert!(kit.exists() && !set.exists());
+                refused = true;
+            }
+        }
+        assert!(refused);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Only the case of a name changes. Where that names the same folder, it is not in its own way.

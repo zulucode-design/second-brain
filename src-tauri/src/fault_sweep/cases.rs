@@ -34,7 +34,7 @@ fn after_a_kill<T: AsRef<str>>(kind: &str, files: &[T], why: &'static str) -> Ve
         .collect()
 }
 
-fn twice(title: &str, changed: &str) -> Vec<Known> {
+pub fn twice(title: &str, changed: &str) -> Vec<Known> {
     after_a_kill(
         &format!("{title} is there twice: "),
         &[changed],
@@ -42,7 +42,7 @@ fn twice(title: &str, changed: &str) -> Vec<Known> {
     )
 }
 
-fn half_done<T: AsRef<str>>(changed: &[T]) -> Vec<Known> {
+pub fn half_done<T: AsRef<str>>(changed: &[T]) -> Vec<Known> {
     after_a_kill(
         "the operation is half done: ",
         changed,
@@ -494,6 +494,11 @@ fn save_note_in_conflict() {
 
 #[test]
 pub fn create_note() {
+    create_note_with(&[]);
+}
+
+/// `more` is what else it leaves behind on another kind of filesystem.
+pub fn create_note_with(more: &[Known]) {
     sweep(
         "create_note",
         |_| {},
@@ -507,12 +512,17 @@ pub fn create_note() {
                 "---\nid: \"<id>\"\ntitle: \"One\"\ntags: []\npinned: false\ncreated: <time>\nmodified: <time>\ncategory: Areas\n---\n\n",
             )],
         )],
-        &litter(&["Areas"]),
+        &[litter(&["Areas"]), more.to_vec()].concat(),
     );
 }
 
 #[test]
 pub fn duplicate_note() {
+    duplicate_note_with(&[]);
+}
+
+/// `more` is what else it leaves behind on another kind of filesystem.
+pub fn duplicate_note_with(more: &[Known]) {
     let after = sweep(
         "duplicate_note",
         |_| {},
@@ -524,7 +534,7 @@ pub fn duplicate_note() {
                 "---\nid: <id>\ntitle: One copy\ncategory: Areas\ncreated: <time>\nmodified: <time>\ntags: []\npinned: false\n---\nLinks [[Plan]], [[Projects/Plan]] and [[Projects/Kit/Inner]].\n\nThe end.",
             )],
         )],
-        &litter(&["Areas"]),
+        &[litter(&["Areas"]), more.to_vec()].concat(),
     );
     let copy = after["Areas/One copy.md"].as_ref().unwrap();
     assert_eq!(copy.mode, 0o600, "the copy of a private note is private");
@@ -543,6 +553,11 @@ fn create_version() {
 
 #[test]
 pub fn save_attachment() {
+    save_attachment_with(&[]);
+}
+
+/// `more` is what else it leaves behind on another kind of filesystem.
+pub fn save_attachment_with(more: &[Known]) {
     sweep(
         "save_attachment",
         |_| {},
@@ -551,12 +566,17 @@ pub fn save_attachment() {
                 .map(|_| ())
         },
         &[],
-        &litter(&[".helixnotes/attachments"]),
+        &[litter(&[".helixnotes/attachments"]), more.to_vec()].concat(),
     );
 }
 
 #[test]
 pub fn save_image() {
+    save_image_with(&[]);
+}
+
+/// `more` is what else it leaves behind on another kind of filesystem.
+pub fn save_image_with(more: &[Known]) {
     sweep(
         "save_image",
         |_| {},
@@ -564,7 +584,7 @@ pub fn save_image() {
             commands::save_image(vault.state(), "a.png".into(), b"attached".to_vec()).map(|_| ())
         },
         &[],
-        &litter(&[".helixnotes/attachments"]),
+        &[litter(&[".helixnotes/attachments"]), more.to_vec()].concat(),
     );
 }
 
@@ -688,23 +708,37 @@ pub fn choose(vault: &Vault, choice: &str) -> Result<(), String> {
 
 #[test]
 fn resolve_sync_conflict_with_the_copy() {
+    resolve_sync_conflict_with_the_copy_with(&[]);
+}
+
+/// `more` is what else it leaves behind on another kind of filesystem.
+pub fn resolve_sync_conflict_with_the_copy_with(more: &[Known]) {
     sweep(
         "resolve_conflict",
         make_a_conflict,
         |vault| choose(vault, "conflict"),
         &[],
-        &half_done(&[".helixnotes/trash/<id>_One.md is new, Areas/One.md is gone"]),
+        &[
+            half_done(&[".helixnotes/trash/<id>_One.md is new, Areas/One.md is gone"]),
+            more.to_vec(),
+        ]
+        .concat(),
     );
 }
 
 #[test]
 fn resolve_sync_conflict_with_the_original() {
+    resolve_sync_conflict_with_the_original_with(&[]);
+}
+
+/// `more` is what else it leaves behind on another kind of filesystem.
+pub fn resolve_sync_conflict_with_the_original_with(more: &[Known]) {
     sweep(
         "resolve_original",
         make_a_conflict,
         |vault| choose(vault, "original"),
         &[],
-        &[],
+        more,
     );
 }
 
@@ -723,5 +757,16 @@ pub fn trash_the_orphan(vault: &Vault) -> Result<(), String> {
 
 #[test]
 fn trash_orphaned_attachments() {
-    sweep("trash_orphans", write_an_orphan, trash_the_orphan, &[], &[]);
+    trash_orphaned_attachments_with(&[]);
+}
+
+/// `more` is what else it leaves behind on another kind of filesystem.
+pub fn trash_orphaned_attachments_with(more: &[Known]) {
+    sweep(
+        "trash_orphans",
+        write_an_orphan,
+        trash_the_orphan,
+        &[],
+        more,
+    );
 }
