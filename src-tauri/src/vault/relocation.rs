@@ -1606,6 +1606,7 @@ fn find_note_of(vault: &Path, staged: &Path) -> Result<Found, String> {
     let copy = read(staged)?;
     let id = id_of(&copy);
     let app = vault.join(".helixnotes");
+    let staging = crate::vault::path::canonicalize(&app.join(STAGING_DIR), "staging area")?;
     let find = |root: &Path, by_id: bool| {
         let seen = |entry: &walkdir::DirEntry| {
             entry.depth() == 0
@@ -1615,6 +1616,13 @@ fn find_note_of(vault: &Path, staged: &Path) -> Result<Found, String> {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_entry(seen) {
             let entry = entry.map_err(|error| format!("could not look for the note: {error}"))?;
             if !super::operations::is_walked_note(&entry)? {
+                continue;
+            }
+            // What a link shows of the staging area is no copy of its own.
+            if entry.path_is_symlink()
+                && crate::vault::path::canonicalize(entry.path(), "note link")?
+                    .starts_with(&staging)
+            {
                 continue;
             }
             let note = read(entry.path())?;
@@ -3038,6 +3046,39 @@ pub(crate) mod tests {
         assert!(!note.exists());
         assert_eq!(fs::read_dir(&trash).unwrap().count(), 2);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A link to the staged copy shows its text, and is no other copy of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_the_only_copy_does_not_count_as_another() {
+        let text = "---\nid: one\n---\n\ntext";
+        for folder in [".helixnotes/trash", "Areas"] {
+            for (nested, origin) in [
+                (false, "Projects/Plan.md"),
+                (true, "Projects/Plan.md"),
+                (true, "Projects/Plan.md\n"),
+            ] {
+                let root = vault("link-to-staged");
+                let (staged, copy) = if nested {
+                    let staged = staged_transaction_nested(&root, origin, "Plan.md", text);
+                    fs::write(staged.join(STAGED_REPLACEMENT), "new").unwrap();
+                    let copy = staged.join(CLAIMED_DIR).join("Plan.md");
+                    (staged, copy)
+                } else {
+                    let staged = staged_transaction(&root, origin, "Plan.md", text);
+                    let copy = staged.join("Plan.md");
+                    (staged, copy)
+                };
+                fs::create_dir_all(root.join(folder)).unwrap();
+                std::os::unix::fs::symlink(copy, root.join(folder).join("Link.md")).unwrap();
+                assert_eq!(sweep_staging(&root), 1, "{folder} {nested} {origin:?}");
+                let note = fs::read_to_string(root.join("Projects/Plan.md")).unwrap();
+                assert_eq!(note, text);
+                assert!(!staged.exists());
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
     }
 
     /// Another program changes the note after it was read, and then a step fails or the app dies:
