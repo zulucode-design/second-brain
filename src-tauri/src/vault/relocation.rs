@@ -1481,14 +1481,45 @@ fn discard_transaction(transaction_dir: &Path) -> Result<(), String> {
     };
     let marked = mark_settled(transaction_dir);
     let withdrawn = gone(fs::remove_file(transaction_dir.join(STAGED_REPLACEMENT)));
-    if withdrawn.is_ok() && gone(fs::remove_dir_all(transaction_dir.join(CLAIMED_DIR))).is_ok() {
-        let _ = fs::remove_dir_all(transaction_dir);
+    if withdrawn.is_ok() {
+        remove_own_files(transaction_dir);
     }
     let settled = marked.and(withdrawn.map_err(|error| error.to_string()));
     if settled.is_err() && is_there(transaction_dir)? {
         return settled;
     }
     Ok(())
+}
+
+/// Remove a transaction folder with the files that the app put in it. A link or a folder in it is
+/// someone else's, and a note can lead through it, so that stays, and the marker with it.
+fn remove_own_files(transaction_dir: &Path) {
+    let marker = transaction_dir.join(ORIGIN_MARKER);
+    let recorded = fs::read_to_string(&marker).unwrap_or_default();
+    let note = Path::new(recorded.trim_end_matches('\n')).file_name();
+    // Without a marker the one file is the old one of a note that was moved, by its own name.
+    let is_own = |name: &OsStr| {
+        note.is_none_or(|note| note == name) || crate::durable::is_temporary_name(name)
+    };
+    let claimed = transaction_dir.join(CLAIMED_DIR);
+    for folder in [&claimed, transaction_dir] {
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+            let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+            if is_file && entry.path() != marker && is_own(&entry.file_name()) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    let _ = fs::remove_dir(&claimed);
+    let is_empty = fs::read_dir(transaction_dir).is_ok_and(|entries| {
+        entries
+            .into_iter()
+            .all(|entry| entry.is_ok_and(|entry| entry.path() == marker))
+    });
+    if is_empty {
+        let _ = fs::remove_file(marker);
+        let _ = fs::remove_dir(transaction_dir);
+    }
 }
 
 /// Only the note at its place tells that the transaction of an earlier version is stale, and the
@@ -3087,8 +3118,64 @@ pub(crate) mod tests {
                 assert_eq!(sweep_staging(&root), 1, "{folder} {nested} {origin:?}");
                 let note = fs::read_to_string(root.join("Projects/Plan.md")).unwrap();
                 assert_eq!(note, text);
-                assert!(!staged.exists());
+                assert_eq!(staged.exists(), folder != "Areas", "only the bridge stays");
                 let _ = fs::remove_dir_all(outside);
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+
+    /// Whatever else is in the folder of a transaction is not the app's, and a note can lead through
+    /// it: it stays, and the next start has nothing to say about it.
+    #[cfg(unix)]
+    #[test]
+    fn a_sweep_removes_only_what_the_app_staged() {
+        let text = "---\nid: one\n---\n\ntext";
+        let newer = text.replace("text", "newer");
+        for inside in ["", CLAIMED_DIR] {
+            for (nested, origin) in [
+                (false, "Projects/Plan.md"),
+                (true, "Projects/Plan.md"),
+                (true, "Projects/Plan.md\n"),
+            ] {
+                if !nested && inside == CLAIMED_DIR {
+                    // That layout had no such folder, so recovery reports it and touches nothing.
+                    continue;
+                }
+                let root = vault("foreign-in-staged");
+                let staged = if nested {
+                    let staged = staged_transaction_nested(&root, origin, "Plan.md", text);
+                    fs::write(staged.join(STAGED_REPLACEMENT), "new").unwrap();
+                    staged
+                } else {
+                    staged_transaction(&root, origin, "Plan.md", text)
+                };
+                let outside = root.with_extension("outside");
+                fs::create_dir_all(&outside).unwrap();
+                fs::write(outside.join("Plan.md"), &newer).unwrap();
+                fs::create_dir_all(staged.join(inside)).unwrap();
+                let link = std::os::unix::fs::symlink::<PathBuf, PathBuf>;
+                let bridge = staged.join(inside).join("bridge");
+                link(outside.clone(), bridge.clone()).unwrap();
+                link(bridge.join("Plan.md"), root.join("Areas/Link.md")).unwrap();
+                fs::write(staged.join("Mine.md"), "mine").unwrap();
+
+                for _ in 0..2 {
+                    let (restored, failures) = super::sweep_staging(&root, true);
+                    let context = format!("{inside:?} {nested} {origin:?}: {failures:?}");
+                    assert!(restored == 0 && failures.is_empty(), "{context}");
+                    let note = fs::read_to_string(root.join("Areas/Link.md"));
+                    assert_eq!(note.ok().as_ref(), Some(&newer), "{context}");
+                    assert_eq!(
+                        texts_in(&root.join(".helixnotes/trash")),
+                        [text],
+                        "{context}"
+                    );
+                    let mine = fs::read_to_string(staged.join("Mine.md")).unwrap();
+                    assert_eq!(mine, "mine");
+                    assert!(!staged.join(STAGED_REPLACEMENT).exists());
+                }
+                fs::remove_dir_all(outside).unwrap();
                 fs::remove_dir_all(root).unwrap();
             }
         }
