@@ -153,7 +153,14 @@ fn copy_synced(source: &Path, copy: &Path) -> std::io::Result<()> {
 /// so this refuses one, as writing into it would.
 pub fn chosen_target(path: &Path) -> std::io::Result<std::path::PathBuf> {
     let target = if path.is_symlink() {
-        path.canonicalize()?
+        match path.canonicalize() {
+            // It leads to a file that is not there yet.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let next = std::fs::read_link(path)?;
+                return chosen_target(&path.with_file_name("").join(next));
+            }
+            target => target?,
+        }
     } else {
         path.to_path_buf()
     };
@@ -530,6 +537,22 @@ pub(crate) mod tests {
         }
         assert_eq!(std::fs::read(&file).unwrap(), b"old");
         assert!(link.is_symlink());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chosen_symlink_to_a_file_that_is_not_there_yet_gives_that_file() {
+        let dir = scratch();
+        std::fs::create_dir(dir.join("real")).unwrap();
+        for (link, target) in [("a", "b"), ("b", "real/new.txt")] {
+            std::os::unix::fs::symlink(target, dir.join(link)).unwrap();
+        }
+        let target = chosen_target(&dir.join("a")).map_err(|error| error.kind());
+        assert_eq!(target, Ok(dir.join("real/new.txt")));
+        let around = dir.join("around");
+        std::os::unix::fs::symlink(&around, &around).unwrap();
+        chosen_target(&around).unwrap_err();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
