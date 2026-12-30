@@ -1,0 +1,293 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { changedTests, readResults } from '../scripts/fix-proof/rust.mjs';
+
+const script = fileURLToPath(new URL('../scripts/fix-proof.mjs', import.meta.url));
+
+/** A repository with one commit on origin/main, whose `add` subtracts. */
+function makeRepo(t) {
+  const folder = realpathSync(mkdtempSync(join(tmpdir(), 'second-brain-fix-proof-test-')));
+  t.after(() => rmSync(folder, { recursive: true, force: true, maxRetries: 5 }));
+  const [root, temp] = [join(folder, 'repo'), join(folder, 'temp')];
+  mkdirSync(root);
+  mkdirSync(temp);
+  const env = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_') && name !== 'NODE_TEST_CONTEXT')),
+    TMPDIR: temp, TEMP: temp, TMP: temp, CARGO_TARGET_DIR: join(folder, 'target'),
+    GIT_CONFIG_GLOBAL: join(folder, 'none'), GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com',
+  };
+  const git = (...args) => {
+    const { status, stdout, stderr } = spawnSync('git', args, { cwd: root, encoding: 'utf8', env });
+    assert.equal(status, 0, stderr);
+    return stdout.trim();
+  };
+  const commit = (message, files = {}) => {
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), text);
+    }
+    git('add', '-A');
+    git('commit', '-q', '--allow-empty', '-m', message);
+    return git('rev-parse', 'HEAD');
+  };
+  const prove = (...args) => {
+    const { status, stdout, stderr } = spawnSync(process.execPath, [script, '--json', ...args], { cwd: root, encoding: 'utf8', env });
+    // Every run, whatever it found, leaves its temporary folder empty.
+    assert.deepEqual(readdirSync(temp), []);
+    if (!stdout) return { status, stderr };
+    const report = JSON.parse(stdout);
+    return { status, report, verdicts: Array.isArray(report) ? undefined : report.commits.map(({ verdict, kind }) => kind ?? verdict) };
+  };
+  git('init', '-q');
+  commit('feat: start', { 'package.json': '{"type":"module"}', '.gitignore': 'node_modules\n', 'src/add.mjs': WRONG, 'tests/old.test.mjs': testOf('add(0, 0)', 0) });
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  return { root, temp, env, git, commit, prove };
+}
+const WRONG = 'export const add = (a, b) => a - b;\n';
+const RIGHT = 'export const add = (a, b) => a + b;\n';
+const testOf = (call, result, options = '{}') => `import assert from 'node:assert/strict';
+import test from 'node:test';
+import { add } from '../src/add.mjs';
+test('it adds', ${options}, () => assert.equal(${call}, ${result}));
+`;
+const PROVEN = { 'src/add.mjs': RIGHT, 'tests/add.test.mjs': testOf('add(1, 2)', 3) };
+
+test('a fix whose test fails without it is proven, and a second run runs nothing', (t) => {
+  const { root, git, commit, prove } = makeRepo(t);
+  commit('fix(math)!: add', { ...PROVEN, 'src/new.mjs': 'export {};\n', 'docs/a.md': 'x' });
+  commit('feat: more', { 'src/other.mjs': '' });
+  commit('fix: a typo in the documents', { 'README.md': 'x' });
+  // Work that is not committed: an edit, a staged file and a stash.
+  writeFileSync(join(root, 'src/add.mjs'), 'stashed');
+  git('stash');
+  writeFileSync(join(root, 'src/add.mjs'), 'edited');
+  writeFileSync(join(root, 'staged.txt'), 'x');
+  git('add', 'staged.txt');
+  const mine = () => [git('status', '--porcelain'), git('stash', 'list'), git('worktree', 'list'), readFileSync(join(root, 'src/add.mjs'), 'utf8')];
+  const before = mine();
+
+  const first = prove();
+  assert.equal(first.status, 0);
+  assert.deepEqual(first.verdicts, ['proven', 'nothing']);
+  assert.equal(first.report.commits[0].test, 'it adds');
+  assert.match(first.report.commits[0].message, /strictly equal/);
+  assert.equal(first.report.commits[0].cached, undefined);
+  assert.equal(prove().report.commits[0].cached, true);
+  assert.deepEqual(mine(), before);
+});
+
+test('a test that passes without the fix, a skipped one and none at all prove nothing', (t) => {
+  const { commit, prove } = makeRepo(t);
+  commit('fix: weak', { 'src/add.mjs': RIGHT, 'tests/add.test.mjs': testOf('add(3, 0)', 3) });
+  commit('fix: skipped', { 'src/add.mjs': WRONG, 'tests/add.test.mjs': testOf('add(3, 1)', 2, '{ skip: true }') });
+  commit('fix: none', { 'src/add.mjs': RIGHT });
+  commit('fix: red with the fix', { 'src/add.mjs': WRONG, 'tests/add.test.mjs': testOf('add(3, 1)', 4) });
+  const { status, verdicts } = prove();
+  assert.equal(status, 1);
+  assert.deepEqual(verdicts, ['passes', 'skipped', 'none', 'broken']);
+});
+
+test('a missing export, a missing file and an error that is no assertion prove nothing', (t) => {
+  const { commit, prove } = makeRepo(t);
+  commit('fix: new export', { 'src/add.mjs': `${RIGHT}export const sum = add;\n`, 'tests/add.test.mjs': testOf('sum(1, 2)', 3).replace('{ add }', '{ sum }') });
+  commit('fix: new file', { 'src/add.mjs': `${WRONG}export const sum = add;\n`, 'src/two.mjs': RIGHT, 'tests/two.test.mjs': testOf('add(1, 2)', 3).replace('add.mjs', 'two.mjs') });
+  commit('fix: accident', { 'src/two.mjs': 'export const add = (a, b) => (a ?? 0) + b.length;\n', 'tests/two.test.mjs': testOf("add(null, 'ab')", 2).replace('add.mjs', 'two.mjs') });
+  commit('fix: throws', { 'src/two.mjs': 'export const add = (a, b) => b?.length;\n', 'tests/two.test.mjs': testOf('add(1)', 'undefined').replace('add.mjs', 'two.mjs') });
+  const { status, report, verdicts } = prove();
+  assert.equal(status, 1);
+  assert.deepEqual(verdicts, ['import', 'import', 'proven', 'error']);
+  assert.match(report.commits[0].reason, /does not provide an export named 'sum'/);
+  assert.match(report.commits[0].advice, /`refactor`/);
+});
+
+test('a changed sample counts for the tests that read it', (t) => {
+  const { commit, prove } = makeRepo(t);
+  commit('test: samples', { 'tests/samples.test.mjs': "import assert from 'node:assert/strict';\nimport { readFileSync } from 'node:fs';\nimport test from 'node:test';\nimport { add } from '../src/add.mjs';\nconst [a, b, sum] = JSON.parse(readFileSync(new URL('./fixtures/sum.json', import.meta.url)));\ntest('the sample', () => assert.equal(add(a, b), sum));\n", 'tests/fixtures/sum.json': '[1,0,1]' });
+  commit('fix: add', { 'src/add.mjs': RIGHT, 'tests/fixtures/sum.json': '[1,2,3]' });
+  assert.deepEqual(prove().verdicts, ['proven']);
+});
+
+test('a trailer with a reason excuses a fix, on the commit or on a later one, and is listed', (t) => {
+  const { commit, prove } = makeRepo(t);
+  const own = commit('fix: one\n\nWhy.\n\nFix-Proof: none, needs a Windows desktop\nCo-Authored-By: A <a@example.com>', { 'src/add.mjs': RIGHT });
+  const late = commit('fix: two', { 'src/add.mjs': WRONG });
+  commit(`docs: say why\n\nFix-Proof-For: ${late.slice(0, 9)} none, a race nobody can time`);
+  assert.deepEqual([prove().status, prove().verdicts], [0, ['excused', 'excused']]);
+  assert.deepEqual(prove('--exceptions').report.map(({ sha, reason }) => [sha, reason]), [[own, 'needs a Windows desktop'], [late, 'a race nobody can time']]);
+});
+
+test('trailers still hold on commits that were cherry-picked', (t) => {
+  const { git, commit, prove } = makeRepo(t);
+  git('checkout', '-qb', 'theirs');
+  const one = commit('fix: one', { 'src/add.mjs': RIGHT });
+  const two = commit('fix: two\n\nFix-Proof: none, a race nobody can time', { 'src/two.mjs': RIGHT });
+  const tests = commit(`test: one\n\nFix-Proof-For: ${one.slice(0, 9)}`, { 'tests/add.test.mjs': testOf('add(1, 2)', 3) });
+  git('checkout', '-q', '-');
+  commit('feat: ours', { 'src/three.mjs': '' });
+  git('cherry-pick', '-x', one, two, tests);
+  assert.deepEqual([prove().status, prove().verdicts, prove().report.notes], [0, ['proven', 'excused'], []]);
+});
+
+test('a trailer without a reason, outside the last paragraph or for a wrong commit counts for nothing', (t) => {
+  const { git, commit, prove } = makeRepo(t);
+  const start = git('rev-parse', 'HEAD');
+  commit('fix: one\n\nFix-Proof: none', { 'src/add.mjs': RIGHT });
+  const two = commit('fix: two\n\nFix-Proof: none, a reason\n\nCo-Authored-By: A <a@example.com>', { 'src/add.mjs': WRONG });
+  commit(`docs: wrong\n\nFix-Proof-For: ${start} none, not on this branch\nFix-Proof-For: abc none, too short\nFix-Proof-For: ${two} none`);
+  // It names a later commit's tests, and that commit adds a test which passes without the fix too.
+  const weak = commit(`test: weak\n\nFix-Proof-For: ${two}`, { 'tests/add.test.mjs': testOf('add(3, 0)', 3) });
+  const { status, report, verdicts } = prove();
+  assert.equal(status, 1);
+  assert.deepEqual(verdicts, ['none', 'passes']);
+  assert.equal(report.notes.length, 5);
+  assert.match(report.commits[1].reason, new RegExp(`^tests of ${weak.slice(0, 9)}: .*; it changes no test$`));
+});
+
+test('the tests of a later commit prove an older fix, though the file has changed since', (t) => {
+  const { commit, prove } = makeRepo(t);
+  const pad = '// one\n// two\n// three\n// four\n';
+  commit('feat: room', { 'src/add.mjs': WRONG + pad });
+  const fix = commit('fix: add', { 'src/add.mjs': RIGHT + pad });
+  commit('feat: names', { 'src/add.mjs': `${RIGHT}${pad}export const name = 'add';\n` });
+  const later = commit(`test: add\n\nFix-Proof-For: ${fix}`, { 'tests/add.test.mjs': testOf('add(1, 2)', 3) });
+  const { status, report } = prove();
+  assert.equal(status, 0);
+  assert.equal(report.commits[0].by, later);
+  assert.equal(prove().report.commits[0].cached, true);
+
+  // Once a later commit rewrote the line itself, the fix cannot be taken out.
+  const second = commit('fix: strings', { 'src/add.mjs': RIGHT.replace('a + b', 'Number(a) + b') + pad });
+  commit(`test: strings\n\nFix-Proof-For: ${second}`, { 'src/add.mjs': RIGHT.replace('a + b', 'Number(a) + Number(b)') + pad, 'tests/add.test.mjs': testOf("add('1', 2)", 3) });
+  const blocked = prove();
+  assert.equal(blocked.status, 1);
+  assert.equal(blocked.verdicts[1], 'covered');
+});
+
+test('it stops with 2 when it cannot check', (t) => {
+  const { git, commit, prove } = makeRepo(t);
+  commit('fix: add', PROVEN);
+  assert.equal(prove('--base', 'nowhere').status, 2);
+  assert.equal(prove('--unknown').status, 2);
+  git('update-ref', '-d', 'refs/remotes/origin/main');
+  assert.match(prove().stderr, /could not check/);
+});
+
+test('an interrupted run stops its tests and removes its folder, and a killed one is cleaned up by the next', { skip: process.platform === 'win32' && 'a signal ends the process there without notice' }, async (t) => {
+  const { root, temp, env, commit, prove } = makeRepo(t);
+  const started = join(root, 'node_modules/started');
+  mkdirSync(dirname(started));
+  commit('fix: add', { ...PROVEN, 'tests/add.test.mjs': `${testOf('add(1, 2)', 3)}import { writeFileSync } from 'node:fs';
+if (process.env.HANG) test('hangs', () => { writeFileSync('node_modules/started', String(process.pid)); return new Promise(() => setInterval(() => {}, 1000)); });
+` });
+  const interrupt = async (signal) => {
+    rmSync(started, { force: true });
+    const child = spawn(process.execPath, [script], { cwd: root, env: { ...env, HANG: '1' }, stdio: 'ignore' });
+    const ended = new Promise((resolve) => child.on('close', resolve));
+    const deadline = Date.now() + 30_000;
+    while (!(existsSync(started) && readFileSync(started, 'utf8')) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const pid = Number(readFileSync(started, 'utf8'));
+    child.kill(signal);
+    return { code: await ended, pid };
+  };
+  const { code, pid } = await interrupt('SIGINT');
+  assert.equal(code, 2);
+  assert.deepEqual(readdirSync(temp), []);
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+
+  const killed = await interrupt('SIGKILL');
+  process.kill(killed.pid, 'SIGKILL');
+  assert.equal(readdirSync(temp).length, 1);
+  assert.equal(prove().status, 0);
+  // The packages a checkout links to are not part of it.
+  assert.ok(existsSync(started));
+});
+
+const CARGO = '[package]\nname = "sample"\nversion = "0.1.0"\nedition = "2021"\n';
+const LOCK = 'version = 4\n\n[[package]]\nname = "sample"\nversion = "0.1.0"\n';
+const crate = (shipped, tests) => ({ 'src-tauri/src/lib.rs': `${shipped}\n#[cfg(test)]\nmod tests {\n    use super::*;\n${tests}}\n` });
+const rustTest = (name, body) => `    #[test]\n    fn ${name}() {\n        ${body}\n    }\n`;
+
+test('a Rust fix is taken out from under the tests in its own file', (t) => {
+  const { commit, prove } = makeRepo(t);
+  const zero = rustTest('zero', 'assert_eq!(add(0, 0), 0);');
+  const three = rustTest('three', 'assert_eq!(add(1, 2), 3);');
+  commit('feat: crate', {
+    'src-tauri/Cargo.toml': CARGO,
+    'src-tauri/Cargo.lock': LOCK,
+    ...crate('pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n', zero),
+  });
+  const added = 'pub fn add(a: i32, b: i32) -> i32 {\n    #[cfg(test)]\n    HOOK.with(|hook| hook.set(true));\n    a + b\n}\n\n#[cfg(test)]\nthread_local! {\n    static HOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };\n}\n';
+  commit('fix: add', crate(added, zero + three));
+  commit('fix: weak', crate(added.replace('a + b', 'b + a'), zero + three + rustTest('five', 'assert_eq!(add(2, 3), 5);')));
+  commit('fix: helper', crate(`${added}pub fn sum(a: i32, b: i32) -> i32 {\n    add(a, b)\n}\n`, zero + three + rustTest('six', 'assert_eq!(sum(3, 3), 6);')));
+  commit('fix: ignored', crate(added, zero + three + rustTest('seven', 'assert_eq!(add(3, 4), 7);').replace('#[test]', '#[test]\n    #[ignore]')));
+  // The test of a new helper does not build without the fix, and does not hide the test beside it.
+  const beside = `    use super::twice as double;\n${rustTest('eight', 'assert_eq!(add(4, 4), double(4));')}${rustTest('nine', 'assert_eq!(add(1, 1), 0, "add is off");')}`;
+  commit('fix: beside', crate(`${added.replace('a + b', 'a - b')}pub fn twice(a: i32) -> i32 {\n    a * 2\n}\n`, beside.replace('double(4)', 'double(0)')));
+  commit('fix: panic', crate('pub fn add(a: i32, b: i32) -> i32 {\n    a.saturating_add(b)\n}\n', rustTest('ten', 'add(i32::MIN, 1);')));
+  const { status, report, verdicts } = prove();
+  assert.equal(status, 1);
+  assert.deepEqual(verdicts, ['proven', 'passes', 'compile', 'skipped', 'proven', 'proven'], JSON.stringify(report.commits, null, 1));
+  assert.match(report.commits[4].message, /add is off/);
+  assert.equal(report.commits[0].test, 'tests::three');
+  assert.match(report.commits[2].reason, /cannot find function `sum`/);
+});
+
+test('what this machine cannot build is reported apart from what is unproven', (t) => {
+  const { commit, prove } = makeRepo(t);
+  const missing = { 'src-tauri/Cargo.toml': `${CARGO}\n[dependencies]\nno-such-crate-anywhere = "1"\n` };
+  commit('fix: rust', { ...missing, ...crate('pub fn one() -> i32 { 1 }', rustTest('one', 'assert_eq!(super::one(), 1);')) });
+  commit('fix: add', PROVEN);
+  const { status, report, verdicts } = prove();
+  assert.equal(status, 2);
+  assert.equal(report.ok, false);
+  assert.deepEqual(verdicts, ['unchecked', 'proven']);
+  assert.match(report.commits[0].reason, /cargo could not build, which says nothing about the fix/);
+});
+
+test('changed Rust tests are found by their full name', () => {
+  const file = (body, helper = '1') => `fn a() {}\n#[cfg(test)]\nmod tests {\n    mod inner {\n        #[tokio::test]\n        async fn waits() {${body}}\n        #[test]\n        fn same() {}\n        const N: u8 = ${helper};\n    }\n}\n`;
+  const path = 'src-tauri/src/vault/mod.rs';
+  assert.deepEqual(changedTests(path, file(' x(); '), file('')), ['vault::tests::inner::waits']);
+  assert.deepEqual(changedTests(path, file('', '2'), file('')), ['vault::tests::inner::waits', 'vault::tests::inner::same']);
+  assert.deepEqual(changedTests(path, file('').replace('fn a() {}', 'fn a() { b() }'), file('')), []);
+});
+
+test('where a Rust test panicked is read from what cargo prints', () => {
+  const output = `running 3 tests
+test a::one ... FAILED
+test a::two - should panic ... FAILED
+test a::three ... ok
+
+failures:
+
+---- a::one stdout ----
+
+thread '<unnamed>' (12) panicked at src/b.rs:1:1:
+in a worker
+
+thread 'a::one' (11) panicked at src/a.rs:9:5:
+assertion failed: x
+note: run with \`RUST_BACKTRACE=1\`
+
+---- a::two stdout ----
+note: test did not panic as expected at src/a.rs:20:8
+
+failures:
+    a::one
+    a::two
+`;
+  assert.deepEqual(readResults(output).map(({ name, result, at, should, message }) => [name, result, at, should, message.split('\n')[0]]), [
+    ['a::one', 'failed', 'src/a.rs:9', false, 'assertion failed: x'],
+    ['a::two', 'failed', undefined, true, 'note: test did not panic as expected at src/a.rs:20:8'],
+    ['a::three', 'passed', undefined, false, ''],
+  ]);
+});

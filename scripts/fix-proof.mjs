@@ -1,0 +1,413 @@
+// Proves that the test of a fix fails without the fix.
+//
+//   pnpm fix-proof                 every commit of type `fix` between the merge base with origin/main and HEAD
+//   pnpm fix-proof --base <ref>    start after another commit
+//   pnpm fix-proof --head <ref>    stop at another commit
+//   pnpm fix-proof --exceptions    list the fixes excused by a trailer, and run nothing
+//   --json                         print one JSON object, for scripts
+//
+// Exit code: 0 when each fix is proven or excused, 1 when one is not, 2 when the check could not run, for
+// all or for one of them.
+//
+// Each fix is checked out in a temporary folder, twice. The tests its commit changed must pass there, and one of
+// those must fail on an assertion once every file that is not a test is as it was before the fix. In Rust a panic
+// of the old code counts too. Rust builds go to CARGO_TARGET_DIR or src-tauri/target, as those of `pnpm test:rust`.
+//
+// A fix without such a test says why in a trailer, `Fix-Proof: none, <reason>`. Published commits cannot change, so
+// a later commit may carry `Fix-Proof-For: <sha> none, <reason>`, or `Fix-Proof-For: <sha>` when its own tests prove
+// the older fix. Proofs are kept in <git common dir>/sb-fix-proof, because the result of a commit never changes.
+//
+// It cannot see a fix whose commit has another type, nor a test that fails for a reason other than the defect,
+// such as a race or a port in use.
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import { Checkout, run, wasInterrupted } from './fix-proof/checkout.mjs';
+import { bodyOf, buildErrors, changedTests, oldBody, readResults, testFunctions, withTests, withoutBroken } from './fix-proof/rust.mjs';
+import { isTestFile } from './guard/source.mjs';
+import { commit, git } from './guard/tree.mjs';
+
+const MINUTE = 60_000;
+const own = (path) => fileURLToPath(new URL(path, import.meta.url));
+const TOOL = ['fix-proof.mjs', 'fix-proof/checkout.mjs', 'fix-proof/reporter.mjs', 'fix-proof/rust.mjs', 'guard/source.mjs', 'guard/tree.mjs', 'test-rust.mjs'];
+
+const isDocument = (path) => path.startsWith('docs/') || path.endsWith('.md');
+const isRust = (path) => path.startsWith('src-tauri/src/') && path.endsWith('.rs');
+const isTest = (path) => /^(?:tests|src-tauri\/(?:tests|test-fixtures))\//.test(path) || (isRust(path) && isTestFile(path));
+const isNodeTest = (path) => /^tests\/[^/]+\.test\.mjs$/.test(path);
+const short = (sha) => sha.slice(0, 9);
+const firstLine = (text) => (text.split('\n').find((line) => line.trim()) ?? '').trim().slice(0, 200);
+
+/** The commits after `base` up to `head`, oldest first, with their trailers. */
+function readCommits(base, head) {
+  if (git(['rev-parse', '--is-shallow-repository']).toString().trim() !== 'false') throw new Error('this clone has no full history');
+  const trailer = (name) => `%(trailers:key=${name},valueonly,unfold,separator=%x1f)`;
+  const log = git(['-c', 'log.showSignature=false', 'log', '--no-merges', '--topo-order', '--reverse', `--format=%x1e%H%x00%s%x00${trailer('Fix-Proof')}%x00${trailer('Fix-Proof-For')}%x00%b`, `${base}..${head}`]).toString();
+  return log.split('\x1e').slice(1).map((entry) => {
+    const [sha, subject, proof, proofFor, body, ...rest] = entry.split('\0');
+    if (!/^[0-9a-f]{40,64}$/.test(sha) || body === undefined || rest.length) throw new Error(`git printed a commit that cannot be read: ${entry.slice(0, 60)}`);
+    const values = (text) => text.split('\x1f').map((value) => value.trim()).filter(Boolean);
+    return { sha, subject, own: values(proof), others: values(proofFor), body };
+  });
+}
+
+/** What the trailers say about each fix: who excuses it, and which later commits prove it. */
+function readTrailers(commits, fixes) {
+  const notes = [];
+  const said = new Map(fixes.map(({ sha }) => [sha, { provers: [] }]));
+  for (const { sha, own: values, others, body } of commits) {
+    const note = (text) => notes.push(`${short(sha)}: ${text}`);
+    const lines = body.match(/^Fix-Proof(?:-For)?:/gim)?.length ?? 0;
+    if (lines > values.length + others.length) note('git reads trailers from the last paragraph only, next to Co-Authored-By. A Fix-Proof line elsewhere counts for nothing.');
+    for (const value of values) {
+      const reason = value.match(/^none\s*,\s*(\S.*)$/i)?.[1];
+      if (!reason) note(`"Fix-Proof: ${value}" is not "none, <reason>", so it counts for nothing.`);
+      else if (said.has(sha)) said.get(sha).excuse ??= { reason, from: sha };
+      else note('"Fix-Proof" is on a commit that is not a fix. Use Fix-Proof-For to name another commit.');
+    }
+    for (const value of others) {
+      const [, id, reason] = value.match(/^([0-9a-f]{7,64})(?:\s+none\s*,\s*(\S.*))?$/i) ?? [];
+      // An imported commit has a new id, and `git cherry-pick -x` writes the old one into its message.
+      const ids = (fix) => [fix.sha, ...[...fix.body.matchAll(/^\(cherry picked from commit ([0-9a-f]+)\)$/gm)].map((match) => match[1])];
+      const named = id ? fixes.filter((fix) => ids(fix).some((known) => known.startsWith(id.toLowerCase()))) : [];
+      if (!id) note(`"Fix-Proof-For: ${value}" is neither "<sha>" nor "<sha> none, <reason>", so it counts for nothing.`);
+      else if (named.length !== 1) note(`"Fix-Proof-For: ${id}" names no fix commit of this branch.`);
+      else if (named[0].sha === sha || !isAncestor(named[0].sha, sha)) note(`"Fix-Proof-For: ${id}" must stand on a commit that comes after that fix.`);
+      else if (reason) said.get(named[0].sha).excuse ??= { reason, from: sha };
+      else said.get(named[0].sha).provers.push(sha);
+    }
+  }
+  return { said, notes };
+}
+
+function isAncestor(older, newer) {
+  const { status, error } = spawnSync('git', ['merge-base', '--is-ancestor', older, newer]);
+  if (error || ![0, 1].includes(status)) throw new Error('git merge-base failed');
+  return status === 0;
+}
+
+/** What a commit changed: each path with its content and mode before and after. */
+function readChanges(sha) {
+  const fields = git(['diff-tree', '-r', '-z', '--raw', '--no-renames', '--no-commit-id', '--full-index', `${sha}^`, sha]).toString().split('\0');
+  const blob = (mode, id) => (/^0+$/.test(mode) || mode === '160000' ? null : git(['cat-file', 'blob', id]));
+  const changes = [];
+  for (let at = 0; at + 1 < fields.length; at += 2) {
+    const [oldMode, mode, oldId, id] = fields[at].slice(1).split(' ');
+    changes.push({ path: fields[at + 1], oldMode, mode, old: blob(oldMode, oldId), now: blob(mode, id) });
+  }
+  return changes;
+}
+
+const lf = (bytes) => bytes.toString('utf8').replace(/\r\n/g, '\n');
+
+/** The hunks between two texts, with starts counted from 0. */
+const diffIn = (folder) => (before, after) => {
+  const [a, b] = ['before', 'after'].map((name) => join(folder, name));
+  writeFileSync(a, before);
+  writeFileSync(b, after);
+  const { status, stdout, stderr, error } = spawnSync('git', ['diff', '--no-index', '--no-ext-diff', '--no-textconv', '--no-color', '--text', '-U0', a, b], { encoding: 'utf8', maxBuffer: 2 ** 28 });
+  if (error || ![0, 1].includes(status)) throw new Error(`git diff failed: ${error?.message ?? stderr}`);
+  return [...stdout.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)].map((match) => {
+    const [start, count, newStart, newCount] = match.slice(1).map((number) => Number(number ?? 1));
+    return [count ? start - 1 : start, count, newCount ? newStart - 1 : newStart, newCount];
+  });
+};
+
+/** `now` with the step from `from` to `to` applied, or null when a later commit changed the same lines. */
+function merge(folder, now, from, to) {
+  if (from.equals(now)) return to;
+  const files = ['now', 'from', 'to'].map((name) => join(folder, name));
+  [now, from, to].forEach((bytes, index) => writeFileSync(files[index], bytes));
+  const { status, stdout, error } = spawnSync('git', ['merge-file', '-p', '-q', ...files], { maxBuffer: 2 ** 28 });
+  if (error) throw error;
+  return status === 0 ? stdout : null;
+}
+
+/** The changes a fix made to files that are not tests, each with the content it had before, tests kept. */
+function shippedChanges(folder, changes) {
+  return changes.filter(({ path }) => !isTest(path) && !isDocument(path)).map((change) => {
+    if (!isRust(change.path) || !change.old || !change.now) return { ...change, differs: true };
+    const now = lf(change.now);
+    const body = oldBody(now, lf(change.old), diffIn(folder));
+    return { ...change, body, differs: body !== bodyOf(now) };
+  }).filter(({ differs }) => differs);
+}
+
+/** Takes the fix out of the checkout of `prover`. Returns what stands in the way, if anything does. */
+function takeOut(checkout, shipped, prover) {
+  for (const { path, old, now, oldMode, body } of shipped) {
+    const target = join(checkout.tree, path);
+    if (old === null) {
+      rmSync(target, { force: true });
+      continue;
+    }
+    let bytes = old;
+    if (now !== null) {
+      if (!git(['ls-tree', '--full-tree', prover, '--', path]).length) return `a later commit removed ${path}`;
+      const present = git(['cat-file', 'blob', `${prover}:${path}`]);
+      if (body === undefined) bytes = merge(checkout.folder, present, now, old);
+      else {
+        const text = lf(present);
+        const merged = merge(checkout.folder, Buffer.from(`${bodyOf(text)}\n`), Buffer.from(`${bodyOf(lf(now))}\n`), Buffer.from(`${body}\n`));
+        bytes = merged && Buffer.from(withTests(merged.toString('utf8'), text));
+      }
+      if (!bytes) return `a later commit changed the same lines of ${path}`;
+    }
+    rmSync(target, { force: true });
+    mkdirSync(dirname(target), { recursive: true });
+    if (oldMode === '120000') symlinkSync(bytes.toString('utf8'), target);
+    else {
+      writeFileSync(target, bytes);
+      chmodSync(target, oldMode === '100755' ? 0o755 : 0o644);
+    }
+  }
+  return null;
+}
+
+/** The environment of a test run: that of the caller, without what ties it to this run or to a git hook. */
+function testEnvironment(root) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_') && name !== 'NODE_TEST_CONTEXT'));
+  return { ...env, CARGO_TARGET_DIR: resolve(process.env.CARGO_TARGET_DIR || join(root, 'src-tauri/target')), CARGO_TERM_COLOR: 'never', RUST_BACKTRACE: '0' };
+}
+
+// Both runners return { results } with one entry for each test, or { stopped, detail } when no test could run.
+const runners = {
+  node: {
+    select: (changes, prover) => {
+      // What tests share, such as a sample, does not say which test reads it.
+      const shared = changes.some(({ path }) => path.startsWith('tests/') && !isNodeTest(path));
+      const paths = shared ? git(['ls-tree', '--full-tree', '--name-only', '-z', prover, 'tests/']).toString().split('\0') : changes.filter(({ now }) => now !== null).map(({ path }) => path);
+      return paths.filter(isNodeTest);
+    },
+    async run(checkout, files, env) {
+      const { output, timeout } = await run(process.execPath, ['--test', `--test-reporter=${pathToFileURL(own('fix-proof/reporter.mjs'))}`, '--test-reporter-destination=stdout', ...files], { cwd: checkout.tree, env, limit: 5 * MINUTE });
+      if (timeout) return { stopped: 'timeout', detail: 'the run took longer than 5 minutes' };
+      const lines = output.split('\n').filter((line) => line.startsWith('{"')).map((line) => JSON.parse(line));
+      const errors = lines.filter(({ stderr }) => stderr).map(({ stderr }) => stderr).join('');
+      const results = lines.filter(({ result, file }) => result && !file);
+      const broken = lines.some(({ file, result }) => file && result === 'failed');
+      const detail = firstLine(errors.match(/^(?:\w*Error\b.*|error: .*)$/m)?.[0] ?? (errors || output));
+      if (/ERR_MODULE_NOT_FOUND.*Cannot find package/.test(errors)) return { stopped: 'packages', detail };
+      if (!results.length && broken) return { stopped: 'import', detail };
+      return { results, broken: broken && detail };
+    },
+  },
+  rust: {
+    select: (changes) => changes.filter(({ path, now }) => isRust(path) && now !== null).flatMap(({ path, now, old }) => changedTests(path, lf(now), old ? lf(old) : '')),
+    async run(checkout, names, env, fixIsOut) {
+      const cargo = (args, limit) => run(process.execPath, [own('test-rust.mjs'), ...(process.platform === 'win32' ? [] : ['--lib']), '--offline', ...args], { cwd: checkout.tree, env, limit });
+      let build = await cargo(['--no-run'], 25 * MINUTE);
+      let hidden;
+      // Each stage of the compiler can bring new errors, so this takes a few rounds at most.
+      for (let round = 0; fixIsOut && build.code > 0 && !build.timeout && round < 5; round += 1) {
+        const left = dropBroken(checkout, names, buildErrors(build.output));
+        if (!left.length) break;
+        hidden ??= firstError(build.output);
+        names = left;
+        build = await cargo(['--no-run'], 25 * MINUTE);
+      }
+      if (build.timeout) throw new Error('cargo needed more than 25 minutes to build');
+      if (build.code !== 0) {
+        // Only an error in this crate says something about the commit. The rest is this machine.
+        const detail = hidden ?? firstError(build.output);
+        if (/^error: could not compile /m.test(build.output) && !/failed to run custom build command/.test(build.output)) return { stopped: 'compile', detail };
+        throw new Error(`cargo could not build, which says nothing about the fix: ${detail}${/offline|download/.test(build.output) ? '. Run `cargo fetch --locked --manifest-path src-tauri/Cargo.toml` on that commit first' : ''}`);
+      }
+      const { output, timeout, code } = await cargo(['--', '--exact', ...names], 5 * MINUTE);
+      if (timeout) return { stopped: 'timeout', detail: 'the run took longer than 5 minutes' };
+      // The tests were built on the old code, so what they lack is ruled out, and a panic in the app or in a crate
+      // it calls is the old code's own: many a fix here is for such a panic. Only a returned error is no proof.
+      const results = readResults(output).map((result) => ({ ...result, assertion: result.should || Boolean(result.at) }));
+      return code !== 0 && !results.some(({ result }) => result === 'failed') ? { stopped: 'died', detail: firstLine(output.match(/^error: test failed.*|^.*\(signal: .*$/m)?.[0] ?? output) } : { results, hidden };
+    },
+  },
+};
+
+const firstError = (output) => firstLine(output.match(/^error(?:\[E\d+\])?: .*$/m)?.[0] ?? output);
+
+/** Takes the tests that do not build out of the checkout. Returns the names that are left, none when that is no help. */
+function dropBroken(checkout, names, errors) {
+  let left = names;
+  for (const [file, found] of Map.groupBy(errors, ({ path }) => path)) {
+    const path = `src-tauri/${file}`;
+    if (!isRust(path)) return [];
+    const target = join(checkout.tree, path);
+    const text = lf(readFileSync(target));
+    const kept = withoutBroken(path, text, found);
+    if (kept === null) return [];
+    const after = testFunctions(path, kept);
+    const gone = [...testFunctions(path, text).keys()].filter((name) => !after.has(name));
+    left = left.filter((name) => !gone.includes(name));
+    writeFileSync(target, kept);
+  }
+  return errors.length ? left : [];
+}
+
+const STOPPED = {
+  compile: (detail) => `the tests do not build: ${detail}`,
+  import: (detail) => `a test file cannot be loaded: ${detail}`,
+  timeout: (detail) => detail,
+  died: (detail) => `the test program died: ${detail}`,
+};
+const ADVICE = {
+  compile: 'The test uses something this fix added. Test through code that was there before: the command, worker or controller. Or commit the new helper or signature first as `refactor`, with the old behaviour, and the fix after it.',
+  import: 'The test uses a file or an export this fix added. Test through code that was there before, or commit the new helper first as `refactor`, with the old behaviour, and the fix after it.',
+  timeout: 'Give the wait in the test a limit of its own and assert on the result.',
+  died: 'Make the test assert on the result.',
+  skipped: 'A skipped test proves nothing. Make it run, or say in the reason where it was seen to fail.',
+  none: 'Add a test that fails without the fix.',
+  'not-run': 'If the test is for another system, say in the reason where it was seen to fail without the fix.',
+  passes: 'The test does not reach the defect. Start it from the state that broke, through the code the app runs. If the fix acts on another system only, say in the reason where the test was seen to fail.',
+  broken: 'Make the tests of the commit pass first.',
+  error: 'That is an accident or a missing function, not an assertion. Test through code that was there before. Where the old code throws and must not, assert that with `assert.doesNotThrow` or `assert.doesNotReject`. In Rust, `unwrap` what the test returns now.',
+  covered: 'Take the fix out by hand and see the test fail, then say so in the reason.',
+};
+
+/** Whether the tests that `prover` changed fail without the fix `sha`. */
+async function prove(checkout, sha, prover, env) {
+  const changes = readChanges(prover);
+  const shipped = shippedChanges(checkout.folder, readChanges(sha));
+  const no = (kind, reason) => ({ kind, reason });
+  const misses = [];
+  for (const [language, { select, run: runTests }] of Object.entries(runners)) {
+    const tests = select(changes, prover);
+    if (!tests.length) continue;
+    checkout.fill(prover);
+    const kept = await runTests(checkout, tests, env);
+    if (kept.stopped === 'packages') throw new Error(`${kept.detail}. Run \`pnpm install\` first`);
+    if (kept.stopped) {
+      misses.push(no('broken', `with the fix in place, ${STOPPED[kept.stopped](kept.detail)}`));
+      continue;
+    }
+    const passed = new Set(kept.results.filter(({ result }) => result === 'passed').map(({ key }) => key));
+    if (!passed.size) {
+      const failed = kept.results.find(({ result }) => result === 'failed');
+      misses.push(failed ? no('broken', `with the fix in place, "${failed.name}" fails: ${firstLine(failed.message)}`)
+        : kept.results.length ? no('skipped', 'each test it changed is skipped') : no('not-run', `none of the tests it changed runs on ${process.platform}`));
+      continue;
+    }
+    const obstacle = takeOut(checkout, shipped, prover);
+    if (obstacle) return no('covered', `the fix cannot be taken out, because ${obstacle}`);
+    const without = await runTests(checkout, tests, env, true);
+    if (without.stopped) {
+      misses.push(no(without.stopped === 'packages' ? 'import' : without.stopped, `without the fix, ${STOPPED[without.stopped === 'packages' ? 'import' : without.stopped](without.detail)}`));
+      continue;
+    }
+    const failed = without.results.filter(({ key, result }) => result === 'failed' && passed.has(key));
+    const red = failed.find(({ assertion }) => assertion);
+    if (red) return { proven: true, language, test: red.name, message: `${firstLine(red.message)}${red.at ? ` (${red.at})` : ''}` };
+    if (failed.length) misses.push(no(failed[0].timeout ? 'timeout' : 'error', `without the fix, "${failed[0].name}" fails: ${firstLine(failed[0].message)}`));
+    else if (without.hidden) misses.push(no('compile', `without the fix, some of its tests do not build (${without.hidden}) and the others pass`));
+    else if (without.broken) misses.push(no('import', `without the fix, ${STOPPED.import(without.broken)}`));
+    else misses.push(no('passes', `the tests it changed also pass without the fix (${without.results.length} run)`));
+  }
+  return misses[0] ? { ...misses[0], reason: misses.map(({ reason }) => reason).join('; ') } : no('none', 'it changes no test');
+}
+
+function proofFile(sha, prover) {
+  const tool = createHash('sha256');
+  for (const name of TOOL) tool.update(readFileSync(own(name))).update('\0');
+  const folder = join(resolve(git(['rev-parse', '--git-common-dir']).toString().trim()), 'sb-fix-proof');
+  return join(folder, `${sha}${prover === sha ? '' : `-by-${prover}`}-${process.platform}-${tool.digest('hex').slice(0, 16)}.json`);
+}
+function readProof(path) {
+  try {
+    const proof = JSON.parse(readFileSync(path, 'utf8'));
+    return proof.proven === true ? proof : undefined;
+  } catch (error) {
+    if (error.code === 'ENOENT' || error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+}
+function keepProof(path, proof) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(`${path}.${process.pid}`, `${JSON.stringify(proof)}\n`);
+  renameSync(`${path}.${process.pid}`, path);
+}
+
+async function main() {
+  const { values: options } = parseArgs({ options: { base: { type: 'string' }, head: { type: 'string' }, exceptions: { type: 'boolean' }, json: { type: 'boolean' } } });
+  const head = commit(options.head ?? 'HEAD');
+  const base = options.base ? commit(options.base) : git(['merge-base', 'origin/main', head]).toString().trim();
+  const commits = readCommits(base, head);
+  const fixes = commits.filter(({ subject }) => /^fix(?:\([^()]*\))?!?:/i.test(subject));
+  const { said, notes } = readTrailers(commits, fixes);
+  const exceptions = fixes.flatMap(({ sha, subject }) => (said.get(sha).excuse ? [{ sha, subject, ...said.get(sha).excuse }] : []));
+  if (options.exceptions) {
+    console.log(options.json ? JSON.stringify(exceptions) : exceptions.map(({ sha, subject, reason }) => `${short(sha)}  ${subject}\n           ${reason}`).join('\n') || 'No fix is excused.');
+    return 0;
+  }
+
+  const root = git(['rev-parse', '--show-toplevel']).toString().trim();
+  const id = createHash('sha256').update(resolve(git(['rev-parse', '--git-common-dir']).toString().trim())).digest('hex').slice(0, 8);
+  const say = (line) => { if (!options.json) console.log(line); };
+  const verdicts = [];
+  let checkout;
+  const work = () => (checkout ??= new Checkout(root, id));
+  try {
+    for (const { sha, subject } of fixes) {
+      const { excuse, provers } = said.get(sha);
+      const started = Date.now();
+      const add = (verdict, more) => {
+        verdicts.push({ sha, subject, verdict, ...more, seconds: Math.round((Date.now() - started) / 100) / 10 });
+        say(`${verdict.padEnd(9)} ${short(sha)}  ${subject}\n${' '.repeat(21)}${more.reason ?? `"${more.test}" fails without it: ${more.message}`}${more.by ? ` (tests of ${short(more.by)})` : ''}`);
+        if (more.kind) say(`${' '.repeat(21)}${ADVICE[more.kind]}`);
+      };
+      if (excuse) {
+        add('excused', excuse);
+        continue;
+      }
+      const tries = [...provers, sha].map((prover) => ({ prover, path: proofFile(sha, prover) }));
+      const known = tries.map(({ prover, path }) => ({ prover, proof: readProof(path) })).find(({ proof }) => proof);
+      if (known) {
+        add('proven', { ...known.proof, cached: true, by: known.prover === sha ? undefined : known.prover });
+        continue;
+      }
+      const changes = readChanges(sha);
+      if (!changes.some(({ path }) => !isDocument(path)) || !shippedChanges(work().folder, changes).length) {
+        add('nothing', { reason: 'it changes only tests or documents' });
+        continue;
+      }
+      const misses = [];
+      let proof;
+      for (const { prover, path } of tries) {
+        let result;
+        try {
+          result = await prove(work(), sha, prover, testEnvironment(root));
+        } catch (error) {
+          if (wasInterrupted()) throw error;
+          result = { unchecked: true, reason: `could not check: ${error.message}` };
+        }
+        if (result.proven) {
+          keepProof(path, result);
+          proof = { ...result, by: prover === sha ? undefined : prover };
+          break;
+        }
+        misses.push({ ...result, reason: prover === sha ? result.reason : `tests of ${short(prover)}: ${result.reason}` });
+      }
+      if (proof) add('proven', proof);
+      else if (misses.some(({ unchecked }) => unchecked)) add('UNCHECKED', { reason: misses.map(({ reason }) => reason).join('; ') });
+      else add('UNPROVEN', { kind: misses[0].kind, reason: misses.map(({ reason }) => reason).join('; ') });
+    }
+  } finally {
+    checkout?.remove();
+  }
+  const failed = verdicts.filter(({ verdict }) => verdict === 'UNPROVEN');
+  const unchecked = verdicts.filter(({ verdict }) => verdict === 'UNCHECKED');
+  if (options.json) console.log(JSON.stringify({ ok: !failed.length && !unchecked.length, base, head, platform: process.platform, commits: verdicts.map((entry) => ({ ...entry, verdict: entry.verdict.toLowerCase(), advice: ADVICE[entry.kind] })), exceptions, notes }));
+  for (const note of notes) say(`note: ${note}`);
+  if (failed.length) say(`\nfix-proof: ${failed.length} of ${fixes.length} fixes unproven. Where no test can show a fix, say why in its last paragraph: \`Fix-Proof: none, <reason>\`. Do not change a pushed commit. A later commit can carry \`Fix-Proof-For: <sha>\` when its tests prove the fix, or \`Fix-Proof-For: <sha> none, <reason>\`. Reviewers see every reason.`);
+  else if (unchecked.length) say(`\nfix-proof: ${unchecked.length} of ${fixes.length} fixes could not be checked`);
+  else say(`fix-proof: ${fixes.length ? `${fixes.length} fixes, each proven or excused` : 'no fix commits'} since ${short(base)}`);
+  return failed.length ? 1 : unchecked.length ? 2 : 0;
+}
+
+try {
+  process.exitCode = await main();
+} catch (error) {
+  console.error(`fix-proof: could not check: ${error.message}`);
+  process.exitCode = 2;
+}

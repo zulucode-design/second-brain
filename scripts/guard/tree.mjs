@@ -7,8 +7,8 @@ const BINARY = /\.(png|ico|icns|gz|zip|jpe?g|gif|webp|onnx|woff2?|ttf|pdf|rpm|ex
 // Always read whole, because a rule follows calls through them. Other files are read when they change.
 const WHOLE = /^(?:src-tauri\/(?:src\/|capabilities\/|[^/]+$)|src\/|scripts\/|tests\/|\.github\/|\.?clippy\.toml$|docs\/agents\/)/;
 
-export function git(args, input) {
-  const { status, stdout, stderr, error } = spawnSync('git', args, { input, maxBuffer: 2 ** 30 });
+export function git(args, input, env) {
+  const { status, stdout, stderr, error } = spawnSync('git', args, { input, env, maxBuffer: 2 ** 30 });
   if (error || status !== 0) throw new Error(`git ${args.join(' ')} failed: ${error?.message ?? stderr.toString().trim()}`);
   return stdout;
 }
