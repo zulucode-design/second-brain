@@ -9,7 +9,9 @@ function harmless(code, at) {
   for (let i = at; i >= 0; i -= 1) {
     if (code[i] === '}') depth += 1;
     if (code[i] === '{' && (depth -= 1) < 0) {
-      if (/(?:^|[;{}\s])(?:for|while|loop)\b[^;{}]*$|\bspawn\([^;{}]*$/.test(code.slice(Math.max(0, i - 200), i))) return true;
+      // A test's name may hold the word `while`.
+      const before = code.slice(Math.max(0, i - 200), i).replace(/(['"`])[^\n]*?\1/g, '');
+      if (/(?:^|[;{}\s])(?:for|while|loop)\b[^;{}]*$|\bspawn\([^;{}]*$/.test(before)) return true;
       depth = 0;
     }
   }
