@@ -66,8 +66,10 @@ Each finding names its form in [docs/agents/defects/forms.json](docs/agents/defe
 `FORM: kind/form`, or `FORM: new` when none fits.
 
 Before a change goes to any review, whoever wrote it answers the guide again against the diff and fixes
-what turns up. Once #296 lands, every commit that fixes a defect also carries a test that fails without
-the fix.
+what turns up. A commit that fixes a defect has type `fix` and a test that fails on an assertion without
+the fix; `pnpm fix-proof` checks that before a review and in CI. Where no test can, the last paragraph of
+the commit message says `Fix-Proof: none, <reason>`. To settle an older commit, a later one says
+`Fix-Proof-For: <sha> none, <reason>`, or `Fix-Proof-For: <sha>` when its own tests prove that fix.
 
 Every new head commit is reviewed, at the smallest scope that covers what is new in it. "Code" here is
 any file the branch changes outside `docs/`.

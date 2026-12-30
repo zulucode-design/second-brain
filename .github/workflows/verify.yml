@@ -48,6 +48,74 @@ jobs:
           export PR_BODY
           node scripts/guard/pr-body.mjs
 
+  # Runs the test of each fix on the code without the fix, so it needs the history and what builds the app.
+  fix-proof:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-22.04
+    container: registry.fedoraproject.org/fedora:44@sha256:1ccd18224d9b302fe62d3cefd0a9e0724c365ea8ac3bfb017c569540fe76433a
+    timeout-minutes: 75
+
+    steps:
+      # Git comes first, because without it checkout unpacks an archive that has no history.
+      - name: Install Linux build dependencies
+        run: |
+          dnf install -y \
+            git curl tar gzip gcc gcc-c++ shadow-utils util-linux \
+            webkit2gtk4.1-devel \
+            libappindicator-gtk3-devel \
+            librsvg2-devel
+
+      - name: Check out repository with its history
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v5
+
+      - name: Install Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '^22.19.0'
+          cache: pnpm
+
+      - name: Install Rust 1.90
+        uses: dtolnay/rust-toolchain@1.90.0
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # The proofs run offline. A commit may need other crate versions than the head of the branch.
+      - name: Fetch the crates of the branch's commits
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          for sha in $(git merge-base origin/main HEAD) $(git log --format=%H origin/main..HEAD -- src-tauri/Cargo.lock) "$GITHUB_SHA"; do
+            git checkout -q "$sha"
+            cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+          done
+
+      - name: Restore earlier proofs
+        uses: actions/cache/restore@v4
+        with:
+          path: .git/sb-fix-proof
+          key: fix-proof-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fix-proof-${{ github.event.pull_request.number }}-
+
+      - name: Prove that the test of each fix fails without it
+        timeout-minutes: 55
+        run: |
+          useradd --uid 1000 --home-dir "$HOME" verifier
+          chown -R verifier:verifier "$HOME" "$GITHUB_WORKSPACE"
+          runuser --user verifier --preserve-environment -- node scripts/fix-proof.mjs
+
+      # Also after a failure or the time limit, so that the next run goes on from there.
+      - name: Keep the proofs
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .git/sb-fix-proof
+          key: fix-proof-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+
   verify:
     runs-on: ubuntu-22.04
     container: registry.fedoraproject.org/fedora:44@sha256:1ccd18224d9b302fe62d3cefd0a9e0724c365ea8ac3bfb017c569540fe76433a

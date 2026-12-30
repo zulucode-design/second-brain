@@ -141,10 +141,13 @@ Kiro, this section is yours.
   commit unchanged.
 - Change only the files the brief allows. Never touch `.github/`, `.gitignore`, `AGENTS.md`,
   `CLAUDE.md`, `.claude/`, `.agents/`, `.kiro/`, `docs/reports/`, lockfiles, dependency lists in
-  `package.json` or `Cargo.toml`, `scripts/guard*`, `docs/agents/defects/`, `.githooks/`, or any file
-  under `docs/handoffs/` other than your handoff, unless the brief names it.
+  `package.json` or `Cargo.toml`, `scripts/guard*`, `scripts/fix-proof*`, `docs/agents/defects/`,
+  `.githooks/`, or any file under `docs/handoffs/` other than your handoff, unless the brief names it.
 - Run `pnpm guard` before each commit and before the handoff, and fix the code until it passes. If you
   think a rule is wrong, set `state: question`.
+- Commit each defect's fix on its own, with type `fix` and its test, as `AGENTS.md` **Pull requests**
+  asks. Run `pnpm fix-proof` before the handoff and settle every fix it calls unproven. Where it exits 2
+  because the sandbox cannot build, list the fixes under "What I could not check".
 - Make one commit per logical step, and fix a mistake with a new commit. Never amend, rebase, squash
   or force-push a commit you have pushed, and never merge main or any other branch into yours.
 - Write no closing keyword next to an issue reference, in commit messages or pull request text.
