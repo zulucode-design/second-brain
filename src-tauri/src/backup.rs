@@ -104,20 +104,43 @@ fn create_backup_of_kind(
         fs::create_dir_all(backup_dir).map_err(|e| e.to_string())?;
     }
 
-    let (now, filename, backup_path, file) = loop {
-        let now = Utc::now();
+    // A backup gets its name once it is whole: one with a part of the vault would be listed, count
+    // as one to keep, and could be restored.
+    // shortcut: a crash leaves the unfinished file behind, clear them up if that proves to matter.
+    let unfinished = backup_dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let mut now = Utc::now();
+    let named = write_archive(vault, &unfinished, include_attachments).and_then(|()| loop {
         let timestamp = now.format("%Y-%m-%dT%H-%M-%S").to_string();
         let filename = format!("{}-{timestamp}.zip", kind.prefix());
         let backup_path = backup_dir.join(&filename);
-        match fs::File::create_new(&backup_path) {
-            Ok(file) => break (now, filename, backup_path, file),
+        match crate::durable::publish_new(&unfinished, &backup_path) {
+            Ok(()) => break Ok((filename, backup_path)),
             // Names count in seconds, so another backup has this one. Never write over it.
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                now += chrono::Duration::seconds(1);
             }
-            Err(error) => return Err(format!("Failed to create backup file: {error}")),
+            Err(error) => break Err(format!("Failed to create backup file: {error}")),
         }
-    };
+    });
+    let (filename, backup_path) = named.inspect_err(|_| {
+        let _ = fs::remove_file(&unfinished);
+    })?;
+    crate::durable::sync_folder_of(&backup_path).map_err(|e| e.to_string())?;
+
+    let meta = fs::metadata(&backup_path).map_err(|e| e.to_string())?;
+
+    Ok(BackupEntry {
+        filename: filename.clone(),
+        path: backup_path.to_string_lossy().to_string(),
+        size: meta.len(),
+        created: now.to_rfc3339(),
+        kind,
+    })
+}
+
+fn write_archive(vault: &Path, archive: &Path, include_attachments: bool) -> Result<(), String> {
+    let file = fs::File::create_new(archive)
+        .map_err(|error| format!("Failed to create backup file: {error}"))?;
     let mut zip = zip::ZipWriter::new(file);
     // zip 2 marked every entry as made on Unix; zip 9 marks them DOS on Windows unless told.
     // Unix keeps new backups exactly as earlier releases wrote them.
@@ -158,17 +181,8 @@ fn create_backup_of_kind(
         }
     }
 
-    zip.finish().map_err(|e| e.to_string())?;
-
-    let meta = fs::metadata(&backup_path).map_err(|e| e.to_string())?;
-
-    Ok(BackupEntry {
-        filename: filename.clone(),
-        path: backup_path.to_string_lossy().to_string(),
-        size: meta.len(),
-        created: now.to_rfc3339(),
-        kind,
-    })
+    let file = zip.finish().map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())
 }
 
 /// List all backups in the backup directory
@@ -901,7 +915,7 @@ fn move_entry(from: &Path, to: &Path) -> Result<(), String> {
     }
     let mut retries = if cfg!(windows) { 5 } else { 0 };
     loop {
-        match fs::rename(from, to) {
+        match crate::durable::rename_new(from, to) {
             Ok(()) => return Ok(()),
             Err(_) if retries > 0 => {
                 retries -= 1;
@@ -1163,6 +1177,34 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn an_interrupted_backup_is_not_listed() {
+        crate::fault_sweep::interrupt(
+            |folder| {
+                fs::create_dir_all(folder.join("vault/Areas")).unwrap();
+                fs::write(folder.join("vault/Areas/One.md"), "one").unwrap();
+            },
+            |folder| {
+                let vault = folder.join("vault");
+                // A failed write can trip a debug assertion of `zip`, which no release has.
+                drop(std::panic::catch_unwind(|| {
+                    create_backup(vault.to_str().unwrap(), &folder.join("backups"), true)
+                }));
+            },
+            |folder, step| {
+                for backup in list_backups(&folder.join("backups")).unwrap() {
+                    let archive = ZipArchive::new(fs::File::open(&backup.path).unwrap());
+                    let mut archive = archive.unwrap_or_else(|error| panic!("{step}: {error}"));
+                    let mut text = String::new();
+                    let mut note = archive.by_name("Areas/One.md").unwrap();
+                    note.read_to_string(&mut text).unwrap();
+                    assert_eq!(text, "one", "{step}");
+                }
+            },
+        );
     }
 
     #[test]
