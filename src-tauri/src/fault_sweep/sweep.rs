@@ -247,6 +247,12 @@ fn is_recovery(path: &str) -> bool {
     path.starts_with(STAGING) || path.starts_with(RELOCATION)
 }
 
+/// Whether an operation left something for the next start.
+fn is_recorded(tree: &Tree) -> bool {
+    tree.keys()
+        .any(|path| is_recovery(path) && !FOREIGN.contains(&path.as_str()))
+}
+
 /// The tree without what waits for the next start.
 fn settled(tree: &Tree) -> Tree {
     let mut tree = tree.clone();
@@ -356,9 +362,6 @@ fn check(
     let now = vault.tree();
     let mut found = damage(&now, before, after);
     let killed = matches!(fault, Fault::Kill(_));
-    let recorded = now
-        .keys()
-        .any(|path| is_recovery(path) && !FOREIGN.contains(&path.as_str()));
     let (said, expected) = if failed {
         ("it said that it failed", before)
     } else {
@@ -370,7 +373,7 @@ fn check(
         if settled != self::settled(expected) {
             found.push(format!("{said}, but {}", difference(&settled, expected)));
         }
-        if !recorded {
+        if !is_recorded(&now) {
             return found;
         }
     }
@@ -397,6 +400,87 @@ fn check(
             .map(|line| format!("after the next start {}", without_ids(line))),
     );
     found
+}
+
+/// What a user may do to the notes in a file manager, or another program, before the next start.
+#[derive(Clone, Copy, Debug)]
+enum Meanwhile {
+    Deleted,
+    Renamed,
+    Edited,
+}
+
+/// The copies of each note that can be seen, and of its text.
+fn visible(tree: &Tree) -> BTreeMap<String, usize> {
+    let mut copies = BTreeMap::new();
+    for (_, text) in tree.iter().filter(|(path, _)| is_note(path)) {
+        let id = text.as_deref().unwrap_or_default().lines().nth(1);
+        *copies
+            .entry(id.unwrap_or_default().to_string())
+            .or_default() += 1;
+    }
+    copies
+}
+
+/// Everything wrong once the vault is opened again after `meanwhile` happened to every note that
+/// could be seen: none of them may come back, or come back as it was.
+fn check_meanwhile(vault: &Vault, meanwhile: Meanwhile) -> Vec<String> {
+    let seen = visible(&vault.tree());
+    for (path, _) in super::libc_hooks::files(&vault.roots()) {
+        if !is_note(&vault.name(&path)) || path.is_dir() {
+            continue;
+        }
+        match meanwhile {
+            Meanwhile::Deleted => std::fs::remove_file(path).unwrap(),
+            Meanwhile::Renamed => {
+                let name = path.file_name().unwrap().to_str().unwrap();
+                std::fs::rename(&path, path.with_file_name(format!("New {name}"))).unwrap();
+            }
+            Meanwhile::Edited => {
+                let text = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(path, format!("{text}\nEdited.\n")).unwrap();
+            }
+        }
+    }
+    let warnings = vault.start();
+    let now = vault.tree();
+    let mut found = Vec::new();
+    for (id, copies) in visible(&now) {
+        let allowed = match (seen.get(&id), meanwhile) {
+            // The only copy waited for the start to put it back.
+            (None, _) => 1,
+            (Some(_), Meanwhile::Deleted) => 0,
+            (Some(copies), _) => *copies,
+        };
+        if copies > allowed {
+            found.push(format!("{id} is back"));
+        }
+    }
+    if matches!(meanwhile, Meanwhile::Edited) {
+        let edited = now
+            .iter()
+            .filter(|(path, _)| is_note(path))
+            .filter(|(_, text)| {
+                text.as_ref()
+                    .is_some_and(|text| text.ends_with("\nEdited."))
+            })
+            .count();
+        if edited < seen.values().sum() {
+            found.push("an edit is lost".to_string());
+        }
+    }
+    if !warnings.is_empty() {
+        found.push(format!("there is a warning: {}", warnings.join("; ")));
+    }
+    found
+        .into_iter()
+        .map(|line| {
+            let line = line.replace(&format!("{}/", vault.root.display()), "");
+            let line = line.replace(&format!("{}/", vault.machine.display()), MACHINE);
+            let line = without_ids(&line);
+            format!("after a start with every note {meanwhile:?} {line}")
+        })
+        .collect()
 }
 
 /// What the next start makes of files that a run left, by whether it was killed and whether it said
@@ -440,16 +524,32 @@ pub fn sweep(
     // Each finding, with the steps that lead to it.
     let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut settled = Settled::new();
+    let mut meanwhile: BTreeMap<Tree, Vec<String>> = BTreeMap::new();
     for (step, at) in steps.iter().zip(1..) {
         for (mode, fault) in [("error", Fault::Error(at)), ("kill", Fault::Kill(at))] {
             if mode == "kill" && !changes_files(step) {
                 continue;
             }
-            let vault = Vault::new(name, &app);
-            prepare(&vault);
-            let run = watch(&vault.roots(), fault, false, || operation(&vault));
-            let failed = run.result.is_err();
-            for line in check(&vault, fault, failed, &before, &after, &mut settled) {
+            let run = || {
+                let vault = Vault::new(name, &app);
+                prepare(&vault);
+                let run = watch(&vault.roots(), fault, false, || operation(&vault));
+                (vault, run.result.is_err())
+            };
+            let (vault, failed) = run();
+            let left = vault.tree();
+            let mut lines = check(&vault, fault, failed, &before, &after, &mut settled);
+            // Without a record in it, a start has nothing to do to the notes.
+            if is_recorded(&left) {
+                let later = meanwhile.entry(left).or_insert_with(|| {
+                    [Meanwhile::Deleted, Meanwhile::Renamed, Meanwhile::Edited]
+                        .into_iter()
+                        .flat_map(|meanwhile| check_meanwhile(&run().0, meanwhile))
+                        .collect()
+                });
+                lines.extend(later.iter().cloned());
+            }
+            for line in lines {
                 let steps = found.entry(format!("{mode}: {line}")).or_default();
                 steps.push(format!("{at} {step}"));
             }

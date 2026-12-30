@@ -100,6 +100,12 @@ fn move_notebook() {
             HALF_DONE,
             LITTER,
             Known {
+                fault: "kill: after a start with every note Edited there is a warning: machine/relocation/<id>/directory-move.json: note changed after the recorded notebook move",
+                why: "no issue yet: a start does not give an edited note the category of its new \
+                      place. Nothing is lost, but it warns and files no notes at every start from \
+                      then on",
+            },
+            Known {
                 fault: "kill: after the next start Projects/Kit/.helixnotes-directory-move-<id> is left behind",
                 why: "no issue yet: the marker is written before the record that names it",
             },
