@@ -91,6 +91,33 @@ test('a lock pair is known by its function, so other edits and moves leave it ol
   assert.deepEqual(locks({ [A]: inverted('open').replace('}\n', '    drop(config);\n    let again = state.config.lock();\n}\n') }, { [A]: inverted('open') }), [`${A}:5`], 'a second time in one function');
 });
 
+test('a guard counts as held where the scan cannot tell', () => {
+  const hits = (body, more = '') => found('lock-order', { ...STATE, [A]: `async fn read(state: &AppState) {\n    let config = state.config.lock();\n}\n${more}async fn open(state: &AppState) {\n${body}\n}\n` }, STATE).length;
+  const [slot, config] = ['let slot = state.semantic_index.lock().unwrap();', 'let config = state.config.lock();'];
+  for (const body of [
+    `${slot} if done { drop(slot); } ${config}`, `${slot} if done { drop(slot); return; } ${config}`, `${slot} match done { true => drop(slot), _ => {} } ${config}`,
+    `${slot} if done { let n = slot.map(|one| one.len()); } ${config}`, `${slot} if done { keep(slot); } ${config}`, `${slot} let kept = Kept { slot }; ${config}`,
+    `${slot} done.then(|| drop(slot)); ${config}`, `${slot} let slot = 5; drop(slot); ${config}`, `${slot} for slot in list { drop(slot); ${config} }`, `${slot} if done { drop(slot); } else { ${config} }`,
+    `let kept = Some(state.semantic_index.lock().unwrap()); ${config}`, `let (a, b) = (state.semantic_index.lock().unwrap(), 1); ${config}`, `let slot = &mut *state.semantic_index.lock().unwrap(); ${config}`,
+    `let part = &state.semantic_index.lock().unwrap().part; ${config}`, `let kept = match state.semantic_index.lock() { Ok(one) => Some(one), Err(_) => None }; ${config}`,
+    `list.push(state.semantic_index.lock().unwrap()); ${config}`, `let kept = state.semantic_index.lock().map(|slot| Kept { slot }); ${config}`, `let slot = { state.semantic_index.lock().unwrap() }; ${config}`,
+    `let later = || { ${config} }; ${slot} later();`, `let later = async { ${config} }; ${slot} later.await;`, `${slot} spawn(state.config.lock().unwrap().clone());`,
+    `${slot} read(state).await;`, 'let pending = read(state);', 'join!(read(state), other());', 'timeout(LIMIT, read(state)).await;', 'return read(state);', 'run(read(state)).await;',
+  ]) assert.ok(hits(body) > 0, body);
+  for (const body of [
+    `${slot} drop(slot); ${config}`, `${slot} if done { drop(slot); ${config} return; }`, `{ ${slot} } ${config}`, `let n = state.semantic_index.lock().unwrap().len(); ${config}`,
+    `let kept = *state.semantic_index.lock().unwrap(); ${config}`, `let n = match state.semantic_index.lock() { Ok(one) => one.len(), Err(_) => 0 }; ${config}`, `let n = count(&state.semantic_index.lock().unwrap()); ${config}`, `let n = state.semantic_index.lock().map(|slot| slot.len()); ${config}`,
+    `let later = || { ${config} }; later(); ${slot}`, `${slot} spawn(move || { ${config} });`, `${slot} Self::spawn(name, async move { ${config} });`,
+    `${slot} tauri::async_runtime::spawn(read(state));`, 'read(state).await;', 'runtime.block_on(read(state));', `if let Ok(slot) = state.semantic_index.lock() { slot.len(); } ${config}`,
+  ]) assert.equal(hits(body), 0, body);
+  assert.ok(hits(`${slot} runtime.block_on(read(state));`) > 0);
+  // What the scan reads of a function: its parameters behind type bounds, and a body behind an array type.
+  const typed = 'fn count<F: Fn(u8) -> u8>(state: &AppState, each: F) -> [u8; 4] {\n    let config = state.config.lock();\n}\n';
+  assert.ok(hits(`${slot} count(state, each);`, typed) > 0);
+  assert.ok(hits(`${slot} inner::count(state, each);`, `mod inner {\n${typed}}\n`) > 0);
+  assert.ok(found('lock-order', { ...STATE, [A]: `use crate::b as other;\nfn open(state: &AppState) {\n    ${slot}\n    other::count(state, each);\n}\n`, [B]: typed }, STATE).length > 0);
+});
+
 test('a comment in AppState hides no lock', () => {
   const state = { 'src-tauri/src/state.rs': STATE['src-tauri/src/state.rs'].replace('    pub semantic', '    /// Not held with `}` around it.\n    // pub old: Mutex<O>,\n    pub semantic') };
   assert.equal(found('lock-order', { ...state, [A]: inverted('open') }, state).length, 1);

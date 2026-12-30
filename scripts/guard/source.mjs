@@ -318,9 +318,12 @@ export function rustFunctions(files) {
       end: closing(code, match.index + match[0].length - 1),
     }));
     for (const match of code.matchAll(/\bfn\s+(\w+)/g)) {
-      const open = code.indexOf('(', match.index);
+      let open = match.index + match[0].length;
+      // The bounds of a type parameter may hold brackets and arrows of their own.
+      for (let depth = 0; open < code.length && (depth || code[open] !== '('); open += 1) depth += code[open] === '<' ? 1 : code[open] === '>' && !/[-=]/.test(code[open - 1]) ? -1 : 0;
       const afterParameters = closing(code, open);
-      const bodyAt = afterParameters + code.slice(afterParameters).search(/[{;]/);
+      let bodyAt = afterParameters;
+      while (bodyAt < code.length && !/[{;]/.test(code[bodyAt])) bodyAt = /[([]/.test(code[bodyAt]) ? closing(code, bodyAt) : bodyAt + 1;
       if (code[bodyAt] !== '{') continue;
       let head = match.index;
       while (head > 0 && !/[;{}]/.test(code[head - 1])) head -= 1;
@@ -331,6 +334,7 @@ export function rustFunctions(files) {
         type: impls.findLast(({ start, end }) => start < match.index && match.index < end)?.type,
         start: match.index,
         attributes: code.slice(head, match.index),
+        async: /\basync\s+(?:unsafe\s+)?$/.test(code.slice(head, match.index)) || /\bFuture\b/.test(code.slice(afterParameters, bodyAt)),
         method: /^(?:&\s*(?:'\w+\s+)?)?(?:mut\s+)?self\b/.test(parameters[0] ?? ''),
         parameters,
         returns: squeeze(code.slice(afterParameters, bodyAt)),
@@ -365,6 +369,7 @@ export function callFinder(functions) {
   const inModule = (path, module) => path.endsWith(`/${module}.rs`) || path.endsWith(`/${module}/mod.rs`);
   const targets = (caller, method, qualifier, called) => {
     const uses = method || qualifier ? [] : imports(caller.file).filter(({ local }) => local === called);
+    qualifier = imports(caller.file).find(({ local }) => local === qualifier)?.name ?? qualifier;
     const name = uses[0]?.name ?? called;
     const all = named.get(name) ?? [];
     // Two files may each have a type of this name. The caller's own file comes first.
@@ -379,7 +384,11 @@ export function callFinder(functions) {
     if (qualifier === 'Self') return near(all.filter(({ type }) => type === caller.type));
     if (qualifier && /^[A-Z]/.test(qualifier)) return near(all.filter(({ type }) => type === qualifier));
     const free = all.filter(({ type }) => !type);
-    if (qualifier && !['super', 'crate', 'self'].includes(qualifier)) return free.filter(({ file }) => inModule(file.path, qualifier));
+    if (qualifier && !['super', 'crate', 'self'].includes(qualifier)) {
+      const there = free.filter(({ file }) => inModule(file.path, qualifier));
+      // A module written inside its file has no file of its own.
+      return there.length ? there : free.filter(({ file }) => file === caller.file);
+    }
     const imported = free.filter(({ file }) => uses.some(({ modules }) => modules.some((module) => inModule(file.path, module))));
     return imported.length ? imported : near(free);
   };

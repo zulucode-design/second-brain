@@ -33,8 +33,8 @@ export default {
       const how = via ? ` through ${via}()` : '';
       hits.push({ path: file.path, line: lineAt(file.text, at), at, key, text: held === taken ? `${name} takes ${taken} again${how} while it holds it` : `${name} takes ${taken}${how} while it holds ${held}` });
     }
-    for (const { lock, name, file, at } of unresolved) {
-      hits.push({ path: file.path, line: lineAt(file.text, at), at, key: `unresolved ${lock}`, text: `${name} hands on &${lock} in a way this scan cannot follow` });
+    for (const { key, text, file, at } of unresolved) {
+      hits.push({ path: file.path, line: lineAt(file.text, at), at, key: `unresolved ${key}`, text });
     }
     return hits;
   },
