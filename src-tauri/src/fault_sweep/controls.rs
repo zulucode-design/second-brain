@@ -3,7 +3,7 @@
 #![cfg(test)]
 
 use super::cases::{trash_the_plan, TRASHED};
-use super::sweep::{sweep, Known, NewText, Vault};
+use super::sweep::{set_mode, sweep, Known, NewText, Vault};
 
 const SCHEME: &[NewText] = &[("One", &[("[[Plan]]", "[[Scheme]]")])];
 
@@ -77,18 +77,20 @@ fn report_of(prepare: fn(&Vault), damage: &[Damage]) -> String {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
                 old => old.map_err(text)?,
             };
+            let mode = crate::durable::permissions_of(path.as_ref()).map_err(text)?;
             match change(&old) {
                 Some(new) => std::fs::write(&path, new).map_err(text)?,
                 None => std::fs::remove_file(&path).map_err(text)?,
             }
-            old_texts.push((path, old));
+            old_texts.push((path, old, mode));
         }
         std::fs::create_dir(vault.at("Archives/Done")).map_err(text)?;
-        for (path, old) in old_texts {
+        for (path, old, mode) in old_texts {
             if old.is_empty() {
                 std::fs::remove_file(path).map_err(text)?;
             } else {
-                std::fs::write(path, old).map_err(text)?;
+                std::fs::write(&path, old).map_err(text)?;
+                std::fs::set_permissions(path, mode.unwrap()).map_err(text)?;
             }
         }
         Ok(())
@@ -189,6 +191,50 @@ fn a_file_too_many_is_found_out() {
         ),
     ] {
         is_found_out(|_| {}, damage, &fault);
+    }
+}
+
+/// The text of a private note, for others to read, in each place it can be.
+#[test]
+fn wider_permissions_are_found_out() {
+    let copy: fn(&str) -> Option<String> = |_| Some("---\nid: id-One\ntitle: One\n".into());
+    let record: fn(&str) -> Option<String> = |_| {
+        let bytes = b"---\nid: id-One\n";
+        Some(serde_json::json!({ "before": bytes }).to_string())
+    };
+    for (path, name, change) in [
+        (
+            "Areas/.6f2c1a52-0d0c-4b52-8a51-3f2f0f7b7c11.tmp",
+            "Areas/.<id>.tmp",
+            copy,
+        ),
+        (
+            "machine/relocation/new.json",
+            "machine/relocation/new.json",
+            record,
+        ),
+    ] {
+        let fault = format!("kill: {name} can be read by more people than the note in it: One");
+        is_found_out(|_| {}, &[(path, change)], &fault);
+    }
+
+    for (path, wide) in [
+        ("Areas/One.md", 0o644),
+        ("Areas/Two.md", 0o600),
+        (".helixnotes/quick_access.json", 0o644),
+        ("Projects/Kit/picture.png", 0o640),
+    ] {
+        let operation = |vault: &Vault| {
+            set_mode(vault.at(path).as_ref(), wide);
+            Ok(())
+        };
+        // The operation does it when no step fails, too.
+        let report = std::panic::catch_unwind(|| sweep("wide", |_| {}, operation, &[], &[]))
+            .unwrap_err()
+            .downcast::<String>()
+            .unwrap();
+        let fault = format!("{path} does not have its old permissions");
+        assert!(report.contains(&fault), "{fault} is not in {report}");
     }
 }
 

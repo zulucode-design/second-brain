@@ -753,6 +753,8 @@ fn preserve_draft(note: &Path, requested: Option<&str>, raw: &[u8]) -> Result<Pa
         crate::durable::replace(&copy, raw, crate::durable::Mode::Shared)?;
         return Ok(copy);
     }
+    // The copy is as private as the note.
+    let permissions = crate::durable::permissions_of(note).map_err(|error| error.to_string())?;
     let folder = note.parent().ok_or("Note has no folder")?;
     create_folders_durable(folder)?;
     let stem = note
@@ -767,7 +769,7 @@ fn preserve_draft(note: &Path, requested: Option<&str>, raw: &[u8]) -> Result<Pa
             Utc::now().format("%Y%m%d-%H%M%S")
         );
         let copy = folder.join(name);
-        match write_new_file_durable(&copy, raw) {
+        match write_new_file_durable(&copy, raw, permissions.as_ref()) {
             Ok(()) => return Ok(copy),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
@@ -1088,15 +1090,21 @@ pub(crate) fn content_sha256(content: &[u8]) -> String {
         .collect()
 }
 
-/// Create a file that nobody ever sees a part of. Fails with `AlreadyExists` if there is one.
-fn write_new_file_durable(path: &Path, content: &[u8]) -> std::io::Result<()> {
+/// Create a file that nobody ever sees a part of, with these permissions or those that any new file
+/// gets. Fails with `AlreadyExists` if there is one.
+fn write_new_file_durable(
+    path: &Path,
+    content: &[u8],
+    permissions: Option<&fs::Permissions>,
+) -> std::io::Result<()> {
     let temporary = path.with_file_name(crate::durable::temporary_name());
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .and_then(|mut file| file.write_all(content).and_then(|_| file.sync_all()))
-        .and_then(|_| crate::durable::publish_new(&temporary, path));
+    let written = match permissions {
+        Some(permissions) => crate::durable::create_private(&temporary)
+            .and_then(|file| file.set_permissions(permissions.clone()).map(|_| file)),
+        None => fs::File::create_new(&temporary),
+    }
+    .and_then(|mut file| file.write_all(content).and_then(|_| file.sync_all()))
+    .and_then(|_| crate::durable::publish_new(&temporary, path));
     if let Err(error) = written {
         let _ = fs::remove_file(&temporary);
         return Err(error);
@@ -1293,7 +1301,7 @@ fn delete_note_inner(
             "the note in Trash",
         )
         .and_then(|_| {
-            write_new_file_durable(&manifest_path, &manifest_data)
+            write_new_file_durable(&manifest_path, &manifest_data, None)
                 .map_err(|error| error.to_string())
         })
         .and_then(|_| {
@@ -3793,7 +3801,7 @@ mod tests {
     fn a_new_file_can_have_the_longest_name_there_is() {
         let vault = scaffolded_vault("longest-name");
         let path = vault.join("Areas").join("n".repeat(255));
-        super::write_new_file_durable(&path, b"text").unwrap();
+        super::write_new_file_durable(&path, b"text", None).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"text");
         fs::remove_dir_all(vault).unwrap();
     }

@@ -32,8 +32,8 @@ pub enum Fault {
     Kill(usize),
 }
 
-/// The files under the watched roots: `None` for a directory.
-pub type Files = BTreeMap<PathBuf, Option<Vec<u8>>>;
+/// The bytes and the permissions of the files under the watched roots: `None` for a directory.
+pub type Files = BTreeMap<PathBuf, Option<(Vec<u8>, u32)>>;
 
 pub struct Watched<T> {
     pub result: T,
@@ -103,14 +103,22 @@ pub fn without<T>(steps: &'static [&'static str], operation: impl FnOnce() -> T)
     result
 }
 
+/// The permissions of a file, or none for a symlink that leads nowhere.
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).map_or(0, |metadata| metadata.permissions().mode() & 0o7777)
+}
+
 pub fn files(roots: &[PathBuf]) -> Files {
     let mut files = Files::new();
     for root in roots {
         for entry in walkdir::WalkDir::new(root) {
             let entry = entry.expect("a watched file can be listed");
-            let bytes = (!entry.file_type().is_dir())
-                .then(|| std::fs::read(entry.path()).unwrap_or_default());
-            files.insert(entry.into_path(), bytes);
+            let file = (!entry.file_type().is_dir()).then(|| {
+                let bytes = std::fs::read(entry.path()).unwrap_or_default();
+                (bytes, mode_of(entry.path()))
+            });
+            files.insert(entry.into_path(), file);
         }
     }
     files

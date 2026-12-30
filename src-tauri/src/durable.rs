@@ -14,7 +14,8 @@
 //! A reader therefore sees either the complete previous file or the complete new one, never a
 //! truncated mix. On any failure the temporary is removed and the destination is untouched.
 //! Unix permissions: `Private` files are created `0600`; `Shared` files keep the mode of the
-//! file they replace (a new file gets the process umask default).
+//! file they replace (a new file gets the process umask default). When that mode cannot be read,
+//! nothing is written. No temporary is ever more open than the file it is for.
 
 use std::io::Write;
 use std::path::Path;
@@ -35,34 +36,22 @@ pub fn replace(path: &Path, data: &[u8], mode: Mode) -> Result<(), String> {
     if path.file_name().is_none() {
         return Err(format!("{} has no filename", path.display()));
     }
+    let permissions = match mode {
+        Mode::Private => None,
+        Mode::Shared => permissions_of(path).map_err(|error| error.to_string())?,
+    };
     let temporary = parent.join(temporary_name());
 
-    let mut options = std::fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    if mode == Mode::Private {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-
     let result = (|| {
-        let mut file = options
-            .open(&temporary)
-            .map_err(|error| error.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let permissions = match mode {
-                Mode::Private => Some(std::fs::Permissions::from_mode(0o600)),
-                Mode::Shared => std::fs::metadata(path).ok().map(|meta| meta.permissions()),
-            };
-            if let Some(permissions) = permissions {
-                file.set_permissions(permissions)
-                    .map_err(|error| error.to_string())?;
-            }
+        let mut file = match (mode, &permissions) {
+            (Mode::Shared, None) => std::fs::File::create_new(&temporary),
+            _ => create_private(&temporary),
         }
-        #[cfg(not(unix))]
-        let _ = mode;
+        .map_err(|error| error.to_string())?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)
+                .map_err(|error| error.to_string())?;
+        }
         file.write_all(data).map_err(|error| error.to_string())?;
         file.sync_all().map_err(|error| error.to_string())?;
         drop(file);
@@ -87,6 +76,30 @@ pub fn replace(path: &Path, data: &[u8], mode: Mode) -> Result<(), String> {
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+/// The permissions that the next version of a file has to get. `None` if there is no file yet, and
+/// always on Windows, where a new file gets those of its folder.
+pub fn permissions_of(path: &Path) -> std::io::Result<Option<std::fs::Permissions>> {
+    if cfg!(windows) {
+        return Ok(None);
+    }
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some(metadata.permissions())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // Not known to be open to others, so the next version must not be.
+        Err(error) => Err(error),
+    }
+}
+
+/// Create a file that only its owner can read on Unix, for text that is to get the permissions of
+/// another file, or that nobody else has to read.
+pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
 }
 
 /// A name for a file that is not finished yet. Sync ignores hidden `.tmp` files. Not made from the
@@ -419,6 +432,36 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
         assert_eq!(entries(&dir), 1, "the temporary is cleaned up");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Whatever step fails, in a lookup too, a private file is never published with the
+    /// permissions of a new one.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_failed_step_never_opens_a_private_file_to_others() {
+        use crate::fault_sweep::libc_hooks::{files, watch, Fault};
+        use std::os::unix::fs::PermissionsExt;
+        for step in 1.. {
+            let dir = scratch();
+            let path = dir.join("note.md");
+            std::fs::write(&path, "old").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let roots = std::slice::from_ref(&dir);
+            let run = watch(roots, Fault::Error(step), false, || {
+                replace(&path, b"new", Mode::Shared)
+            });
+            let text = if run.result.is_ok() { "new" } else { "old" };
+            assert_eq!(
+                files(roots).into_values().flatten().collect::<Vec<_>>(),
+                [(text.into(), 0o600)],
+                "{step} of {:?}",
+                run.steps
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+            if step > run.steps.len() {
+                break;
+            }
+        }
     }
 
     #[cfg(unix)]
