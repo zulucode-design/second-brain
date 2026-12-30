@@ -101,7 +101,7 @@ const ERROR_SHARING_VIOLATION: i32 = 32;
 /// `flock` on Unix, and `ERROR_LOCK_VIOLATION` (33) from `LockFileEx` on Windows. Windows has
 /// always counted `ERROR_SHARING_VIOLATION` as contention here too, and still does. Elsewhere
 /// no raw error number is contention: on Linux, 32 and 33 are `EPIPE` and `EDOM`.
-fn is_lock_contention(error: &std::fs::TryLockError) -> bool {
+pub(crate) fn is_lock_contention(error: &std::fs::TryLockError) -> bool {
     match error {
         std::fs::TryLockError::WouldBlock => true,
         std::fs::TryLockError::Error(error) => {
@@ -373,6 +373,15 @@ fn machine_local_dir(vault_path: &Path, name: &str) -> Result<PathBuf, String> {
 /// Directory holding in-flight directory-move manifests for this vault, on this machine.
 pub fn relocation_dir(vault_path: &Path) -> Result<PathBuf, String> {
     machine_local_dir(vault_path, "relocation")
+}
+
+/// Records of the backups that this machine is writing. No vault's own: a backup folder can serve
+/// several.
+pub fn unfinished_backups_dir() -> Result<PathBuf, String> {
+    let dir = machine_root()?.join("unfinished-backups");
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("Could not create machine-local state: {error}"))?;
+    Ok(dir)
 }
 
 /// Directory holding this machine's Tantivy index for the vault.

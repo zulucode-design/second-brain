@@ -106,25 +106,23 @@ fn create_backup_of_kind(
 
     // A backup gets its name once it is whole: one with a part of the vault would be listed, count
     // as one to keep, and could be restored.
-    // shortcut: a crash leaves the unfinished file behind, clear them up if that proves to matter.
-    let unfinished = backup_dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    clear_unfinished_backups();
+    let unfinished = Unfinished::start(backup_dir)?;
     let mut now = Utc::now();
-    let named = write_archive(vault, &unfinished, include_attachments).and_then(|()| loop {
+    write_archive(vault, &unfinished.archive, include_attachments)?;
+    let (filename, backup_path) = loop {
         let timestamp = now.format("%Y-%m-%dT%H-%M-%S").to_string();
         let filename = format!("{}-{timestamp}.zip", kind.prefix());
         let backup_path = backup_dir.join(&filename);
-        match crate::durable::publish_new(&unfinished, &backup_path) {
-            Ok(()) => break Ok((filename, backup_path)),
+        match crate::durable::publish_new(&unfinished.archive, &backup_path) {
+            Ok(()) => break (filename, backup_path),
             // Names count in seconds, so another backup has this one. Never write over it.
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 now += chrono::Duration::seconds(1);
             }
-            Err(error) => break Err(format!("Failed to create backup file: {error}")),
+            Err(error) => return Err(format!("Failed to create backup file: {error}")),
         }
-    });
-    let (filename, backup_path) = named.inspect_err(|_| {
-        let _ = fs::remove_file(&unfinished);
-    })?;
+    };
     crate::durable::sync_folder_of(&backup_path).map_err(|e| e.to_string())?;
 
     let meta = fs::metadata(&backup_path).map_err(|e| e.to_string())?;
@@ -136,6 +134,108 @@ fn create_backup_of_kind(
         created: now.to_rfc3339(),
         kind,
     })
+}
+
+const UNFINISHED_PREFIX: &str = ".second-brain-backup-";
+
+/// The archive of a running backup, which can be as large as the vault, and the record that lets a
+/// later backup remove it after a crash.
+///
+/// The record is machine-local, has the archive's name and holds its folder. The process that writes
+/// the archive keeps the record locked, so a record that is not locked belongs to nobody. The backup
+/// folder itself cannot tell: it may be shared or synced, and a file there may be one that another
+/// machine is still writing.
+struct Unfinished {
+    archive: PathBuf,
+    record: PathBuf,
+    /// The lock goes when this does, also with the process.
+    locked: fs::File,
+}
+
+impl Unfinished {
+    fn start(folder: &Path) -> Result<Self, String> {
+        let records = crate::machine_local::unfinished_backups_dir()?;
+        let failed = |error: std::io::Error| format!("Could not record the backup: {error}");
+        loop {
+            let name = format!("{UNFINISHED_PREFIX}{}.tmp", uuid::Uuid::new_v4());
+            let record = records.join(&name);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "it has to be locked before it says anything, and an empty one names no folder"
+            )]
+            let locked = fs::File::create_new(&record).map_err(failed)?;
+            // Another backup can take it for one of a crash until it is locked. Without locks here,
+            // `clear_unfinished_backups` gets none either and removes nothing.
+            let taken = matches!(locked.try_lock(), Err(error) if crate::machine_local::is_lock_contention(&error));
+            if taken || !record.exists() {
+                continue;
+            }
+            let unfinished = Self {
+                archive: folder.join(name),
+                record,
+                locked,
+            };
+            // A folder that is not UTF-8 is not found by this text later, and nothing is removed.
+            (&unfinished.locked)
+                .write_all(folder.to_string_lossy().as_bytes())
+                .and_then(|()| unfinished.locked.sync_all())
+                .and_then(|()| crate::durable::sync_folder_of(&unfinished.record))
+                .map_err(failed)?;
+            return Ok(unfinished);
+        }
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        clear_unfinished(&self.archive, &self.record);
+    }
+}
+
+/// Remove an archive, and its record once the archive is gone for sure.
+fn clear_unfinished(archive: &Path, record: &Path) {
+    let gone = match fs::symlink_metadata(archive) {
+        Ok(found) => !found.is_file() || fs::remove_file(archive).is_ok(),
+        // Its disk may be away.
+        Err(error) => {
+            error.kind() == std::io::ErrorKind::NotFound
+                && archive.parent().is_some_and(Path::is_dir)
+        }
+    };
+    if gone {
+        let _ = fs::remove_file(record);
+    }
+}
+
+/// Remove what backups of this machine left behind when they were cut off. A failure is no reason
+/// not to make a backup, and the next one tries again.
+fn clear_unfinished_backups() {
+    let records = crate::machine_local::unfinished_backups_dir().map(fs::read_dir);
+    for entry in records.into_iter().flatten().flatten().flatten() {
+        let (record, name) = (entry.path(), entry.file_name());
+        let id = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(UNFINISHED_PREFIX)?.strip_suffix(".tmp"));
+        if !id.is_some_and(|id| uuid::Uuid::try_parse(id).is_ok_and(|uuid| uuid.to_string() == id))
+        {
+            continue;
+        }
+        let Ok(mut file) = fs::OpenOptions::new().read(true).write(true).open(&record) else {
+            continue;
+        };
+        if file.try_lock().is_err() {
+            continue;
+        }
+        let mut folder = String::new();
+        if file.read_to_string(&mut folder).is_err() {
+            continue;
+        }
+        if folder.is_empty() {
+            let _ = fs::remove_file(&record);
+        } else {
+            clear_unfinished(&Path::new(&folder).join(name), &record);
+        }
+    }
 }
 
 fn write_archive(vault: &Path, archive: &Path, include_attachments: bool) -> Result<(), String> {
@@ -1157,7 +1257,7 @@ mod tests {
         cleanup_old_backups, create_backup, create_pre_sync_backup, delete_backup,
         extract_and_validate_with, list_backups, recover_interrupted_restore, recover_with,
         restore_backup, restore_backup_with, windows_unsafe_component, Interrupt, RecoveredRestore,
-        RestoreStep,
+        RestoreStep, Unfinished, UNFINISHED_PREFIX,
     };
     use crate::types::BackupKind;
     use std::collections::BTreeMap;
@@ -1215,8 +1315,59 @@ mod tests {
                     note.read_to_string(&mut text).unwrap();
                     assert_eq!(text, "one", "{step}");
                 }
+                // The next one leaves nothing of it.
+                let (vault, backups) = (folder.join("vault"), folder.join("backups"));
+                create_backup(vault.to_str().unwrap(), &backups, true).unwrap();
+                for entry in fs::read_dir(backups).unwrap() {
+                    let name = entry.unwrap().file_name();
+                    assert!(name.to_str().unwrap().ends_with(".zip"), "{step}: {name:?}");
+                }
             },
         );
+    }
+
+    #[test]
+    fn a_backup_clears_only_what_a_crashed_one_of_this_machine_left() {
+        let (root, vault, backups, _) = restore_fixture("backup-leftovers");
+        let records = crate::machine_local::unfinished_backups_dir().unwrap();
+        let name = || format!("{UNFINISHED_PREFIX}{}.tmp", Uuid::new_v4());
+        let left_behind = |folder: &Path| {
+            let name = name();
+            fs::write(records.join(&name), folder.to_str().unwrap()).unwrap();
+            (records.join(&name), folder.join(name))
+        };
+        let (stale_record, stale) = left_behind(&backups);
+        // Not made here: another machine can still be writing it.
+        let others = backups.join(name());
+        let foreign = backups.join(".second-brain-backup-mine.tmp");
+        let running = Unfinished::start(&backups).unwrap();
+        for file in [&stale, &others, &foreign, &running.archive] {
+            fs::write(file, "part of an archive").unwrap();
+        }
+        // Its disk is not there now, but can be back for the next backup.
+        let (away_record, _) = left_behind(&root.join("away"));
+        #[cfg(unix)]
+        let link = {
+            let (_, link) = left_behind(&backups);
+            std::os::unix::fs::symlink(&foreign, &link).unwrap();
+            link
+        };
+
+        create_backup(vault.to_str().unwrap(), &backups, true).unwrap();
+
+        assert!(!stale.exists() && !stale_record.exists());
+        assert!(others.exists(), "it has no record on this machine");
+        assert!(foreign.exists());
+        assert!(running.archive.exists() && running.record.exists());
+        assert!(away_record.exists());
+        #[cfg(unix)]
+        assert!(link.is_symlink());
+
+        let (archive, record) = (running.archive.clone(), running.record.clone());
+        drop(running);
+        assert!(!archive.exists() && !record.exists());
+        fs::remove_file(away_record).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
