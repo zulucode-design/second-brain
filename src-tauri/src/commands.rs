@@ -895,8 +895,7 @@ pub fn export_custom_theme(
     let export = serde_json::json!({ "version": 1, "themes": [theme] });
     let data = serde_json::to_string_pretty(&export).map_err(|e| e.to_string())?;
     ensure_scoped_path(&app, Path::new(&path))?;
-    std::fs::write(&path, data).map_err(|e| e.to_string())?;
-    Ok(())
+    write_chosen(Path::new(&path), data.as_bytes()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3973,7 +3972,7 @@ pub fn trash_orphaned_attachments(
             continue;
         }
         let dest = trash_dir.join(format!("{}_{}_attachment_{}", stamp, i, name));
-        if std::fs::rename(&src, &dest).is_ok() {
+        if crate::durable::rename_new(&src, &dest).is_ok() {
             moved += 1;
         }
     }
@@ -4243,15 +4242,100 @@ pub fn open_url(url: String) -> Result<(), String> {
 pub fn copy_file_to(app: AppHandle, source: String, destination: String) -> Result<(), String> {
     ensure_readable_path(&app, Path::new(&source))?;
     ensure_writable_path(&app, Path::new(&destination))?;
-    std::fs::copy(&source, &destination).map_err(|e| format!("Failed to copy file: {}", e))?;
-    Ok(())
+    copy_chosen(Path::new(&source), Path::new(&destination))
+        .map_err(|e| format!("Failed to copy file: {}", e))
 }
 
 #[tauri::command]
 pub fn write_bytes_to(app: AppHandle, destination: String, data: Vec<u8>) -> Result<(), String> {
     ensure_writable_path(&app, Path::new(&destination))?;
-    std::fs::write(&destination, &data).map_err(|e| format!("Failed to write file: {}", e))?;
-    Ok(())
+    write_chosen(Path::new(&destination), &data).map_err(|e| format!("Failed to write file: {}", e))
+}
+
+/// Write a file where the user chose to have it. One that was there stays as it was on a failure.
+fn write_chosen(destination: &Path, data: &[u8]) -> std::io::Result<()> {
+    let target = crate::durable::chosen_target(destination)?;
+    crate::durable::replace(&target, data, crate::durable::Mode::Shared)
+        .map_err(std::io::Error::other)
+}
+
+/// Copy a file to where the user chose to have it, under the same terms.
+fn copy_chosen(source: &Path, destination: &Path) -> std::io::Result<()> {
+    crate::durable::copy(source, &crate::durable::chosen_target(destination)?)
+}
+
+#[cfg(test)]
+mod chosen_file_tests {
+    use super::*;
+    use std::fs;
+
+    type Export = fn(&Path, &Path) -> std::io::Result<()>;
+    /// Both ways to put the text of a source file at a place the user chose.
+    const EXPORTS: [Export; 2] = [copy_chosen, |source, destination| {
+        write_chosen(destination, &fs::read(source)?)
+    }];
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn an_interrupted_export_leaves_the_file_that_was_there() {
+        for export in EXPORTS {
+            crate::fault_sweep::interrupt(
+                |folder| {
+                    fs::write(folder.join("source"), "the new one").unwrap();
+                    fs::write(folder.join("chosen"), "the old one").unwrap();
+                },
+                |folder| drop(export(&folder.join("source"), &folder.join("chosen"))),
+                |folder, step| {
+                    let text = fs::read_to_string(folder.join("chosen")).unwrap();
+                    assert!(
+                        ["the new one", "the old one"].contains(&&*text),
+                        "{step}: {text}"
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn an_export_refuses_a_read_only_file() {
+        for export in EXPORTS {
+            let folder = std::env::temp_dir().join(format!("export-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&folder).unwrap();
+            let (source, chosen) = (folder.join("source"), folder.join("chosen"));
+            fs::write(&source, "the new one").unwrap();
+            fs::write(&chosen, "the old one").unwrap();
+            let writable = fs::metadata(&chosen).unwrap().permissions();
+            let mut read_only = writable.clone();
+            read_only.set_readonly(true);
+            fs::set_permissions(&chosen, read_only).unwrap();
+
+            assert!(export(&source, &chosen).is_err());
+            assert_eq!(fs::read_to_string(&chosen).unwrap(), "the old one");
+
+            fs::set_permissions(&chosen, writable).unwrap();
+            fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_export_to_a_symlink_writes_the_file_it_leads_to() {
+        for export in EXPORTS {
+            let folder = std::env::temp_dir().join(format!("export-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&folder).unwrap();
+            let (source, real) = (folder.join("source"), folder.join("real"));
+            fs::write(&source, "the new one").unwrap();
+            fs::write(&real, "the old one").unwrap();
+            let chosen = folder.join("chosen");
+            std::os::unix::fs::symlink(&real, &chosen).unwrap();
+
+            export(&source, &chosen).unwrap();
+
+            assert!(chosen.is_symlink());
+            assert_eq!(fs::read_to_string(&real).unwrap(), "the new one");
+            fs::remove_dir_all(folder).unwrap();
+        }
+    }
 }
 
 // ── Backup ──
@@ -4943,7 +5027,7 @@ fn damaged_config(path: &std::path::Path, damage: ConfigDamage) -> AppConfig {
         "json.damaged-{}",
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
     ));
-    let copied = std::fs::copy(path, &preserved).and_then(|_| owner_only(&preserved));
+    let copied = crate::durable::copy(path, &preserved).and_then(|()| owner_only(&preserved));
     let reason = damage.reason;
     let (message, config_save_blocked) = match copied {
         Ok(()) => (
@@ -5053,6 +5137,39 @@ mod config_startup_tests {
         fn delete(&self, _id: &crate::secret_store::SecretId) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn the_copy_of_a_damaged_config_is_whole_or_saving_stays_blocked() {
+        let blocked = std::cell::Cell::new(false);
+        crate::fault_sweep::interrupt(
+            |folder| std::fs::write(folder.join("config.json"), "{ damaged").unwrap(),
+            |folder| {
+                let damage = ConfigDamage {
+                    reason: "damaged".into(),
+                    recovered_vault: None,
+                };
+                let config = damaged_config(&folder.join("config.json"), damage);
+                blocked.set(config.config_save_blocked);
+            },
+            |folder, step| {
+                let kept = std::fs::read_dir(folder)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| path.to_string_lossy().contains(".damaged-"));
+                match kept {
+                    Some(kept) => {
+                        assert_eq!(
+                            std::fs::read_to_string(kept).unwrap(),
+                            "{ damaged",
+                            "{step}"
+                        )
+                    }
+                    None => assert!(blocked.get(), "{step}"),
+                }
+            },
+        );
     }
 
     #[test]

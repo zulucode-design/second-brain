@@ -74,6 +74,17 @@ pub fn create(path: &Path, data: &[u8]) -> std::io::Result<()> {
     })
 }
 
+/// `std::fs::copy`, but nobody ever sees a part of the copy, and a file that was there before stays
+/// as it was until the whole copy takes its place.
+pub fn copy(source: &Path, destination: &Path) -> std::io::Result<()> {
+    stage(destination, Name::Any, |copy| copy_synced(source, copy))
+}
+
+/// [`copy`] to a name that must be free: otherwise this fails with `AlreadyExists`.
+pub fn copy_new(source: &Path, destination: &Path) -> std::io::Result<()> {
+    stage(destination, Name::Free, |copy| copy_synced(source, copy))
+}
+
 /// Whether a finished file may take the place of another one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Name {
@@ -103,6 +114,44 @@ fn stage(
             let _ = std::fs::remove_file(path);
         }
     })
+}
+
+fn copy_synced(source: &Path, copy: &Path) -> std::io::Result<()> {
+    std::fs::copy(source, copy)?;
+    // Windows flushes only a file that is open for writing, which a read-only one cannot be.
+    #[cfg(windows)]
+    {
+        let mut permissions = std::fs::metadata(copy)?.permissions();
+        if permissions.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            std::fs::set_permissions(copy, permissions)?;
+        }
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(cfg!(windows))
+        .open(copy)?
+        .sync_all()
+}
+
+/// The file to give [`replace`] or [`copy`] for a path that the user chose: the one a symlink leads
+/// to, because they would put a file in the link's place. They would also replace a read-only file,
+/// so this refuses one, as writing into it would.
+pub fn chosen_target(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    let target = if path.is_symlink() {
+        path.canonicalize()?
+    } else {
+        path.to_path_buf()
+    };
+    match std::fs::metadata(&target) {
+        Ok(metadata) if metadata.permissions().readonly() => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the file is read-only",
+        )),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(target),
+    }
 }
 
 /// Make the names in the folder of `path` last. NTFS has no such flush.

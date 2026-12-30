@@ -430,6 +430,29 @@ pub fn run_beside(
     (said, before, vault.tree())
 }
 
+/// Run `operation` in a new folder once for every file step it takes, with that step failing or the
+/// process dying in it, and have `check` look at the folder each time. For what is not in a vault.
+pub fn interrupt(prepare: impl Fn(&Path), operation: impl Fn(&Path), check: impl Fn(&Path, &str)) {
+    let run = |fault| {
+        let folder = std::env::temp_dir().join(format!("interrupt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        prepare(&folder);
+        let roots = [folder.clone()];
+        let steps = watch(&roots, fault, false, || operation(&folder)).steps;
+        (folder, steps)
+    };
+    let (folder, steps) = run(Fault::None);
+    std::fs::remove_dir_all(folder).unwrap();
+    assert!(!steps.is_empty(), "it changes files");
+    for (step, at) in steps.iter().zip(1..) {
+        for (mode, fault) in [("error", Fault::Error(at)), ("kill", Fault::Kill(at))] {
+            let (folder, _) = run(fault);
+            check(&folder, &format!("{mode} at {at} {step}"));
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+    }
+}
+
 /// Sweep `operation`, after `prepare` has set the vault up for it, and hold what it finds against
 /// `known`. Returns the vault as it is when no step fails. Set `SWEEP_PRINT` to see every case.
 pub fn sweep(
