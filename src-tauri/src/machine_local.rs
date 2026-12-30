@@ -409,15 +409,6 @@ pub fn repair_ledger_path(vault_path: &Path) -> Result<PathBuf, String> {
 /// leave everything else alone.
 pub fn migrate(vault_path: &Path) -> Result<(), String> {
     let metadata_dir = helixnotes_dir(vault_path);
-    let destination = vault_dir(vault_path)?;
-
-    // Manifests first: they are the only migrated state whose loss actually costs
-    // something, so they move before anything else can fail.
-    let legacy_relocation = metadata_dir.join("relocation-recovery");
-    if legacy_relocation.is_dir() {
-        rescue_legacy_staged_notes(&legacy_relocation, &metadata_dir)?;
-        merge_directory(&legacy_relocation, &destination.join("relocation"))?;
-    }
 
     // Derived from the accessors rather than spelled again, so adding machine-local state
     // cannot leave a file behind in the vault because one list was updated and one was not.
@@ -459,6 +450,23 @@ pub fn migrate(vault_path: &Path) -> Result<(), String> {
     let _ = std::fs::remove_file(metadata_dir.join("search_index.version"));
     let _ = std::fs::remove_file(metadata_dir.join("repair_issues.json.tmp"));
 
+    Ok(())
+}
+
+/// Move the recovery records that older versions kept in the vault out to this machine's directory,
+/// and the notes that only their folders have to the holding area.
+///
+/// Not a part of [`migrate`], because the vault can open when this fails.
+pub fn migrate_relocation(vault_path: &Path) -> Result<(), String> {
+    let metadata_dir = helixnotes_dir(vault_path);
+    let legacy = metadata_dir.join("relocation-recovery");
+    let is_there = legacy
+        .try_exists()
+        .map_err(|error| format!("Could not look for the records of an older version: {error}"))?;
+    if is_there {
+        rescue_legacy_staged_notes(&legacy, &metadata_dir)?;
+        merge_directory(&legacy, &vault_dir(vault_path)?.join("relocation"))?;
+    }
     Ok(())
 }
 
@@ -602,6 +610,11 @@ mod tests {
         .unwrap();
         std::fs::create_dir_all(metadata.join("search_index")).unwrap();
         root
+    }
+
+    fn open(vault: &Path) {
+        migrate(vault).unwrap();
+        migrate_relocation(vault).unwrap();
     }
 
     fn bare_vault(label: &str) -> PathBuf {
@@ -1032,7 +1045,7 @@ mod tests {
         let vault = legacy_vault("migrate");
         let metadata = helixnotes_dir(&vault);
 
-        migrate(&vault).unwrap();
+        open(&vault);
 
         let local = vault_dir(&vault).unwrap();
         assert_eq!(
@@ -1069,7 +1082,7 @@ mod tests {
         std::fs::write(stranded.join("replacement.md"), b"derived").unwrap();
         std::fs::write(stranded.join("Plan.md"), b"only copy").unwrap();
 
-        migrate(&vault).unwrap();
+        open(&vault);
 
         let rescued = metadata
             .join(crate::vault::para::UNFILED_DIR)
@@ -1137,7 +1150,9 @@ mod tests {
             std::fs::write(stranded.join("Plan.md"), b"only copy").unwrap();
 
             let roots = std::slice::from_ref(&vault);
-            let run = watch(roots, Fault::Error(step), false, || migrate(&vault));
+            let run = watch(roots, Fault::Error(step), false, || {
+                migrate_relocation(&vault)
+            });
 
             let rescued = helixnotes_dir(&vault).join("unfiled/Plan.md");
             assert!(
@@ -1164,7 +1179,7 @@ mod tests {
             std::fs::write(stranded.join("Plan.md"), transaction.as_bytes()).unwrap();
         }
 
-        migrate(&vault).unwrap();
+        open(&vault);
 
         let holding = metadata.join(crate::vault::para::UNFILED_DIR);
         let mut rescued: Vec<String> = std::fs::read_dir(&holding)
@@ -1195,7 +1210,7 @@ mod tests {
         // ancient layout leaves exactly one file at this name, and it may be either bytes.
         std::fs::write(stranded.join("replacement.md"), b"only surviving copy").unwrap();
 
-        migrate(&vault).unwrap();
+        open(&vault);
 
         let rescued = metadata
             .join(crate::vault::para::UNFILED_DIR)
@@ -1211,12 +1226,12 @@ mod tests {
     #[test]
     fn a_second_open_migrates_nothing_and_disturbs_nothing() {
         let vault = legacy_vault("idempotent");
-        migrate(&vault).unwrap();
+        open(&vault);
         let local = vault_dir(&vault).unwrap();
         // Stand in for state written after the first open; a re-run must not clobber it.
         std::fs::write(local.join("sync_state.json"), b"fresh").unwrap();
 
-        migrate(&vault).unwrap();
+        open(&vault);
 
         assert_eq!(
             std::fs::read(local.join("sync_state.json")).unwrap(),
