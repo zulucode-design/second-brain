@@ -1324,13 +1324,17 @@ pub fn delete_notebook(vault_path: &str, notebook_path: &str) -> Result<(), Stri
     let trash_dir = helixnotes_dir(vault_path).join("trash");
     fs::create_dir_all(&trash_dir).map_err(|e| e.to_string())?;
 
-    let dirname = src
+    let mut dirname = src
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
 
     let timestamp = Utc::now().format("%Y%m%d%H%M%S%3f");
+    // A name can have 255 bytes, and the time and `.meta` go around this one. The record has it whole.
+    while dirname.len() > 232 {
+        dirname.pop();
+    }
     let trash_name = format!("{}_{}", timestamp, dirname);
     let dest = trash_dir.join(&trash_name);
 
@@ -3842,6 +3846,28 @@ mod tests {
             assert!(path.ends_with(".png"), "{path}");
             assert_eq!(fs::read_to_string(vault.join(path)).unwrap(), text);
         }
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    /// The trash puts the time before the name and `.meta` after it.
+    #[test]
+    fn a_notebook_with_the_longest_name_can_be_deleted_and_restored() {
+        let vault = scaffolded_vault("longest-name");
+        let vault_str = vault.to_string_lossy().to_string();
+        // 255 bytes on Linux, and 128 characters on Windows, which counts those.
+        let kit = vault.join("Projects").join(format!("a{}", "é".repeat(127)));
+        fs::create_dir(&kit).unwrap();
+        fs::write(kit.join("One.md"), "The text.").unwrap();
+        let deleted = super::delete_notebook(&vault_str, &kit.to_string_lossy());
+        assert_eq!(deleted, Ok(()));
+        assert!(!kit.exists());
+        let trashed = fs::read_dir(vault.join(".helixnotes/trash"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap();
+        restore_notebook(&vault_str, &trashed.to_string_lossy()).unwrap();
+        assert_eq!(fs::read_to_string(kit.join("One.md")).unwrap(), "The text.");
         fs::remove_dir_all(vault).unwrap();
     }
 
