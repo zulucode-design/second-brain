@@ -1,23 +1,38 @@
 // The text of a commit or of the working tree, as a map from path to content.
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
+// Left unread, because their bytes are packed: what stands in a picture or in its metadata is for review.
 const BINARY = /\.(png|ico|icns|gz|zip|jpe?g|gif|webp|onnx|woff2?|ttf|pdf|rpm|exe)$/i;
 // Always read whole, because a rule follows calls through them. Other files are read when they change.
-const WHOLE = /^(?:src-tauri\/(?:src\/|capabilities\/|[^/]+$)|src\/|scripts\/|tests\/|\.github\/|\.?clippy\.toml$|docs\/agents\/)/;
+const WHOLE = /^(?:src-tauri\/(?:src\/|capabilities\/|[^/]+$)|src\/|scripts\/|tests\/|\.github\/|\.?clippy\.toml$|docs\/agents\/|.*\.rs$)/;
 
 export function git(args, input, env) {
   const { status, stdout, stderr, error } = spawnSync('git', args, { input, env, maxBuffer: 2 ** 30 });
   if (error || status !== 0) throw new Error(`git ${args.join(' ')} failed: ${error?.message ?? stderr.toString().trim()}`);
   return stdout;
 }
-const names = (args) => git(args).toString().split('\0').filter(Boolean);
+const names = (args) => {
+  const list = git(args).toString();
+  // A name in another encoding would match no file, and the file would go unread.
+  if (list.includes('\uFFFD')) throw new Error(`a file name is not UTF-8: ${list.split('\0').find((name) => name.includes('\uFFFD'))}`);
+  return list.split('\0').filter(Boolean);
+};
 export const commit = (ref) => git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]).toString().trim();
 
+// A link hides what it stands for, so only a report's evidence may hold one.
+const MAY_LINK = /^docs\//;
+const LINK = 'is a link or a repository of its own, so what it holds cannot be checked';
+
 function blobs(ref) {
-  return new Map(names(['ls-tree', '-r', '-z', '--full-tree', ref]).filter((entry) => entry.includes(' blob '))
-    .map((entry) => [entry.slice(entry.indexOf('\t') + 1), entry.split(/[ \t]/)[2]]));
+  const entries = names(['ls-tree', '-r', '-z', '--full-tree', ref]).map((entry) => {
+    const [mode, , id] = entry.split(/[ \t]/);
+    return { mode, id, path: entry.slice(entry.indexOf('\t') + 1) };
+  });
+  const link = entries.find(({ mode, path }) => !mode.startsWith('100') && !MAY_LINK.test(path));
+  if (link) throw new Error(`${link.path} ${LINK}`);
+  return new Map(entries.filter(({ mode }) => mode !== '160000').map(({ id, path }) => [path, id]));
 }
 
 function read(ids) {
@@ -36,10 +51,11 @@ function read(ids) {
   return texts;
 }
 
-// Line endings are dropped, because Git for Windows may check files out with CRLF.
-const decode = (bytes) => (bytes.subarray(0, 8000).includes(0) ? '' : bytes.toString('utf8').replace(/\r\n/g, '\n'));
+// Git for Windows may check files out with CRLF. PowerShell writes UTF-16, which without its zeros
+// reads as text; that also shows what a binary file holds in the clear.
+const decode = (bytes) => bytes.toString('utf8').replace(/\0/g, '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
 
-/** The base commit and what is checked: the commit `head`, or HEAD with the working tree on top. */
+/** The base commit and what is checked: the commit or tree `head`, or HEAD with the working tree on top. */
 export function readTrees(base, head) {
   const [old, now] = [blobs(base), blobs(head ?? 'HEAD')];
   const root = git(['rev-parse', '--show-toplevel']).toString().trim();
@@ -49,12 +65,12 @@ export function readTrees(base, head) {
     for (const path of names(['-C', root, 'ls-files', '--others', '--exclude-standard', '-z'])) edited.set(path, null);
     for (const path of edited.keys()) {
       now.delete(path);
+      const entry = lstatSync(join(root, path), { throwIfNoEntry: false });
+      if (entry && !entry.isFile() && !MAY_LINK.test(path)) throw new Error(`${path} ${LINK}`);
       if (BINARY.test(path)) continue;
-      try {
-        edited.set(path, decode(readFileSync(join(root, path))));
-      } catch (error) {
-        if (!['ENOENT', 'EISDIR'].includes(error.code)) throw error;
-      }
+      // A commit holds the path a link leads to.
+      if (entry?.isSymbolicLink()) edited.set(path, readlinkSync(join(root, path)));
+      else if (entry?.isFile()) edited.set(path, decode(readFileSync(join(root, path))));
     }
   }
   const changed = new Set([...old.keys(), ...now.keys(), ...edited.keys()].filter((path) => old.get(path) !== now.get(path) || edited.has(path)));

@@ -1,5 +1,6 @@
 {
-  "about": "The order in which AppState's locks are taken. A lock may be taken while a lock above it is held, never while one below it is. Add a new lock here in the commit that adds it to state.rs.",
+  "about": "The order in which AppState's locks are taken. A lock may be taken while a lock above it is held, never while one below it is. Add a new lock here in the commit that adds it to state.rs. The locks inside the types of the fields under without_order are outside this check, also while a caller holds one, as with a lease of bulk_mutation.",
+  "without_order": ["own_writes", "bulk_mutation", "sync_sidecar"],
   "order": [
     "vault_transition",
     "note_mutation",

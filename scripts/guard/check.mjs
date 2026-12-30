@@ -1,6 +1,7 @@
 // Which hits of a rule are new, and which of those the code excuses in writing.
 import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { hasBlock, placeOf, renamed, sameSpot } from './place.mjs';
 
 const own = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url));
 export const SAMPLES = 'tests/fixtures/guard';
@@ -39,8 +40,9 @@ const excused = (files, rule, hit) => {
 };
 
 /**
- * The hits that `files` has and `base` has not. A hit is old when its text stood anywhere in the base,
- * so moved code passes and a copy fails, or when only its details were edited where it stood.
+ * The hits that `files` has and `base` has not. An old hit excuses one new one: the same words in the
+ * same function, also when it moved to another file or got another name, or the same statement edited
+ * where it stood. The same words in another function are new.
  */
 export function newHits(rule, files, base) {
   // A file that did not change has the same hits on both sides. A rule that follows calls between
@@ -48,30 +50,41 @@ export function newHits(rule, files, base) {
   const changed = new Set([...files.keys(), ...base.keys()].filter((path) => files.get(path) !== base.get(path)));
   if (rule.reads && ![...changed].some((path) => rule.reads.test(path))) return [];
   if (!rule.reads) [files, base] = [files, base].map((tree) => new Map([...tree].filter(([path]) => changed.has(path))));
-  const open = (tree, other) => rule.scan(tree, other).filter((hit) => !excused(tree, rule.id, hit));
+  const open = (tree, other) => rule.scan(tree, other).filter((hit) => !excused(tree, rule.id, hit)).map((hit) => {
+    let place;
+    // Only a hit that needs it is placed. One without an offset, such as an address, is known by its words.
+    return { ...hit, place: () => (place ??= hit.at === undefined ? { name: '' } : placeOf(tree, hit.path, hit.at)) };
+  });
   const old = open(base);
-  const take = (match) => {
-    const at = old.findIndex(match);
+  const unmatched = (same) => (hit) => {
+    const at = old.findIndex((before) => same(before, hit));
     if (at >= 0) old.splice(at, 1);
     return at < 0;
   };
+  const inPlace = (a, b) => a.path === b.path && a.place().name === b.place().name;
+  // A function moved or got another name only when it is gone from where it was, and was not there before.
+  const gone = (a, b) => !hasBlock(files, a.path, a.place().name) && !hasBlock(base, b.path, b.place().name);
+  const moved = (a, b) => a.at === undefined || (a.place().name !== '' && a.place().name === b.place().name && gone(a, b));
+  const again = (a, b) => a.path === b.path && a.place().inside && b.place().inside && gone(a, b) && renamed(a.place(), b.place());
   return open(files, base)
-    .filter((hit) => take((before) => before.key === hit.key && before.path === hit.path))
-    .filter((hit) => take((before) => before.key === hit.key))
-    .filter((hit) => take((before) => hit.core && before.core === hit.core && before.path === hit.path))
+    .filter(unmatched((a, b) => a.key === b.key && inPlace(a, b)))
+    .filter(unmatched((a, b) => a.key === b.key && (moved(a, b) || again(a, b))))
+    .filter(unmatched((a, b) => a.core !== undefined && a.core === b.core && inPlace(a, b) && sameSpot(a.place(), b.place())))
     .map(({ path, line, text }) => ({ rule: rule.id, path, line, text }));
 }
 
-/** The exceptions `files` has and `base` has not. */
+/** The exceptions `files` has and `base` has not. One that now stands above another line is new. */
 export function newExceptions(files, base) {
-  const find = (tree) => [...tree].filter(([path]) => !path.startsWith(SAMPLES)).flatMap(([path, text]) => (text.includes('guard-allow') ? text.split('\n') : []).flatMap((line, index) => {
+  const find = (tree) => [...tree].filter(([path]) => !path.startsWith(SAMPLES)).flatMap(([path, text]) => (text.includes('guard-allow') ? text.split('\n') : []).flatMap((line, index, lines) => {
     const match = line.match(ALLOW);
-    return match ? [{ path, line: index + 1, rule: match[1], reason: match[2] }] : [];
+    if (!match) return [];
+    const [, rule, reason] = match;
+    return [{ known: [path, rule, reason, lines[index + 1]?.trim()].join('\n'), path, line: index + 1, rule, reason }];
   }));
-  const old = find(base).map(({ rule, reason }) => `${rule} ${reason}`);
-  return find(files).filter(({ rule, reason }) => {
-    const at = old.indexOf(`${rule} ${reason}`);
+  const old = find(base).map(({ known }) => known);
+  return find(files).filter(({ known }) => {
+    const at = old.indexOf(known);
     if (at >= 0) old.splice(at, 1);
     return at < 0;
-  });
+  }).map(({ known, ...exception }) => exception);
 }

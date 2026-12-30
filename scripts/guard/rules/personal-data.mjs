@@ -1,5 +1,7 @@
 import { lineAt } from '../source.mjs';
 
+// Nothing marks a text as personal, so this lists the shapes that were committed before. The names of
+// people and of machines pass.
 const NOBODY = String.raw`(?!(?:user|username|you|me|name|u|someone|runner|runneradmin|verifier|example|public|default|shared|linuxbrew)\b)`;
 const PATTERNS = [
   ['a home path with a user name', new RegExp(String.raw`(?:/home/|/Users/|\b[A-Za-z]:(?:\\+|/)Users(?:\\+|/))${NOBODY}[A-Za-z][\w.-]*`, 'gi')],

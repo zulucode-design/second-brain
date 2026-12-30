@@ -1,10 +1,13 @@
 import { callFinder, lineAt, rustFunctions } from '../source.mjs';
 
+// Two lists of names that must stay lists: most text parameters of commands hold no path, and what a
+// helper proves cannot be read from its code. A path under another name or inside a struct, or a helper
+// that only sounds strict, is for review.
 const CONFINES = /^(?:ensure_\w*(?:path|dir|entry|destination|note|notebook|content|vault)\w*|safe_relative_path|validate\w*_path\w*|validated_\w+|vault_note_path|safe_child_name)$/;
 const PATH_PARAMETER = /^(?!\w+_ids?\b)(\w*(?:path|dir|folder|file|parent|relative|notebook|source|destination)\w*)\s*:\s*(?:Option<|Vec<)?\s*(?:String|PathBuf)\b/;
 
 export default {
-  reads: /^src-tauri\/src\/.*\.rs$/,
+  reads: /\.rs$/,
   forms: ['security/path-not-confined'],
   say: 'Pass the path through a helper that proves it stays in the vault before you use it, such as ensure_note_path or safe_relative_path in vault/operations.rs.',
   scan(files) {
@@ -14,12 +17,13 @@ export default {
     const confined = new Set(functions.filter((fn) => calls.get(fn).some(({ name }) => CONFINES.test(name))));
     for (let size = -1; size !== confined.size; ) {
       size = confined.size;
-      for (const fn of functions) if (calls.get(fn).some(({ targets }) => targets.some((target) => confined.has(target)))) confined.add(fn);
+      // Where a call could run one of several functions, all of them must confine.
+      for (const fn of functions) if (calls.get(fn).some(({ targets }) => targets.length && targets.every((target) => confined.has(target)))) confined.add(fn);
     }
     return functions.flatMap((fn) => {
       const named = fn.parameters.map((parameter) => parameter.match(PATH_PARAMETER)?.[1]).filter(Boolean);
-      if (!/#\[tauri::command\b/.test(fn.attributes) || !named.length || confined.has(fn)) return [];
-      return [{ path: fn.file.path, line: lineAt(fn.file.text, fn.start), key: fn.name, text: `the command ${fn.name} takes ${named.join(', ')} and never confines it` }];
+      if (!/#\[(?:tauri::)?command\b/.test(fn.attributes) || !named.length || confined.has(fn)) return [];
+      return [{ path: fn.file.path, line: lineAt(fn.file.text, fn.start), at: fn.body + 1, key: 'unconfined', core: '', text: `the command ${fn.name} takes ${named.join(', ')} and never confines it` }];
     });
   },
 };

@@ -23,25 +23,24 @@
 // such as a race or a port in use.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Checkout, run, wasInterrupted } from './fix-proof/checkout.mjs';
-import { bodyOf, buildErrors, changedTests, oldBody, readResults, testFunctions, withTests, withoutBroken } from './fix-proof/rust.mjs';
+import { bodyOf, buildErrors, changedTests, isTestFile, markTestModules, oldBody, readResults, testFunctions, withTests, withoutBroken } from './fix-proof/rust.mjs';
 import { missingImport, withoutImport } from './fix-proof/script.mjs';
-import { isTestFile } from './guard/source.mjs';
 import { commit, git } from './guard/tree.mjs';
 
 const MINUTE = 60_000;
 const own = (path) => fileURLToPath(new URL(path, import.meta.url));
 const TOOL = createHash('sha256');
-for (const name of ['fix-proof.mjs', 'fix-proof/checkout.mjs', 'fix-proof/reporter.mjs', 'fix-proof/rust.mjs', 'fix-proof/script.mjs', 'guard/source.mjs', 'guard/tree.mjs', 'test-rust.mjs']) TOOL.update(readFileSync(own(name))).update('\0');
+for (const name of ['fix-proof.mjs', 'fix-proof/checkout.mjs', 'fix-proof/reporter.mjs', 'fix-proof/rust.mjs', 'fix-proof/script.mjs', 'guard/source.mjs', 'guard/tree.mjs', 'no-gtk.mjs', 'test-rust.mjs']) TOOL.update(readFileSync(own(name))).update('\0');
 const VERSION = TOOL.digest('hex').slice(0, 16);
 
 const isDocument = (path) => path.startsWith('docs/') || path.endsWith('.md');
 const isRust = (path) => path.startsWith('src-tauri/src/') && path.endsWith('.rs');
-const isTest = (path) => /^(?:tests|src-tauri\/(?:tests|test-fixtures))\//.test(path) || (isRust(path) && isTestFile(path));
+const isTest = (path) => /^(?:tests|src-tauri\/(?:tests|test-fixtures))\//.test(path);
 const isNodeTest = (path) => /^tests\/[^/]+\.test\.mjs$/.test(path);
 const short = (sha) => sha.slice(0, 9);
 const firstLine = (text) => (text.split('\n').find((line) => line.trim()) ?? '').trim().slice(0, 200);
@@ -94,19 +93,26 @@ function isAncestor(older, newer) {
   return status === 0;
 }
 
-/** What a commit changed: each path with its content and mode before and after. */
+/** What a commit changed: each path with its content and mode before and after, and whether all of it is test code. */
 function readChanges(sha) {
   const fields = git(['diff-tree', '-r', '-z', '--raw', '--no-renames', '--no-commit-id', '--full-index', `${sha}^`, sha]).toString().split('\0');
   const blob = (mode, id) => (/^0+$/.test(mode) || mode === '160000' ? null : git(['cat-file', 'blob', id]));
   const changes = [];
   for (let at = 0; at + 1 < fields.length; at += 2) {
     const [oldMode, mode, oldId, id] = fields[at].slice(1).split(' ');
-    changes.push({ path: fields[at + 1], oldMode, mode, old: blob(oldMode, oldId), now: blob(mode, id) });
+    const path = fields[at + 1];
+    const [old, now] = [[oldMode, oldId, `${sha}^`], [mode, id, sha]].map(([itsMode, itsId, ref]) => {
+      const bytes = blob(itsMode, itsId);
+      return bytes && isRust(path) ? marked(path, bytes, ref) : bytes;
+    });
+    changes.push({ path, oldMode, mode, old, now, test: isTest(path) || (isRust(path) && isTestFile(path, fileAt(now === null ? `${sha}^` : sha))) });
   }
   return changes;
 }
 
 const lf = (bytes) => bytes.toString('utf8').replace(/\r\n/g, '\n');
+const fileAt = (ref) => (path) => (git(['ls-tree', '--full-tree', ref, '--', path]).length ? lf(git(['cat-file', 'blob', `${ref}:${path}`])) : undefined);
+const marked = (path, bytes, ref) => Buffer.from(markTestModules(path, lf(bytes), fileAt(ref)));
 
 /** The hunks between two texts, with starts counted from 0. */
 const diffIn = (folder) => (before, after) => {
@@ -136,11 +142,11 @@ function merge(folder, now, from, to) {
  * With `keepNew` the files and the Rust items it added stay, so that only what was there before goes back.
  */
 function shippedChanges(folder, changes, keepNew) {
-  return changes.filter(({ path, old }) => !isTest(path) && !isDocument(path) && !(keepNew && old === null)).map((change) => {
+  return changes.filter(({ path, old, test }) => !test && !isDocument(path) && !(keepNew && old === null)).map((change) => {
     if (!isRust(change.path) || !change.old || !change.now) return { ...change, differs: true };
     const now = lf(change.now);
-    const body = oldBody(now, lf(change.old), diffIn(folder), keepNew);
-    return { ...change, body, differs: body !== bodyOf(now) };
+    const body = oldBody(change.path, now, lf(change.old), diffIn(folder), keepNew);
+    return { ...change, body, differs: body !== bodyOf(change.path, now) };
   }).filter(({ differs }) => differs);
 }
 
@@ -158,9 +164,9 @@ function takeOut(checkout, shipped, prover) {
       const present = git(['cat-file', 'blob', `${prover}:${path}`]);
       if (body === undefined) bytes = merge(checkout.folder, present, now, old);
       else {
-        const text = lf(present);
-        const merged = merge(checkout.folder, Buffer.from(`${bodyOf(text)}\n`), Buffer.from(`${bodyOf(lf(now))}\n`), Buffer.from(`${body}\n`));
-        bytes = merged && Buffer.from(withTests(merged.toString('utf8'), text));
+        const text = marked(path, present, prover).toString();
+        const merged = merge(checkout.folder, Buffer.from(`${bodyOf(path, text)}\n`), Buffer.from(`${bodyOf(path, lf(now))}\n`), Buffer.from(`${body}\n`));
+        bytes = merged && Buffer.from(withTests(path, merged.toString('utf8'), text));
       }
       if (!bytes) return `a later commit changed the same lines of ${path}`;
     }
@@ -230,9 +236,9 @@ const runners = {
     },
   },
   rust: {
-    select: (changes) => changes.filter(({ path, now }) => isRust(path) && now !== null).flatMap(({ path, now, old }) => changedTests(path, lf(now), old ? lf(old) : '')),
+    select: (changes) => changes.filter(({ path, now }) => isRust(path) && now !== null).flatMap(({ path, now, old, test }) => changedTests(path, lf(now), old ? lf(old) : '', test)),
     async run(checkout, names, env, narrow) {
-      const cargo = (args, limit) => run(process.execPath, [own('test-rust.mjs'), ...(process.platform === 'win32' ? [] : ['--lib']), '--offline', ...args], { cwd: checkout.tree, env, limit });
+      const cargo = (args, limit) => run(process.execPath, [own('test-rust.mjs'), '--lib', '--offline', ...args], { cwd: checkout.tree, env, limit });
       let build = await cargo(['--no-run'], 25 * MINUTE);
       let hidden;
       // Each stage of the compiler can bring new errors, so this takes a few rounds at most.
@@ -265,12 +271,13 @@ const firstError = (output) => firstLine(output.match(/^error(?:\[E\d+\])?: .*$/
 /** Takes the tests that do not build out of the checkout. Returns the names that are left, none when that is no help. */
 function dropBroken(checkout, names, errors) {
   let left = names;
+  const read = (path) => (existsSync(join(checkout.tree, path)) ? lf(readFileSync(join(checkout.tree, path))) : undefined);
   for (const [file, found] of Map.groupBy(errors, ({ path }) => path)) {
     const path = `src-tauri/${file}`;
     if (!isRust(path)) return [];
     const target = join(checkout.tree, path);
-    const text = lf(readFileSync(target));
-    const kept = withoutBroken(path, text, found);
+    const text = read(path);
+    const kept = withoutBroken(path, text, found, isTestFile(path, read));
     if (kept === null) return [];
     const after = testFunctions(path, kept);
     const gone = [...testFunctions(path, text).keys()].filter((name) => !after.has(name));

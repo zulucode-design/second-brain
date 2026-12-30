@@ -85,9 +85,10 @@ than `docs/` and Markdown also needs two independent whole reviews over its life
 misses defects the other finds: usually its first review and its closing pass. A reviewer who was given
 earlier findings to confirm is not independent. Such a branch whose first review is clean gets a second.
 After that, a head with no new code needs only the light review.
-`python3 ~/sb-sol/review.py <worktree> --issue <N>` runs `pnpm guard` and `pnpm verify`, picks the scope,
-runs Sol and keeps the record. On red it exits 5 and starts no review; Claude has the code fixed first.
-Where that script is missing, run both commands and apply the table by hand.
+`python3 ~/sb-sol/review.py <worktree> --issue <N>` runs `pnpm guard`, `pnpm verify` and
+`pnpm fix-proof`, picks the scope, gives the reviewer the reason of every fix excused by a trailer, runs Sol
+and keeps the record. On red it exits 5 and starts no review; Claude has the code fixed first. Where that
+script is missing, run the three commands and apply the table by hand.
 
 Fix every finding, at every site of its defect class. A finding may stay unfixed only when a follow-up
 issue is open to fix it and the PR body names the finding, the reason it stays, and that issue's

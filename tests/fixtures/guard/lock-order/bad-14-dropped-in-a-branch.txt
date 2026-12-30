@@ -1,0 +1,14 @@
+A guard dropped on one path only.
+--- src-tauri/src/state.rs
+pub struct AppState {
+    pub config: Mutex<AppConfig>,
+    pub semantic_index: Mutex<Option<Arc<SemanticIndex>>>,
+}
+--- src-tauri/src/similar_notes.rs
+fn open(state: &AppState, done: bool) {
+    let slot = state.semantic_index.lock().unwrap();
+    if done {
+        drop(slot);
+    }
+    let config = state.config.lock().unwrap();
+}

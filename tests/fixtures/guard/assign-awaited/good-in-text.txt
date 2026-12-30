@@ -1,0 +1,6 @@
+A script that writes about the mistake does not make it.
+--- scripts/help.mjs
+const advice = 'write next = await step(); instead of failure ??= await step();';
+const wrong = /\?\?=\s*await/;
+const both = `failure ??= await step();
+  failure ||= await step();`;

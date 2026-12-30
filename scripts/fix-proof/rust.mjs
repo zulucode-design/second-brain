@@ -1,5 +1,30 @@
 // Rust keeps tests inside the source files, so taking a fix out of a file must leave its tests in.
-import { closing, isTestFile, lineAt, maskRust, testRanges } from '../guard/source.mjs';
+import { TEST_FILE, closing, lineAt, maskRust, testRanges } from '../guard/source.mjs';
+
+/**
+ * Whether only test builds compile a file. `read` gives the text of a file of the same commit, or undefined. A file says
+ * so itself now. In commits from before that rule only the `mod` line in its parent file does.
+ */
+export function isTestFile(path, read) {
+  const text = read(path);
+  if (text !== undefined && TEST_FILE.test(maskRust(path, text))) return true;
+  const [, folder, name] = path.match(/^(.*?)\/?([^/]+?)(?:\/mod)?\.rs$/) ?? [];
+  // The crate's root has no parent, and the folder of a module lies beside its file.
+  if (!folder?.startsWith('src-tauri/src') || (folder === 'src-tauri/src' && ['lib', 'main'].includes(name))) return false;
+  const parents = folder === 'src-tauri/src' ? ['lib', 'main'].map((root) => `${folder}/${root}.rs`) : [`${folder}.rs`, `${folder}/mod.rs`];
+  return parents.some((parent) => {
+    const code = maskRust(parent, read(parent) ?? '');
+    const line = code.search(new RegExp(`\\bmod\\s+${name}\\s*;`));
+    return line >= 0 && (testRanges(code).some(([start, end]) => start <= line && line < end) || isTestFile(parent, read));
+  });
+}
+
+/** The text with `#[cfg(test)]` before each `mod` line whose file says it is a test, so that the line stays with the tests. */
+export function markTestModules(path, text, read) {
+  const folder = path.replace(/(?:\/(?:lib|main|mod))?\.rs$/, '');
+  const isTest = (name) => [`${folder}/${name}.rs`, `${folder}/${name}/mod.rs`].some((child) => TEST_FILE.test(maskRust(child, read(child) ?? '')));
+  return text.replace(/^([ \t]*)((?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;)/gm, (line, space, item, name) => (isTest(name) ? `${space}#[cfg(test)] ${item}` : line));
+}
 
 const depthAt = (code, offset) => (code.slice(0, offset).match(/\{/g)?.length ?? 0) - (code.slice(0, offset).match(/\}/g)?.length ?? 0);
 
@@ -17,8 +42,8 @@ function holder(code, offset) {
  * A file as its lines: `tests` are the test items at the top level, and `body` is the rest. In `body`
  * a line that only test builds compile, such as a hook inside a function, names its `holder` line.
  */
-export function split(text) {
-  const code = maskRust(text);
+export function split(path, text) {
+  const code = maskRust(path, text);
   const ranges = testRanges(code).map(([start, end]) => ({ start, end, top: depthAt(code, start) === 0, holder: holder(code, start) }));
   const [body, tests] = [[], []];
   let offset = 0;
@@ -35,8 +60,8 @@ export function split(text) {
 const tagged = (body) => body.map(({ line, holder: inTest }) => `${inTest === undefined ? 'P' : 'T'}${line}\n`).join('');
 
 /** The items at the top level of a file's body, each with its text and the name or header it is known by. */
-function topItems(text) {
-  const code = maskRust(text);
+function topItems(path, text) {
+  const code = maskRust(path, text);
   const items = [];
   for (let at = code.search(/\S/), start = at; start >= 0 && at < code.length; ) {
     const [, keyword] = code.slice(start).match(/^(?:#!?\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:(?:default|async|unsafe|const|extern)\s+(?=(?:async|unsafe|extern|fn|impl|trait)\b))*(\w+)/) ?? [];
@@ -57,8 +82,8 @@ function topItems(text) {
 const ADDED = '// fix-proof: what the fix added';
 
 /** The items of `now` that `old` has not, as text: what is new by name, what is written for a new type, and new imports. */
-function addedItems(now, old) {
-  const [after, before] = [topItems(bodyOf(now)), topItems(bodyOf(old))];
+function addedItems(path, now, old) {
+  const [after, before] = [topItems(path, bodyOf(path, now)), topItems(path, bodyOf(path, old))];
   const leaves = (text) => [...text.matchAll(/(\w+)\s*(?=[,};])/g)].map((match) => match[1]);
   const imported = new Set(before.filter(({ keyword }) => keyword === 'use').flatMap(({ text }) => leaves(text)));
   const known = new Set(before.map(({ name }) => name));
@@ -77,8 +102,8 @@ function addedItems(now, old) {
  * [oldStart, oldCount, newStart, newCount]. A test hook stays when the block that holds it was there before.
  * With `keepItems` the functions, types and other items that `now` added follow at its end, used by nothing old.
  */
-export function oldBody(now, old, diff, keepItems) {
-  const [after, before] = [split(now).body, split(old).body];
+export function oldBody(path, now, old, diff, keepItems) {
+  const [after, before] = [split(path, now).body, split(path, old).body];
   const hunks = diff(tagged(before), tagged(after));
   const added = new Set(hunks.flatMap(([, , start, count]) => after.slice(start, start + count).map(({ number }) => number)));
   const lines = [];
@@ -91,22 +116,20 @@ export function oldBody(now, old, diff, keepItems) {
     const hooks = arrived.filter((entry) => entry.holder !== undefined && !added.has(entry.holder)).map(({ line }) => line);
     lines.push(...(arrived[0]?.holder === undefined ? [...shipped, ...hooks] : [...hooks, ...shipped]));
   }
-  return [...lines, ...before.slice(from).map(({ line }) => line), ...(keepItems ? [ADDED, ...addedItems(now, old)] : [])].join('\n');
+  return [...lines, ...before.slice(from).map(({ line }) => line), ...(keepItems ? [ADDED, ...addedItems(path, now, old)] : [])].join('\n');
 }
 
-export const bodyOf = (text) => split(text).body.map(({ line }) => line).join('\n');
-export const withTests = (body, text) => `${body}\n${split(text).tests.join('\n')}\n`;
+export const bodyOf = (path, text) => split(path, text).body.map(({ line }) => line).join('\n');
+export const withTests = (path, body, text) => `${body}\n${split(path, text).tests.join('\n')}\n`;
 
-/** Whether the line `number` of a file, counted from 1, belongs to its tests. */
-function inTests(path, text, number) {
-  if (isTestFile(path)) return true;
-  const code = maskRust(text);
+/** Whether the line `number` of masked code, counted from 1, belongs to its tests. */
+function inTests(code, number) {
   return testRanges(code).some(([start, end]) => lineAt(code, start) <= number && number <= lineAt(code, end - 1));
 }
 
 /** The tests of a file: their full names, as cargo prints them, and their text. */
 export function testFunctions(path, text) {
-  const code = maskRust(text);
+  const code = maskRust(path, text);
   const file = path.replace(/^src-tauri\/src\//, '').replace(/\.rs$/, '').split('/');
   if (['mod', 'lib', 'main'].includes(file.at(-1))) file.pop();
   const modules = [...code.matchAll(/\bmod\s+(\w+)\s*\{/g)].map((match) => ({ name: match[1], start: match.index, end: closing(code, match.index + match[0].length - 1) }));
@@ -119,12 +142,12 @@ export function testFunctions(path, text) {
   }));
 }
 
-/** The names of the tests that differ between two texts of a file. Every one, when only what they share differs. */
-export function changedTests(path, now, old) {
+/** The names of the tests that differ between two texts of a file, `whole` when all of it is test code. Every one, when only what they share differs. */
+export function changedTests(path, now, old, whole) {
   const [after, before] = [testFunctions(path, now), testFunctions(path, old)];
   const changed = [...after].filter(([name, text]) => before.get(name) !== text).map(([name]) => name);
   if (changed.length) return changed;
-  const shared = (text) => (isTestFile(path) ? text : split(text).tests.join('\n'));
+  const shared = (text) => (whole ? text : split(path, text).tests.join('\n'));
   return shared(now) === shared(old) ? [] : [...after.keys()];
 }
 
@@ -136,17 +159,17 @@ export const buildErrors = (output) => [...output.matchAll(/^error(?:\[E\d+\])?:
 
 /**
  * The file without the functions and imports that its build errors point to, or null when an error lies
- * outside the tests and what the fix added. One test of a helper that a fix added would otherwise hide every other test of the file.
+ * outside the tests and what the fix added. `whole` says that the file is all tests. One test of a helper that a fix added would otherwise hide every other test of the file.
  */
-export function withoutBroken(path, text, errors) {
-  const code = maskRust(text);
+export function withoutBroken(path, text, errors, whole) {
+  const code = maskRust(path, text);
   const functions = [...code.matchAll(/(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?\bfn\s+\w+/g)].map((match) => ({ start: match.index, end: closing(code, code.indexOf('{', match.index + match[0].length)) }));
   const imports = [...code.matchAll(/\buse\s[^;]*;/g)].map((match) => ({ start: match.index, end: match.index + match[0].length }));
   const starts = text.split('\n').reduce((all, line) => [...all, all.at(-1) + line.length + 1], [0]);
   const added = text.split('\n').indexOf(ADDED);
   let kept = text;
   for (const { message, line } of errors) {
-    if (!inTests(path, text, line) && !(added >= 0 && line > added)) return null;
+    if (!whole && !inTests(code, line) && !(added >= 0 && line > added)) return null;
     const holds = ({ start, end }) => start < starts[line] && end > starts[line - 1];
     const item = imports.find(holds);
     const body = functions.find(holds);

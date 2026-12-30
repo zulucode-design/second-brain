@@ -1,0 +1,6 @@
+Options that do not say whether the load counts as an edit.
+--- src/lib/components/Editor.svelte
+<script>
+	editor.commands.setContent(html, { errorOnInvalidContent: true });
+	editor?.commands.setContent?.(html, options);
+</script>

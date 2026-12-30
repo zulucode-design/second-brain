@@ -3,10 +3,15 @@
 //   pnpm guard                      check HEAD and the working tree against the merge base with origin/main
 //   pnpm guard --base <ref>         compare with another commit
 //   pnpm guard --head <ref>         check that commit, without the working tree
+//   pnpm guard --staged             check what the next commit would hold, without the working tree
 //   pnpm guard --rules-from <ref>   use the rules of that commit instead, so a branch cannot weaken them
 //   pnpm guard --exceptions         list the guard-allow comments this change adds
 //   pnpm guard --guide [paths...]   print the known mistakes that matter for those files (default: the changed ones)
+//   pnpm guard --form <id>          print one known mistake: its rule and what blocks it
 //   --json                          print one JSON object, for scripts
+//
+// It stops honest mistakes that a script can see. It is no defence against an author who hides one on
+// purpose: the review and the list of exceptions have to catch that.
 //
 // Exit code: 0 when nothing is new, 1 when something is, 2 when the check could not run.
 import { spawnSync } from 'node:child_process';
@@ -15,7 +20,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 import { SAMPLES, loadRules, newExceptions, newHits, samples } from './guard/check.mjs';
-import { checkForms, guide } from './guard/forms.mjs';
+import { checkForms, describe, guide } from './guard/forms.mjs';
 import { commit, git, readTrees } from './guard/tree.mjs';
 
 function runRulesOf(ref, options) {
@@ -30,24 +35,40 @@ function runRulesOf(ref, options) {
       mkdirSync(dirname(join(folder, name)), { recursive: true });
       writeFileSync(join(folder, name), git(['show', `${ref}:${name}`]));
     }
-    const pass = [...['base', 'head'].flatMap((name) => (options[name] ? [`--${name}`, options[name]] : [])), ...(options.json ? ['--json'] : [])];
+    const pass = [...['base', 'head'].flatMap((name) => (options[name] ? [`--${name}`, options[name]] : [])), ...['staged', 'json'].flatMap((name) => (options[name] ? [`--${name}`] : []))];
     return spawnSync(process.execPath, [join(folder, 'scripts/guard.mjs'), ...pass], { stdio: 'inherit' }).status ?? 2;
   } finally {
     rmSync(folder, { recursive: true, force: true });
   }
 }
 
+const mergeBase = (heads) => git(['merge-base', 'origin/main', ...heads]).toString().trim();
+/** The commit that is being merged into HEAD, if any: what it brings is not this branch's own change. */
+const merging = () => {
+  try {
+    return [commit('MERGE_HEAD')];
+  } catch {
+    return [];
+  }
+};
+
 async function run() {
   const { values: options, positionals } = parseArgs({
     allowPositionals: true,
-    options: { base: { type: 'string' }, head: { type: 'string' }, 'rules-from': { type: 'string' }, exceptions: { type: 'boolean' }, guide: { type: 'boolean' }, json: { type: 'boolean' } },
+    options: { base: { type: 'string' }, head: { type: 'string' }, staged: { type: 'boolean' }, 'rules-from': { type: 'string' }, exceptions: { type: 'boolean' }, guide: { type: 'boolean' }, form: { type: 'string' }, json: { type: 'boolean' } },
   });
   if (options['rules-from']) return runRulesOf(options['rules-from'], options);
   if (positionals.length && !options.guide) throw new Error(`unexpected argument: ${positionals[0]}`);
-  const head = options.head && commit(options.head);
-  const base = options.base ? commit(options.base) : git(['merge-base', 'origin/main', head ?? 'HEAD']).toString().trim();
+  if (options.staged && options.head) throw new Error('--staged and --head name two different things to check');
+  // The commit hook gets the index of that commit from git, so the tree is the one the commit will hold.
+  const head = options.staged ? git(['write-tree']).toString().trim() : options.head && commit(options.head);
+  const base = options.base ? commit(options.base) : mergeBase(options.head ? [head] : ['HEAD', ...merging()]);
   const { files, base: before, changed } = readTrees(base, head);
 
+  if (options.form) {
+    console.log(describe(files, options.form));
+    return 0;
+  }
   if (options.guide) {
     const root = git(['rev-parse', '--show-toplevel']).toString().trim();
     const paths = positionals.map((path) => relative(root, path).replaceAll('\\', '/'));
@@ -81,7 +102,7 @@ async function run() {
   }
   if (forms.length) console.log(`\nThe list of known mistakes:\n${forms.map((problem) => `  ${problem}`).join('\n')}`);
   console.log(failed
-    ? '\nguard: failed. Where a hit is right as it stands, say so on the line above it: `// guard-allow <rule>: <reason>`. Reviewers see every one.'
+    ? '\nguard: failed. Where a hit is right as it stands, say so on the line above it: `// guard-allow <rule>: <reason>`. Reviewers see every one. A Rust file that only tests use must begin with `#![cfg(test)]`, and Clippy refuses a second one before its `mod` line.'
     : `guard: nothing new against ${base.slice(0, 9)} (${rules.length} rules, ${files.size} files)`);
   return failed ? 1 : 0;
 }

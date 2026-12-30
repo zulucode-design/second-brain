@@ -1,0 +1,6 @@
+# The version CI installs; tests/toolchain.test.mjs keeps the two equal. Only rustup reads this
+# file, so a machine with a distribution's own Rust downloads nothing.
+[toolchain]
+channel = "1.90.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

@@ -6,14 +6,17 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-const script = fileURLToPath(new URL('../scripts/verify.mjs', import.meta.url));
+const repo = fileURLToPath(new URL('..', import.meta.url));
+const windows = process.platform === 'win32';
+const FORMS = 'docs/agents/defects/forms.json';
+const [HERE, ELSEWHERE] = windows ? ['test@windows:', 'test:'] : ['test:', 'test@windows:'];
 const pass = (text = '') => `node -e "console.log('${text}')"`;
 
 /** A project whose steps are one-line commands, so verify runs for real and in a second or two. */
 function makeProject(t, { git: withGit = true, scripts = {} } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'second-brain-verify-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_') && name !== 'CI'));
+  const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_') && !['CI', 'NODE_TEST_CONTEXT'].includes(name)));
   const run = (command, args, env = {}) => spawnSync(command, args, { cwd: root, encoding: 'utf8', env: { ...environment, ...env } });
   const git = (...args) => {
     const result = run('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args]);
@@ -24,14 +27,25 @@ function makeProject(t, { git: withGit = true, scripts = {} } = {}) {
     writeFileSync(join(root, path), text);
   };
   put('package.json', JSON.stringify({ private: true, scripts: {
-    guard: pass(), check: pass(), test: pass('# pass 7\\n# fail 0\\n# skipped 1'),
-    'test:rust': pass('test result: ok. 5 passed; 0 failed; 2 ignored;\\ntest result: ok. 1 passed; 0 failed; 0 ignored;'),
+    guard: pass(), check: pass(), test: JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8')).scripts.test,
+    'test:rust': pass(['test a::it_is_kept ... ok', 'test a::it_panics - should panic ... ok', 'test a::it_waits ... ignored, needs a server', 'test a::twice ... ok', 'test b::twice ... ignored', 'test result: ok. 5 passed; 0 failed; 2 ignored;', 'test result: ok. 1 passed; 0 failed; 0 ignored;'].join('\\n')),
     'lint:rust': pass(), build: pass(), ...scripts,
   } }));
   // pnpm leaves these behind on its first run.
   put('.gitignore', 'node_modules\npnpm-lock.yaml\n');
   put('src/a.ts', 'one');
-  cpSync(script, join(root, 'scripts/verify.mjs'));
+  put('node_modules/a.txt', '');
+  put('tests/a.test.mjs', `import test, { describe } from 'node:test';
+test('it holds', () => {});
+test('it is skipped', { skip: process.platform }, () => {});
+test('it gives up', (t) => t.skip());
+test('it is planned', { todo: true }, () => {});
+for (const name of []) test('it is not registered', () => {});
+describe('a group', () => { for (const name of ['one']) test(\`\${name}: it ends\`, () => {}); });
+`);
+  const cite = (...by) => put(FORMS, JSON.stringify({ forms: [{ id: 'race/a', block: { by } }, { id: 'race/b', merged_into: 'race/a' }] }));
+  cite(HERE + 'it holds');
+  for (const name of ['verify.mjs', 'passed-tests.mjs']) cpSync(join(repo, 'scripts', name), join(root, 'scripts', name));
   const commit = () => { git('add', '-A'); git('commit', '-qm', 'x'); };
   if (withGit) { git('init', '-q'); commit(); }
   const records = () => {
@@ -41,7 +55,7 @@ function makeProject(t, { git: withGit = true, scripts = {} } = {}) {
       return [];
     }
   };
-  return { put, commit, records, verify: (args = [], env = {}) => run(process.execPath, ['scripts/verify.mjs', ...args], env) };
+  return { put, cite, commit, records, verify: (args = [], env = {}) => run(process.execPath, ['scripts/verify.mjs', ...args], env) };
 }
 
 test('a passing run is recorded for the code, and a commit of documents keeps it', (t) => {
@@ -52,7 +66,7 @@ test('a passing run is recorded for the code, and a commit of documents keeps it
   const [record] = records();
   assert.deepEqual(record.steps.map(({ name, exit }) => [name, exit]), [['guard', 0], ['check', 0], ['test', 0], ['test:rust', 0], ['lint:rust', 0], ['build', 0]]);
   assert.deepEqual([record.passed, record.dirty, record.platform], [true, false, process.platform]);
-  assert.deepEqual(record.steps[2].tests, { passed: 7, failed: 0, skipped: 1 });
+  assert.deepEqual(record.steps[2].tests, { passed: 2, failed: 0, skipped: 2 });
   assert.deepEqual(record.steps[3].tests, { passed: 6, failed: 0, skipped: 2 });
   assert.equal(verify(['--has']).status, 0);
 
@@ -95,4 +109,40 @@ test('without git history only CI may leave the guard out, and it says so', (t) 
   assert.match(ci.stdout, /verify: build/);
   assert.equal(verify().status, 2);
   assert.equal(verify(['--hass']).status, 2);
+});
+
+test('every test the list rests on must pass in the run, and on the system it names', (t) => {
+  const { cite, commit, records, verify } = makeProject(t);
+  const good = ['it holds', 'one: it ends', 'it_is_kept', 'it_panics'].map((name) => HERE + name);
+  cite(...good, `${ELSEWHERE}it is not here`, 'gate:review');
+  commit();
+  assert.equal(verify().status, 0);
+  assert.equal(verify(['--has']).status, 0);
+  // The code is the same, so the record stays, and a later list is held against it.
+  const bad = ['it is skipped', 'it gives up', 'it is planned', 'it is not registered', 'it ends', 'a group', 'it_waits', 'twice'];
+  for (const name of bad) {
+    cite(...good, HERE + name);
+    commit();
+    const has = verify(['--has']);
+    assert.equal(has.status, 1, name);
+    assert.ok(has.stdout.includes(`race/a: ${HERE}${name}\n`), has.stdout);
+  }
+  cite(...bad.map((name) => HERE + name));
+  const run = verify();
+  assert.equal(run.status, 1);
+  for (const name of bad) assert.ok(run.stdout.includes(`race/a: ${HERE}${name}\n`), name);
+  assert.equal(records()[0].passed, true, 'the code did pass, so a corrected list needs no new run');
+  assert.equal(verify(['--tests']).status, 1);
+  cite(...good);
+  const tests = verify(['--tests']);
+  assert.equal(tests.status, 0, tests.stdout + tests.stderr);
+  assert.doesNotMatch(tests.stdout, /verify: (?:guard|build|recorded)/);
+});
+
+test('a run whose tests cannot be read proves nothing', (t) => {
+  for (const scripts of [{ test: 'node --test tests/a.test.mjs' }, { 'test:rust': pass('ok') }]) {
+    const { records, verify } = makeProject(t, { scripts });
+    assert.equal(verify().status, 2);
+    assert.deepEqual(records(), []);
+  }
 });

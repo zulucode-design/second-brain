@@ -1,0 +1,6 @@
+A test that hands a script to a child, or names a wait, does not wait itself.
+--- tests/a.test.mjs
+test('a peer that is slow', () => {
+  const child = "setTimeout(done, 500)";
+  run(process.execPath, ['-e', `await sleep(5000); setTimeout(${name}, 500);`]);
+});

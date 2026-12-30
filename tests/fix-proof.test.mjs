@@ -260,6 +260,23 @@ test('a Rust fix is taken out from under the tests in its own file', (t) => {
   assert.match(report.commits[7].reason, /this function takes 2 arguments but 3/);
 });
 
+test('a Rust file that is all tests stays, whether it or, in older commits, its parent says so', (t) => {
+  const { commit, prove } = makeRepo(t);
+  const wrong = 'pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n';
+  const checks = (body) => `use super::*;\n\n#[test]\nfn adds() {\n    ${body}\n}\n`;
+  const files = (shipped, parent, name, text) => ({ 'src-tauri/src/sums.rs': `${shipped}\n${parent}mod ${name};\n`, [`src-tauri/src/sums/${name}.rs`]: text });
+  commit('feat: crate', { 'src-tauri/Cargo.toml': CARGO, 'src-tauri/Cargo.lock': LOCK, 'src-tauri/src/lib.rs': 'pub mod sums;\n', ...files(wrong, '#[cfg(test)]\n', 'live', checks('assert_eq!(add(0, 0), 0);')) });
+  commit('fix: older layout', files(wrong.replace('a - b', 'a + b'), '#[cfg(test)]\n', 'live', checks('assert_eq!(add(1, 2), 3);')));
+  // The name tells nothing: this one ships, so a fix of it needs a test.
+  const latest = (value) => files(wrong, '#[cfg(test)]\nmod live;\npub ', 'latest', `pub const ONE: i32 = ${value};\n`);
+  commit('feat: latest', latest(2));
+  commit('fix: shipped', latest(1));
+  commit('fix: newer layout', files(wrong.replace('a - b', 'a + b'), '#[cfg(test)]\nmod live;\npub mod latest;\n', 'own', `//! Tests.\n#![cfg(test)]\n${checks('assert_eq!(add(2, 2), 4);')}`));
+  const { report, verdicts } = prove();
+  assert.deepEqual(verdicts, ['proven', 'none', 'proven'], JSON.stringify(report.commits, null, 1));
+  assert.deepEqual([0, 2].map((index) => report.commits[index].test), ['sums::live::adds', 'sums::own::adds']);
+});
+
 test('what this machine cannot build is reported apart from what is unproven', (t) => {
   const { commit, prove } = makeRepo(t);
   const missing = { 'src-tauri/Cargo.toml': `${CARGO}\n[dependencies]\nno-such-crate-anywhere = "1"\n` };

@@ -1,6 +1,10 @@
 // The list of known mistakes: the check that nothing in it is lost, and the guide made from it.
+import { bannedPaths } from './source.mjs';
+
 export const FORMS = 'docs/agents/defects/forms.json';
 export const CHECKLIST = 'docs/agents/defect-checklist.md';
+// What stops a mistake outside this script: a record of verify, a reviewer, the push hook, the proof that a fix has a test.
+const GATES = new Set(['evidence', 'review', 'push', 'fix-proof']);
 const words = (text) => text.split(/\s+/).filter(Boolean).length;
 
 /** The rules of this tree and the forms each one claims to block. A rule that only warns blocks nothing. */
@@ -10,6 +14,12 @@ function claims(files) {
     if (!rule || /^\s*warning: true/m.test(text)) return [];
     return [[rule, [...(text.match(/^\s*forms: \[([^\]]*)\]/m)?.[1] ?? '').matchAll(/'([^']+)'/g)].map((match) => match[1])]];
   }));
+}
+
+/** Whether the form, or the one it was merged into at the end, still stands in the guide. */
+function stands(form, byId) {
+  for (let steps = byId.size; steps && form?.merged_into !== undefined; steps -= 1) form = byId.get(form.merged_into);
+  return form !== undefined && form.merged_into === undefined;
 }
 
 /** What is wrong with the list, as sentences. */
@@ -29,23 +39,24 @@ export function checkForms(files, base) {
     else for (const count of ['count', 'p1']) if (form[count] < old[count]) problems.push(`${old.id}: ${count} fell from ${old[count]} to ${form[count]}`);
   }
 
-  const text = (test) => [...files].filter(([path]) => test.test(path)).map(([, content]) => content).join('\n');
-  const [workflows, clippy] = [text(/^\.github\/workflows\//), text(/(?:^|\/)\.?clippy\.toml$/)];
-  const tests = new Set([
-    ...[...text(/^tests\/.*\.mjs$/).matchAll(/\btest\(\s*(['"`])((?:\\.|(?!\1).)+)\1/g)]
-      // `${platform}: it holds` runs once per platform, so its fixed part is the name to cite.
-      .flatMap((match) => match[2].replace(/\\(.)/g, '$1').split(/\$\{[^}]*\}/).map((part) => part.replace(/^[:\s]+/, ''))),
-    ...[...text(/^src-tauri\/src\/.*\.rs$/).matchAll(/#\[(?:tokio::)?test\b[^\]]*\]\s*(?:#\[(?!ignore)[^\n]*\]\s*)*(?:async )?fn (\w+)/g)].map((match) => match[1]),
-  ]);
+  const workflows = [...files].filter(([path]) => path.startsWith('.github/workflows/')).map(([, text]) => text).join('\n');
+  const bans = new Set(bannedPaths(files));
+  const tests = [...files].filter(([path]) => /^tests\/.*\.test\.mjs$|\.rs$/.test(path)).map(([, text]) => text.replace(/\\(['"`])/g, '$1'));
+  // Whether it runs and passes shows only when it runs: scripts/verify.mjs checks that. The part before the
+  // last colon may come from a variable, as in `${system}: it holds`.
+  const test = (name) => tests.some((text) => text.includes(name.split(': ').at(-1)));
   const claimed = claims(files);
   for (const [rule, ids] of claimed) {
     for (const id of ids) if (!byId.get(id)?.block?.by?.includes(`guard:${rule}`)) problems.push(`${id}: the rule ${rule} says it blocks this form, and the list does not name guard:${rule}`);
   }
   const exists = {
     guard: (name, id) => claimed.get(name)?.includes(id),
-    test: (name) => tests.has(name),
+    test,
+    'test@windows': test,
     ci: (name) => new RegExp(`^  ${name}:`, 'm').test(workflows),
-    clippy: (name) => clippy.includes(`"${name}"`),
+    clippy: (name) => bans.has(name),
+    gate: (name) => GATES.has(name),
+    issue: (name) => /^#\d+$/.test(name),
   };
   for (const form of forms) {
     const complain = (what) => problems.push(`${form.id}: ${what}`);
@@ -56,15 +67,16 @@ export function checkForms(files, base) {
     } catch {
       complain('signs is not a regular expression');
     }
-    if (form.merged_into) {
-      if (!byId.has(form.merged_into)) complain(`merged into ${form.merged_into}, which does not exist`);
+    if (form.merged_into !== undefined) {
+      if (!stands(form, byId)) complain(`merged into ${form.merged_into}, which leads to no form that still stands, so its rule would be lost`);
       continue;
     }
+    if (!form.rule || !form.globs?.length) complain('it needs a rule and the files it is for, or no guide shows it');
     const { state, by = [], left } = form.block ?? {};
     if (!['full', 'part', 'none'].includes(state)) complain('block.state must be full, part or none');
     for (const entry of by) {
       const [kind, name] = [entry.slice(0, entry.indexOf(':')), entry.slice(entry.indexOf(':') + 1)];
-      if (kind === 'issue' ? !/^#\d+$/.test(name) : kind !== 'gate' && !exists[kind]?.(name, form.id)) complain(`"${entry}" ${kind === 'guard' && claimed.has(name) ? 'does not list this form' : 'does not exist'}`);
+      if (!exists[kind]?.(name, form.id)) complain(`"${entry}" ${kind === 'guard' && claimed.has(name) ? 'does not list this form' : 'does not exist'}`);
     }
     if (state === 'none' && !(left && by.some((entry) => entry.startsWith('gate:')))) complain('nothing blocks it, so it must say what is left and name a gate');
     if (state !== 'none' && !by.some((entry) => !entry.startsWith('gate:'))) complain('names no block');
@@ -77,7 +89,18 @@ export function checkForms(files, base) {
 
 const glob = (pattern) => new RegExp(`^${pattern.split(/(\*\*\/|\*\*|\*)/).map((part) => ({ '**/': '(?:.*/)?', '**': '.*', '*': '[^/]*' })[part] ?? part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('')}$`);
 
-/** The forms that matter for some paths, P1 first, in at most `limit` words. */
+const ruleOf = ({ id, title, rule, helper }) => `${title} (${id}). ${rule}${helper ? ` See ${helper}.` : ''}`;
+
+/** One form: its rule, what blocks it and what still gets through. */
+export function describe(files, id) {
+  const form = JSON.parse(files.get(FORMS)).forms.find((entry) => entry.id === id);
+  if (!form) throw new Error(`no form is called ${id}`);
+  const { state, by = [], left } = form.block ?? {};
+  if (form.merged_into !== undefined) return `${ruleOf(form)}\nIt is part of ${form.merged_into}.`;
+  return `${ruleOf(form)}\n${{ full: 'Blocked by', part: 'Blocked in part by', none: 'Not blocked; see' }[state]} ${by.join(', ')}.${left ? ` ${left}` : ''}`;
+}
+
+/** The forms that matter for some paths, worst first: with their rules up to `limit` words, then the rest by name. */
 export function guide(files, paths, limit = 900) {
   const wanted = paths.flatMap((path) => {
     const folder = `${path.replace(/\/$/, '')}/`;
@@ -87,18 +110,19 @@ export function guide(files, paths, limit = 900) {
   // Signs are looked for in a file that exists. A new file gets every form its path calls for.
   const matches = ({ globs = [], signs }) => wanted.some((path) => globs.some((pattern) => glob(pattern).test(path))
     && (!signs || !files.has(path) || new RegExp(signs).test(files.get(path))));
-  const forms = JSON.parse(files.get(FORMS)).forms.filter((form) => !form.merged_into && matches(form)).sort((a, b) => b.p1 - a.p1 || b.count - a.count);
+  const forms = JSON.parse(files.get(FORMS)).forms.filter((form) => form.merged_into === undefined && matches(form)).sort((a, b) => b.p1 - a.p1 || b.count - a.count);
   const lines = [`Past mistakes that fit these files, worst first (${forms.length}). Rules for all code: ${CHECKLIST}.`];
-  let left = limit - words(lines[0]) - 25;
-  const skipped = [];
-  for (const { id, title, rule, helper, block } of forms) {
-    const line = block.state === 'full' ? `- ${title} (${id}): a check blocks it.` : `- ${title} (${id}). ${rule}${helper ? ` See ${helper}.` : ''}`;
-    if (words(line) > left) skipped.push(id);
-    else {
-      lines.push(line);
-      left -= words(line);
-    }
+  let left = limit - words(lines[0]);
+  let shown = 0;
+  for (const form of forms) {
+    const line = form.block.state === 'full' ? `- ${form.title} (${form.id}): a check blocks it.` : `- ${ruleOf(form)}`;
+    left -= words(line);
+    if (left < 0) break;
+    lines.push(line);
+    shown += 1;
   }
-  if (skipped.length) lines.push(`${skipped.length} more fit, among them ${skipped.slice(0, 8).join(', ')}. Read them in ${FORMS}.`);
+  if (shown < forms.length) {
+    lines.push('These fit too. `pnpm guard --form <id>` prints the rule of one:', ...forms.slice(shown).map(({ id, title }) => `- ${id}: ${title}`));
+  }
   return lines.join('\n');
 }

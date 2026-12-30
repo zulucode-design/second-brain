@@ -4,18 +4,23 @@ const SYSTEMS = ['linux', 'windows', 'macos'];
 const windowsOf = (source) => JSON.parse(source ?? '{}').app?.windows;
 
 export default {
-  reads: /^src-tauri\/(?:src\/.*\.rs|capabilities\/.*|tauri[^/]*\.json)$/,
+  reads: /\.rs$|^src-tauri\/(?:capabilities\/.*|tauri[^/]*\.json)$/,
   forms: ['platform/window-not-declared-everywhere', 'lifecycle/window-shown-before-ready'],
   say: 'Declare the window in tauri.<system>.conf.json for every system, start it with "visible": false, and give it a capability file that lets it hide or close.',
-  scan(files) {
+  scan(files, before) {
     const base = 'src-tauri/tauri.conf.json';
-    if (!files.has(base)) return [];
+    if (!files.has(base)) {
+      if (before?.has(base)) throw new Error(`${base} is gone, so the windows cannot be checked`);
+      return [];
+    }
     const labels = new Set((windowsOf(files.get(base)) ?? []).map(({ label = 'main' }) => label));
     for (const system of SYSTEMS) for (const { label = 'main' } of windowsOf(files.get(`src-tauri/tauri.${system}.conf.json`)) ?? []) labels.add(label);
-    for (const { text, code } of rustFiles(files)) {
-      for (const match of text.matchAll(/get_webview_window\(\s*"([\w-]+)"|\b\w*(?:WINDOW|CAPTURE)_LABEL\s*:\s*&str\s*=\s*"([\w-]+)"/g)) {
-        if (code[match.index].trim()) labels.add(match[1] ?? match[2]);
-      }
+    const matches = (pattern) => rustFiles(files).flatMap(({ text, code }) => [...text.matchAll(pattern)].filter(({ index }) => code[index].trim()));
+    const constants = matches(/\bconst\s+(\w+)\s*:\s*&(?:'static\s+)?str\s*=\s*"([\w-]+)"/g);
+    // A label held in a variable is not seen.
+    for (const [, label, constant] of matches(/\b(?:get_webview_window\(|WebviewWindowBuilder(?:::<[^>]*>)?::new\([^,;]*,)\s*(?:"([\w-]+)"|(?:\w+::)*([A-Z]\w*))/g)) {
+      if (label) labels.add(label);
+      for (const [, name, value] of constants) if (name === constant) labels.add(value);
     }
     const capabilities = [...files].filter(([path]) => /^src-tauri\/capabilities\/[^/]+\.json$/.test(path)).map(([, text]) => JSON.parse(text));
     const hits = [];

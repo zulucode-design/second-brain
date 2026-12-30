@@ -1,0 +1,5 @@
+Fault class of 1273. Text with quotes, brackets and comment marks before the mistake does not hide it.
+--- scripts/teardown.mjs
+const link = 'https://example.com'; const glob = 'src/**/*.ts'; const odd = /[/'"]/;
+console.log(`stopping ${names.join("', '")} /*`);
+failure ??= await step();
