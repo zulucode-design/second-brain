@@ -4,7 +4,7 @@ const CONFINES = /^(?:ensure_\w*(?:path|dir|entry|destination|note|notebook|cont
 const PATH_PARAMETER = /^(?!\w+_ids?\b)(\w*(?:path|dir|folder|file|parent|relative|notebook|source|destination)\w*)\s*:\s*(?:Option<|Vec<)?\s*(?:String|PathBuf)\b/;
 
 export default {
-  reads: /^src-tauri\/src\/.*\.rs$/,
+  reads: /\.rs$/,
   forms: ['security/path-not-confined'],
   say: 'Pass the path through a helper that proves it stays in the vault before you use it, such as ensure_note_path or safe_relative_path in vault/operations.rs.',
   scan(files) {

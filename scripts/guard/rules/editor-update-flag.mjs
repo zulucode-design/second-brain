@@ -1,9 +1,9 @@
-import { closing, lineAt, mask, splitArguments, squeeze } from '../source.mjs';
+import { closing, isScript, lineAt, mask, splitArguments, squeeze } from '../source.mjs';
 
 export default {
   forms: ['library-assumption/api-default-unread', 'race/own-change-seen-as-foreign', 'two-decoders/second-way-into-the-editor'],
   say: 'Use loadContent() from src/lib/utils/editor-updates.ts, or say whether it counts as an edit: `setContent(html, { emitUpdate: false })`, `setEditable(value, false)`. The default reports an edit nobody made.',
-  scan: (files) => [...files].filter(([path]) => /^src\/.*\.(ts|svelte)$/.test(path)).flatMap(([path, text]) => {
+  scan: (files) => [...files].filter(([path]) => path.startsWith('src/') && isScript(path)).flatMap(([path, text]) => {
     const code = mask(path, text);
     return [...code.matchAll(/\.(setContent|setEditable)\(/g)].flatMap((match) => {
       const end = closing(code, match.index + match[0].length - 1);

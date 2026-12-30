@@ -1,24 +1,27 @@
 import { readFileSync } from 'node:fs';
-import { STATE, lockPairs, stateLocks } from '../locks.mjs';
+import { STATE, lockPairs, stateFields, stateLocks } from '../locks.mjs';
 import { lineAt } from '../source.mjs';
 
 export const ORDER = 'scripts/guard/lock-order.json';
 
 export default {
-  reads: /^src-tauri\/src\/.*\.rs$|^scripts\/guard\/lock-order\.json$/,
+  reads: /\.rs$|^scripts\/guard\/lock-order\.json$/,
   forms: ['deadlock/lock-order'],
   say: `Copy the value or the Arc out, release the first lock, then take the next one and check again, as similar_notes.rs::open_index does. If both must be held, take them in the order of ${ORDER}.`,
-  scan(files) {
+  scan(files, base) {
     const locks = stateLocks(files.get(STATE));
-    if (!locks.length) return [];
+    if (!locks.length) {
+      if (stateLocks(base?.get(STATE)).length) throw new Error(`no lock of AppState was found in ${STATE}. If it moved, tell scripts/guard/locks.mjs`);
+      return [];
+    }
     // A tree from before the list existed is judged by the one beside this rule.
     const { order } = JSON.parse(files.get(ORDER) ?? readFileSync(new URL('../lock-order.json', import.meta.url), 'utf8'));
-    const hits = locks.filter((lock) => !order.includes(lock)).map((lock) => ({
-      path: STATE,
-      line: files.get(STATE).split('\n').findIndex((line) => new RegExp(`\\b${lock}\\s*:`).test(line)) + 1,
-      key: `unlisted ${lock}`,
-      text: `AppState.${lock} has no place in ${ORDER}`,
-    }));
+    const fields = stateFields(files.get(STATE));
+    const hits = [
+      ...locks.filter((lock) => !order.includes(lock)).map((lock) => [lock, `AppState.${lock} has no place in ${ORDER}`]),
+      // A lock behind another type name would drop out of every check below.
+      ...fields.filter(({ name, lock }) => !lock && order.includes(name)).map(({ name }) => name).map((lock) => [lock, `AppState.${lock} is in ${ORDER}, and its type does not show a Mutex or an RwLock`]),
+    ].map(([lock, text]) => ({ path: STATE, line: fields.find(({ name }) => name === lock).line, key: text, text }));
     const { pairs, unresolved } = lockPairs(files, locks);
     const seen = new Set();
     for (const { held, taken, name, file, at, via } of pairs) {

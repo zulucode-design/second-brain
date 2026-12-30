@@ -6,7 +6,7 @@ const BANNED = /#!?\[(?:cfg_attr\([^\]]*?)?\b(?:allow|expect)\([^\]]*\bclippy::(
 const order = (files) => JSON.parse(files.get(ORDER) ?? '{"order":[]}').order;
 
 export default {
-  reads: /^src-tauri\/src\/.*\.rs$|clippy\.toml$|^scripts\/guard\/|^tests\/fixtures\/guard\//,
+  reads: /\.rs$|clippy\.toml$|^scripts\/guard\/|^tests\/fixtures\/guard\//,
   forms: ['bypassed-guard/safety-guard-fails-open', 'weak-test/check-script-never-proven'],
   say: 'Keep the check and fix what it found. If a check really has to go, say why in scripts/guard.mjs: `// guard-allow weakened-guard: <the name shown>: <reason>`.',
   scan(files, base) {

@@ -2,7 +2,7 @@
 // It follows named callees, helpers that return a guard and mutexes passed by reference. It works out
 // how long a guard lives from Rust's rules for `let`, temporaries, `match` and `if let`.
 
-import { callFinder, closing, maskRust, rustFiles, rustFunctions } from './source.mjs';
+import { callFinder, closing, lineAt, maskRust, rustFiles, rustFunctions } from './source.mjs';
 
 export const STATE = 'src-tauri/src/state.rs';
 const LOCK_CALLS = 'lock|try_lock|blocking_lock|read|write|try_read|try_write';
@@ -13,14 +13,16 @@ const CONSUMES_RESULT = /^\.\s*(and_then|map|map_or|map_or_else|is_ok_and|is_som
 const ENDS_GUARD = /=>|[()[\]{};,]|\bdrop\s*\(\s*(\w+)\s*\)|(?<![.\w])(\w+)(?=\s*\.\s*(?:and_then|map|map_or|map_or_else|is_none_or|is_some_and|is_ok_and)\s*\()/g;
 const GUARD_TYPE = /\b\w*Guard\b|\b\w*Lease\b/;
 
-/** The names of AppState's locks. */
-export function stateLocks(text = '') {
-  const source = maskRust(text);
+/** AppState's fields: the name, the line, and whether the type shows a lock. */
+export function stateFields(text = '') {
+  const source = maskRust(STATE, text);
   const start = source.search(/\bstruct AppState\s*\{/);
   if (start < 0) return [];
   const body = source.slice(start, closing(source, source.indexOf('{', start)));
-  return [...body.matchAll(/^\s*(?:pub(?:\([^)]*\))? )?(\w+)\s*:\s*[^\n]*\b(?:Mutex|RwLock)</gm)].map((match) => match[1]);
+  return [...body.matchAll(/^[ \t]*(?:pub(?:\([^)]*\))? )?(\w+)\s*:([^]*?)(?:,[ \t]*$|\n\})/gm)]
+    .map((match) => ({ name: match[1], line: lineAt(source, start + match.index), lock: /\b(?:Mutex|RwLock)</.test(match[2]) }));
 }
+export const stateLocks = (text) => stateFields(text).filter(({ lock }) => lock).map(({ name }) => name);
 
 /** Every place one lock is taken while another is held: { held, taken, name, file, at, via }. */
 export function lockPairs(files, locks) {

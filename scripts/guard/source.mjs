@@ -3,104 +3,184 @@
 
 const blank = (text) => text.split('\n').map((line) => ' '.repeat(line.length)).join('\n');
 
-const RUST_SKIP = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?:\b(?:br|b|r))?(#*)"|'(?:\\u\{[^}]*\}|\\?[^\n])'/g;
+const PAIRS = { ')': '(', ']': '[', '}': '{' };
 
-/** Rust source with comments, strings and character literals blanked. */
-export function maskRust(text) {
+/** What a mask is made with: a place in the text, and an error for text that no reader of it could follow. */
+function reader(path, text) {
   let out = '';
-  let from = 0;
-  RUST_SKIP.lastIndex = 0;
-  for (let match; (match = RUST_SKIP.exec(text)); ) {
-    let end = RUST_SKIP.lastIndex;
-    if (/^[br#]*"$/.test(match[0])) {
-      if (match[0].includes('r')) {
-        const close = `"${match[1]}`;
-        const found = text.indexOf(close, end);
-        end = found < 0 ? text.length : found + close.length;
-      } else {
-        while (end < text.length && text[end] !== '"') end += text[end] === '\\' ? 2 : 1;
-        end += 1;
-      }
-    }
-    out += text.slice(from, match.index) + blank(text.slice(match.index, end));
-    from = end;
-    RUST_SKIP.lastIndex = end;
-  }
-  return out + text.slice(from);
+  const self = {
+    at: 0,
+    keep: (end) => { out += text.slice(self.at, end); self.at = end; },
+    hide: (end) => { out += blank(text.slice(self.at, end)); self.at = end; },
+    match: (pattern) => { pattern.lastIndex = self.at; return pattern.exec(text)?.[0]; },
+    // To go on after a wrong turn would hide code from every rule, so the guard stops instead.
+    fail: (what, at = self.at) => { throw new Error(`${path}:${text.slice(0, at).split('\n').length} cannot be read: ${what}`); },
+    done: () => out,
+  };
+  return self;
 }
 
-// A slash after one of these starts a regular expression, and after anything else it divides.
-const BEFORE_REGEX = /(?:^|[(,=:[!&|?{}<>;*%~^]|(?<!\+)\+|(?<!-)-|\b(?:return|typeof|case|in|of|delete|void|throw|new|else|do|await|yield))$/;
+const RUST_RAW = /\b(?:br|cr|r)(#*)"/y;
+const RUST_STRING = /(?:\b[bc])?"(?:\\[^]|[^"\\])*"/y;
+const RUST_CHAR = /(?:\bb)?'(?:\\u\{[^}]*\}|\\x..|\\.|[\ud800-\udbff][\udc00-\udfff]|[^\\'\n])'/y;
+const LIFETIME = /'(?:r#)?[\p{L}_]\w*(?!')/uy;
+const WORD = /[\w$\u0080-\uffff]+/y;
+
+/** Rust source with comments, strings and character literals blanked. */
+export function maskRust(path, text) {
+  const read = reader(path, text);
+  const open = [];
+  while (read.at < text.length) {
+    const char = text[read.at];
+    let found;
+    if (text.startsWith('//', read.at)) read.hide(read.at + read.match(/[^\n]*/y).length);
+    else if (text.startsWith('/*', read.at)) {
+      let depth = 0;
+      let end = read.at;
+      do {
+        const mark = text.slice(end).match(/\/\*|\*\//);
+        if (!mark) read.fail('a comment does not end');
+        depth += mark[0] === '/*' ? 1 : -1;
+        end += mark.index + 2;
+      } while (depth);
+      read.hide(end);
+    } else if ((found = read.match(RUST_RAW))) {
+      const end = text.indexOf(`"${found.replace(/[^#]/g, '')}`, read.at + found.length);
+      if (end < 0) read.fail('a string does not end');
+      read.hide(end + found.replace(/[^#]/g, '').length + 1);
+    } else if ((found = read.match(RUST_STRING) ?? read.match(RUST_CHAR))) read.hide(read.at + found.length);
+    else if (char === '"') read.fail('a string does not end');
+    else if ((found = read.match(LIFETIME) ?? read.match(WORD))) read.keep(read.at + found.length);
+    else if (char === "'") read.fail('a quote starts neither a character nor a lifetime');
+    else {
+      if ('([{'.includes(char)) open.push(read.at);
+      else if (PAIRS[char] && text[open.pop()] !== PAIRS[char]) read.fail(`${char} closes nothing`);
+      read.keep(read.at + 1);
+    }
+  }
+  if (open.length) read.fail(`${text[open.at(-1)]} is never closed`, open.at(-1));
+  return read.done();
+}
+
+// After one of these words comes a value, so a slash starts a regular expression and a brace an object.
+const BEFORE_VALUE = new Set(['return', 'typeof', 'case', 'in', 'of', 'delete', 'void', 'throw', 'new', 'await', 'yield', 'instanceof', 'default']);
+const BEFORE_STATEMENT = new Set(['else', 'do']);
+const HAS_CONDITION = new Set(['if', 'while', 'for', 'with']);
 const REGEX = /\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\//y;
-const QUOTED = /'(?:\\[^]|[^'\\\n])*'?|"(?:\\[^]|[^"\\\n])*"?/y;
-const SCRIPT_COMMENT = /\/\/[^\n]*|\/\*[^]*?(?:\*\/|$)/y;
-const MARKUP = /<!--[^]*?-->|<style\b[^]*?<\/style>|<script\b[^>]*>|\{(?:[#/:@]\w*)?/g;
+const QUOTED = /'(?:\\[^]|[^'\\\n])*'|"(?:\\[^]|[^"\\\n])*"/y;
+const NUMBER = /\d[\w.]*/y;
+const MARKUP = /<!--[^]*?(?:-->|$(?![^]))|<style\b[^]*?(?:<\/style>|$(?![^]))|<script\b[^>]*>|\{(?:[#:@]\w+(?:\s+if\b)?|\/(?:if|each|await|key|snippet)(?=\s*\}))?/g;
 
 /**
  * JavaScript, TypeScript or Svelte with comments, the inside of strings, templates and regular
  * expressions, and Svelte's markup blanked. Quotes stay, so a text still counts as an argument.
  */
 export function maskScript(path, text) {
-  let at = text.startsWith('#!') ? text.indexOf('\n') : 0;
-  let out = ' '.repeat(at);
-  const keep = (end) => { out += text.slice(at, end); at = end; };
-  const hide = (end) => { out += blank(text.slice(at, end)); at = end; };
-  const match = (pattern) => { pattern.lastIndex = at; return pattern.exec(text)?.[0].length ?? 0; };
+  const read = reader(path, text);
+  const { keep, hide, match, fail } = read;
 
   const template = () => {
-    keep(at + 1);
-    let end = at;
-    while (end < text.length && text[end] !== '`') {
+    const start = read.at;
+    keep(start + 1);
+    for (let end = start + 1; ; ) {
+      if (end >= text.length) fail('a template does not end', start);
+      if (text[end] === '`') {
+        hide(end);
+        return keep(end + 1);
+      }
       if (text.startsWith('${', end)) {
         hide(end);
         keep(end + 2);
-        code();
-        keep(at + 1);
-        end = at;
+        code('}');
+        keep(read.at + 1);
+        end = read.at;
       } else end += text[end] === '\\' ? 2 : 1;
-    }
-    hide(end);
-    keep(at + 1);
-  };
-  /** Reads code up to the brace that closes the one before it, or to the end of its script. */
-  const code = () => {
-    let depth = 0;
-    // The end of the last code before a slash, which tells what the slash is.
-    let before = at;
-    for (let length; at < text.length && !text.startsWith('</script', at); ) {
-      const char = text[at];
-      if (/\s/.test(char)) { keep(at + 1); continue; }
-      if (char === '/' && (length = match(SCRIPT_COMMENT))) { hide(at + length); continue; }
-      if (char === '}' && (depth -= 1) < 0) return;
-      if (char === '{') depth += 1;
-      const inside = /['"]/.test(char) ? match(QUOTED) : char === '/' && BEFORE_REGEX.test(text.slice(Math.max(0, before - 12), before)) ? match(REGEX) : 0;
-      if (char === '`') template();
-      else if (inside > 1) {
-        keep(at + 1);
-        hide(at + inside - 2);
-        keep(at + 1);
-      } else keep(at + 1);
-      before = at;
     }
   };
 
+  /** Reads code up to `end`: the brace that closes the one before it, a closing tag, or the end of the file. */
+  const code = (end) => {
+    const start = read.at;
+    const open = [];
+    let word = '';
+    // Whether a value has just ended, so that a slash divides it, and the mark before a brace.
+    let value = false;
+    let mark = '';
+    while (read.at < text.length) {
+      const { at } = read;
+      const char = text[at];
+      let found;
+      if (/\s/.test(char)) { keep(at + 1); continue; }
+      if ((found = match(/\/\/[^\n]*|\/\*[^]*?\*\//y))) { hide(at + found.length); continue; }
+      if (text.startsWith('/*', at)) fail('a comment does not end');
+      if (end && !open.length && text.startsWith(end, at)) return;
+      if (end === '</script' && text.startsWith(end, at)) break;
+      const member = mark === '.' && !value;
+      const last = word;
+      word = '';
+      if (char === "'" || char === '"' || (char === '/' && !value)) {
+        found = match(char === '/' ? REGEX : QUOTED) ?? fail(`${char === '/' ? 'a regular expression' : 'a string'} does not end on its line`);
+        keep(at + 1);
+        hide(at + found.length - 1);
+        keep(at + found.length);
+        value = true;
+      } else if (char === '`') {
+        template();
+        value = true;
+      } else if ((found = match(NUMBER))) {
+        keep(at + found.length);
+        value = true;
+      } else if ((found = match(WORD))) {
+        keep(at + found.length);
+        word = member ? '' : found;
+        value = !BEFORE_VALUE.has(word) && !BEFORE_STATEMENT.has(word);
+        // `for await (` has a condition as `for (` has.
+        if (last === 'for' && word === 'await') word = 'for';
+      } else {
+        if (char === '(' || char === '[') open.push({ at, char, value: !HAS_CONDITION.has(last) });
+        else if (char === '{') {
+          // An object stands where a value is due. Any other brace opens a block.
+          const object = !value && (BEFORE_VALUE.has(last) || (mark === ':' ? open.at(-1)?.object : /^[(,=[!&|?+\-*%~^<]$/.test(mark)));
+          open.push({ at, char, object, value: object });
+        }
+        if (PAIRS[char]) {
+          const opened = open.pop();
+          if (opened?.char !== PAIRS[char]) fail(`${char} closes nothing`);
+          value = Boolean(opened.value);
+        } else if ((found = match(/\+\+|--|=>/y))) {
+          // After a value `++` belongs to it, and before one it changes nothing.
+          if (found === '=>') value = false;
+          mark = found;
+          keep(at + 2);
+          continue;
+        } else if (!(char === '!' && value && text[at + 1] !== '=')) value = false;
+        keep(at + 1);
+      }
+      mark = char;
+    }
+    if (open.length) fail(`${open.at(-1).char} is never closed`, open.at(-1).at);
+    if (end && !text.startsWith(end, read.at)) fail('the code does not end', start);
+  };
+
   if (!path.endsWith('.svelte')) {
-    // A brace too many ends one round, and the rest is still code.
-    while (at < text.length) { code(); keep(at + 1); }
-    return out;
+    if (text.startsWith('#!')) hide(match(/[^\n]*/y).length);
+    code();
+    return read.done();
   }
-  for (let found; (MARKUP.lastIndex = at, found = MARKUP.exec(text)); ) {
+  for (let found; (MARKUP.lastIndex = read.at, found = MARKUP.exec(text)); ) {
     const [mark] = found;
     hide(found.index);
-    if (mark[0] === '{') keep(at + 1);
+    if (/^<!--(?![^]*-->$)|^<style(?![^]*<\/style>$)/.test(mark)) fail('the markup does not end');
+    if (mark[0] === '{') keep(read.at + 1);
     hide(found.index + mark.length);
-    if (mark[0] === '{' || mark.startsWith('<script')) {
-      code();
-      if (mark[0] === '{') keep(at + 1);
+    if (mark.startsWith('<script')) code('</script');
+    if (mark[0] === '{') {
+      code('}');
+      keep(read.at + 1);
     }
   }
   hide(text.length);
-  return out;
+  return read.done();
 }
 
 const masks = new Map();
@@ -147,14 +227,14 @@ function testRanges(code) {
   return ranges;
 }
 
-const RUST_ROOT = 'src-tauri/src/';
-const isTestFile = (path) => /(?:^|[/_])tests?\.rs$/.test(path);
+const isTestFile = (path) => /(?:^|[/_])tests?\.rs$|(?:^|\/)tests\//.test(path);
+export const isScript = (path) => /\.(?:[cm]?[jt]s|svelte)$/.test(path);
 const parsed = new Map();
 
 /** One Rust file: `code` is what ships and `tests` what only test builds compile, both masked. */
 export function rust(path, text) {
   if (parsed.get(text)?.path !== path) {
-    const all = maskRust(text);
+    const all = maskRust(path, text);
     let [code, tests, from] = ['', '', 0];
     for (const [start, end] of isTestFile(path) ? [[0, all.length]] : testRanges(all)) {
       code += all.slice(from, start) + blank(all.slice(start, end));
@@ -166,8 +246,9 @@ export function rust(path, text) {
   return parsed.get(text);
 }
 
+/** Every Rust file but the build script, which runs on no user's machine. */
 export function rustFiles(files) {
-  return [...files].filter(([path]) => path.startsWith(RUST_ROOT) && path.endsWith('.rs')).map(([path, text]) => rust(path, text));
+  return [...files].filter(([path]) => path.endsWith('.rs') && !path.endsWith('/build.rs')).map(([path, text]) => rust(path, text));
 }
 
 export const lineAt = (text, offset) => text.slice(0, offset).split('\n').length;
@@ -191,7 +272,7 @@ export const rustStatements = (pattern, skip = () => false) => (files) =>
 
 /** A rule's scan over the app's and the scripts' JavaScript, TypeScript and Svelte. */
 export const scriptStatements = (pattern, roots) => (files) =>
-  [...files].filter(([path]) => /\.(?:[cm]?[jt]s|svelte)$/.test(path) && roots.some((root) => path.startsWith(root)))
+  [...files].filter(([path]) => isScript(path) && roots.some((root) => path.startsWith(root)))
     .flatMap(([path, text]) => statementHits(path, text, mask(path, text), pattern));
 
 /** Splits at the commas that are not inside brackets. */

@@ -4,12 +4,15 @@ const SYSTEMS = ['linux', 'windows', 'macos'];
 const windowsOf = (source) => JSON.parse(source ?? '{}').app?.windows;
 
 export default {
-  reads: /^src-tauri\/(?:src\/.*\.rs|capabilities\/.*|tauri[^/]*\.json)$/,
+  reads: /\.rs$|^src-tauri\/(?:capabilities\/.*|tauri[^/]*\.json)$/,
   forms: ['platform/window-not-declared-everywhere', 'lifecycle/window-shown-before-ready'],
   say: 'Declare the window in tauri.<system>.conf.json for every system, start it with "visible": false, and give it a capability file that lets it hide or close.',
-  scan(files) {
+  scan(files, before) {
     const base = 'src-tauri/tauri.conf.json';
-    if (!files.has(base)) return [];
+    if (!files.has(base)) {
+      if (before?.has(base)) throw new Error(`${base} is gone, so the windows cannot be checked`);
+      return [];
+    }
     const labels = new Set((windowsOf(files.get(base)) ?? []).map(({ label = 'main' }) => label));
     for (const system of SYSTEMS) for (const { label = 'main' } of windowsOf(files.get(`src-tauri/tauri.${system}.conf.json`)) ?? []) labels.add(label);
     for (const { text, code } of rustFiles(files)) {

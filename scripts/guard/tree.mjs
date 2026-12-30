@@ -5,19 +5,24 @@ import { join } from 'node:path';
 
 const BINARY = /\.(png|ico|icns|gz|zip|jpe?g|gif|webp|onnx|woff2?|ttf|pdf|rpm|exe)$/i;
 // Always read whole, because a rule follows calls through them. Other files are read when they change.
-const WHOLE = /^(?:src-tauri\/(?:src\/|capabilities\/|[^/]+$)|src\/|scripts\/|tests\/|\.github\/|\.?clippy\.toml$|docs\/agents\/)/;
+const WHOLE = /^(?:src-tauri\/(?:src\/|capabilities\/|[^/]+$)|src\/|scripts\/|tests\/|\.github\/|\.?clippy\.toml$|docs\/agents\/|.*\.rs$)/;
 
 export function git(args, input) {
   const { status, stdout, stderr, error } = spawnSync('git', args, { input, maxBuffer: 2 ** 30 });
   if (error || status !== 0) throw new Error(`git ${args.join(' ')} failed: ${error?.message ?? stderr.toString().trim()}`);
   return stdout;
 }
-const names = (args) => git(args).toString().split('\0').filter(Boolean);
+const names = (args) => {
+  const list = git(args).toString();
+  // A name in another encoding would match no file, and the file would go unread.
+  if (list.includes('\uFFFD')) throw new Error(`a file name is not UTF-8: ${list.split('\0').find((name) => name.includes('\uFFFD'))}`);
+  return list.split('\0').filter(Boolean);
+};
 export const commit = (ref) => git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]).toString().trim();
 
-// Where a rule looks for code. A link here would hide the code it stands for.
-const CODE = /^(?:src-tauri|src|scripts|tests|\.github|\.githooks)\//;
-const LINK = 'is a link or a repository of its own, so its code cannot be checked';
+// Where a rule looks. A link here, or in place of one of these folders, would hide what it stands for.
+const CODE = /^(?:src-tauri|src|scripts|tests|docs|\.github|\.githooks)(?:\/|$)/;
+const LINK = 'is a link or a repository of its own, so what it holds cannot be checked';
 
 function blobs(ref) {
   const entries = names(['ls-tree', '-r', '-z', '--full-tree', ref]).map((entry) => {
