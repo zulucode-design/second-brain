@@ -1941,7 +1941,6 @@ pub async fn sync_now(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
 mod live_tests;
 
 #[cfg(test)]
