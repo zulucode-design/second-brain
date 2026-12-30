@@ -2283,7 +2283,9 @@ pub fn file_unfiled_note(
 /// folders. They are fixed by the method, so protecting them here covers every caller
 /// rather than relying on the UI to hide the option.
 fn reject_category_root(vault_path: &str, target: &Path, verb: &str) -> Result<(), String> {
-    let relative = match target.strip_prefix(Path::new(vault_path)) {
+    // `target` has its symlinks resolved.
+    let vault = canonicalize_path(Path::new(vault_path), "vault path")?;
+    let relative = match target.strip_prefix(vault) {
         Ok(rel) => rel.to_string_lossy().to_string(),
         Err(_) => return Ok(()),
     };
@@ -5045,6 +5047,38 @@ mod tests {
 
         assert!(std::path::Path::new(&renamed).is_dir());
         assert!(vault.join("Projects/Relaunch").is_dir());
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_vault_opened_through_a_symlink_keeps_its_categories_and_moves_its_notebooks() {
+        let vault = scaffolded_vault("symlinked-notebooks");
+        let link = vault.with_extension("link");
+        std::os::unix::fs::symlink(&vault, &link).unwrap();
+        let link_str = link.to_str().unwrap();
+        fs::create_dir(vault.join("Projects/Launch")).unwrap();
+        super::set_notebook_icon(link_str, "Projects/Launch", Some("box")).unwrap();
+        let at = |path: &str| link.join(path).to_string_lossy().into_owned();
+
+        let projects = at("Projects");
+        assert!(super::delete_notebook(link_str, &projects).is_err());
+        assert!(
+            super::rename_notebook_with_active(link_str, &projects, "Stuff", None).is_err(),
+            "a category got another name"
+        );
+        assert!(
+            super::move_notebook_with_active(link_str, &projects, &at("Areas"), None).is_err(),
+            "a category was moved"
+        );
+        assert!(vault.join("Projects").is_dir());
+
+        super::rename_notebook_with_active(link_str, &at("Projects/Launch"), "Set", None).unwrap();
+        super::move_notebook_with_active(link_str, &at("Projects/Set"), &at("Areas"), None)
+            .unwrap();
+        let icons = super::load_notebook_icons(link_str).unwrap();
+        assert_eq!(icons.get("Areas/Set").map(String::as_str), Some("box"));
+        fs::remove_file(link).unwrap();
         fs::remove_dir_all(vault).unwrap();
     }
 
