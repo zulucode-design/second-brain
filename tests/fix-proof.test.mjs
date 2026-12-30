@@ -245,7 +245,7 @@ test('a Rust fix is taken out from under the tests in its own file', (t) => {
   const beside = `    use super::twice as double;\n${rustTest('eight', 'assert_eq!(add(4, 4), double(0));')}${rustTest('nine', 'assert_eq!(add(1, 1), 0);')}`;
   commit('fix: beside', crate(`${added.replace('a + b', 'a - b')}pub fn twice(a: i32) -> i32 {\n    a * 2\n}\n`, beside));
   // The test uses a constant the fix added, and the code around it is the old code.
-  commit('fix: constant', crate(`const LIMIT: i32 = 7;\n\n${added.replace('a + b', '(a - b).min(LIMIT)')}`, rustTest('limit', 'assert_eq!(add(20, 1), LIMIT);')));
+  commit('fix: constant', crate(`${added.replace('a + b', '(a - b).min(LIMIT)')}\nuse std::time::{Duration as Wait, Instant};\n#[derive(Clone)]\nstruct Clock(Instant, Wait);\nimpl Drop for Clock {\n    fn drop(&mut self) {}\n}\nconst LIMIT: i32 = 7;\n`, rustTest('limit', 'assert_eq!(add(20, 1), LIMIT);')));
   commit('fix: panic', crate('pub fn add(a: i32, b: i32) -> i32 {\n    a.saturating_add(b)\n}\n', rustTest('ten', 'add(i32::MIN, 1);')));
   commit('fix: signature', crate(added.replace('b: i32)', 'b: i32, c: i32)').replace('a + b', 'a + b + c'), rustTest('three', 'assert_eq!(add(1, 1, 1), 3);')));
   // Its changed signature stops one test from building, and the other still shows the fix.

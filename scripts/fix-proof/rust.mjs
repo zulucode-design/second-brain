@@ -34,33 +34,52 @@ export function split(text) {
 
 const tagged = (body) => body.map(({ line, holder: inTest }) => `${inTest === undefined ? 'P' : 'T'}${line}\n`).join('');
 
-/** Tells whether some lines, added in one piece, are whole items at the top level and not a part of an older one. */
-function itemFinder(text) {
-  let depth = 0;
-  const depths = maskRust(text).split('\n').map((line) => {
-    const start = depth;
-    let least = depth;
-    for (const char of line) {
-      if (char === '{') depth += 1;
-      else if (char === '}') least = Math.min(least, depth -= 1);
-    }
-    return { start, least, end: depth };
+/** The items at the top level of a file's body, each with its text and the name or header it is known by. */
+function topItems(text) {
+  const code = maskRust(text);
+  const items = [];
+  for (let at = code.search(/\S/), start = at; start >= 0 && at < code.length; ) {
+    const [, keyword] = code.slice(start).match(/^(?:#!?\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:(?:default|async|unsafe|const|extern)\s+(?=(?:async|unsafe|extern|fn|impl|trait)\b))*(\w+)/) ?? [];
+    // A value may hold braces, so only the semicolon ends it.
+    const stop = ['const', 'static', 'type', 'use'].includes(keyword) ? /;/ : /[;{]/;
+    while (at < code.length && !stop.test(code[at])) at = /[([{]/.test(code[at]) ? closing(code, at) : at + 1;
+    at = code[at] === '{' ? closing(code, at) : at + 1;
+    const head = code.slice(start, at);
+    const name = keyword === 'impl' ? head.slice(0, head.indexOf('{')).replace(/\s+/g, ' ') : head.match(new RegExp(`\\b${keyword}!?\\s+(\\w+)`))?.[1];
+    items.push({ keyword, name, text: text.slice(start, at) });
+    const next = code.slice(at).search(/\S/);
+    start = at = next < 0 ? -1 : at + next;
+    if (next < 0) break;
+  }
+  return items;
+}
+
+const ADDED = '// fix-proof: what the fix added';
+
+/** The items of `now` that `old` has not, as text: what is new by name, what is written for a new type, and new imports. */
+function addedItems(now, old) {
+  const [after, before] = [topItems(bodyOf(now)), topItems(bodyOf(old))];
+  const leaves = (text) => [...text.matchAll(/(\w+)\s*(?=[,};])/g)].map((match) => match[1]);
+  const imported = new Set(before.filter(({ keyword }) => keyword === 'use').flatMap(({ text }) => leaves(text)));
+  const known = new Set(before.map(({ name }) => name));
+  const fresh = after.filter(({ keyword, name }) => name && !['use', 'impl'].includes(keyword) && !known.has(name) && !imported.has(name));
+  const names = new RegExp(`\\b(?:${fresh.map(({ name }) => name).join('|') || '(?!)'})\\b`);
+  return after.flatMap((item) => {
+    if (fresh.includes(item) || (item.keyword === 'impl' && names.test(item.name))) return [item.text];
+    const wanted = item.keyword === 'use' ? leaves(item.text).filter((name) => !imported.has(name)) : [];
+    if (!wanted.length) return [];
+    return [leaves(item.text).filter((name) => imported.has(name)).reduce((text, name) => text.replace(new RegExp(`(?:\\w+\\s+as\\s+)?\\b${name}\\s*(?:,|(?=\\}))`), ''), item.text)];
   });
-  return (lines) => {
-    const range = lines.map(({ number }) => depths[number]);
-    return range.length > 0 && range[0].start === range.at(-1).end && Math.min(...range.map(({ least }) => least)) === 0;
-  };
 }
 
 /**
  * The body of `now` with the shipped code of `old`. `diff` gives the hunks between two texts as
  * [oldStart, oldCount, newStart, newCount]. A test hook stays when the block that holds it was there before.
- * With `keepItems` the functions, types and other items that `now` added stay too, used by nothing old.
+ * With `keepItems` the functions, types and other items that `now` added follow at its end, used by nothing old.
  */
 export function oldBody(now, old, diff, keepItems) {
   const [after, before] = [split(now).body, split(old).body];
   const hunks = diff(tagged(before), tagged(after));
-  const isItem = itemFinder(now);
   const added = new Set(hunks.flatMap(([, , start, count]) => after.slice(start, start + count).map(({ number }) => number)));
   const lines = [];
   let from = 0;
@@ -69,14 +88,10 @@ export function oldBody(now, old, diff, keepItems) {
     const shipped = before.slice(start, start + count).filter((entry) => entry.holder === undefined).map(({ line }) => line);
     const arrived = after.slice(newStart, newStart + newCount);
     from = start + count;
-    if (keepItems && !count && isItem(arrived)) {
-      lines.push(...arrived.map(({ line }) => line));
-      continue;
-    }
     const hooks = arrived.filter((entry) => entry.holder !== undefined && !added.has(entry.holder)).map(({ line }) => line);
     lines.push(...(arrived[0]?.holder === undefined ? [...shipped, ...hooks] : [...hooks, ...shipped]));
   }
-  return [...lines, ...before.slice(from).map(({ line }) => line)].join('\n');
+  return [...lines, ...before.slice(from).map(({ line }) => line), ...(keepItems ? [ADDED, ...addedItems(now, old)] : [])].join('\n');
 }
 
 export const bodyOf = (text) => split(text).body.map(({ line }) => line).join('\n');
@@ -120,17 +135,18 @@ export const buildErrors = (output) => [...output.matchAll(/^error(?:\[E\d+\])?:
   .map(([, message, path, line]) => ({ message, path: path.replaceAll('\\', '/'), line: Number(line) }));
 
 /**
- * The file without the test functions and imports that its build errors point to, or null when an error
- * lies anywhere else. One test of a helper that a fix added would otherwise hide every other test of the file.
+ * The file without the functions and imports that its build errors point to, or null when an error lies
+ * outside the tests and what the fix added. One test of a helper that a fix added would otherwise hide every other test of the file.
  */
 export function withoutBroken(path, text, errors) {
   const code = maskRust(text);
   const functions = [...code.matchAll(/(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?\bfn\s+\w+/g)].map((match) => ({ start: match.index, end: closing(code, code.indexOf('{', match.index + match[0].length)) }));
   const imports = [...code.matchAll(/\buse\s[^;]*;/g)].map((match) => ({ start: match.index, end: match.index + match[0].length }));
   const starts = text.split('\n').reduce((all, line) => [...all, all.at(-1) + line.length + 1], [0]);
+  const added = text.split('\n').indexOf(ADDED);
   let kept = text;
   for (const { message, line } of errors) {
-    if (!inTests(path, text, line)) return null;
+    if (!inTests(path, text, line) && !(added >= 0 && line > added)) return null;
     const holds = ({ start, end }) => start < starts[line] && end > starts[line - 1];
     const item = imports.find(holds);
     const body = functions.find(holds);

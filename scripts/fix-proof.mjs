@@ -11,8 +11,9 @@
 //
 // Each fix is checked out in a temporary folder, twice. The tests its commit changed must pass there, and one of
 // those must fail on an assertion once every file that is not a test is as it was before the fix. In Rust a panic
-// of the old code counts too. When the tests need something the fix added, they run once more with the new files and
-// items in place but unused, so that a fix is proven by the code that was there before. Rust builds go to CARGO_TARGET_DIR or src-tauri/target, as those of `pnpm test:rust`.
+// of the old code counts too. When the tests need something the fix added, they run once more with the new files
+// and items in place but unused, so that a fix is still proven by the code that was there before. Rust builds go
+// to CARGO_TARGET_DIR or src-tauri/target, as those of `pnpm test:rust`.
 //
 // A fix without such a test says why in a trailer, `Fix-Proof: none, <reason>`. Published commits cannot change, so
 // a later commit may carry `Fix-Proof-For: <sha> none, <reason>`, or `Fix-Proof-For: <sha>` when its own tests prove
@@ -350,7 +351,8 @@ async function prove(checkout, sha, prover, env) {
       if (obstacle) return no('covered', `the fix cannot be taken out, because ${obstacle}`);
       const result = judge(await runTests(checkout, tests, env, narrow), passed, keepNew);
       if (result.proven) return { ...result, language };
-      miss = result.kind === 'new-only' || !miss ? result : miss;
+      // What still stands in the way with the new items in place says more than their absence.
+      miss = keepNew || !miss ? result : miss;
       if (!['compile', 'import'].includes(result.kind)) break;
     }
     misses.push(miss);
