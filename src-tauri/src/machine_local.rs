@@ -524,11 +524,9 @@ fn rescue_legacy_staged_notes(legacy_relocation: &Path, metadata_dir: &Path) -> 
             }
             std::fs::create_dir_all(&holding)
                 .map_err(|error| format!("Could not create the holding area: {error}"))?;
-            // Reserve through relocation so a rescued `Plan.md` lands beside an existing one
-            // as `Plan 1.md` — the vault's own collision policy — and so the name is claimed
-            // atomically rather than tested and then raced for.
-            let reserved = crate::vault::relocation::reserve_holding_slot(&holding, &name)?;
-            move_onto(&path, &reserved)?;
+            // Through relocation so a rescued `Plan.md` lands beside an existing one as
+            // `Plan 1.md`: the vault's own collision policy.
+            crate::vault::relocation::move_to_free_name(&path, &holding, &name)?;
         }
     }
     Ok(())
@@ -564,19 +562,7 @@ fn move_path(source: &Path, destination: &Path) -> Result<(), String> {
         let _ = remove_any(source);
         return Ok(());
     }
-    move_onto(source, destination)
-}
-
-/// Move `source` to `destination`, replacing whatever is there.
-///
-/// Unlike `move_path` this does not treat an existing destination as a reason to skip: the
-/// caller has already reserved that path and owns it. Reusing `move_path` here would see
-/// the reservation, decide the move had already happened, and delete the source.
-fn move_onto(source: &Path, destination: &Path) -> Result<(), String> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the caller holds the name, by an empty file or by having looked"
-    )]
+    #[expect(clippy::disallowed_methods, reason = "the name was free just above")]
     if std::fs::rename(source, destination).is_ok() {
         return Ok(());
     }
@@ -587,10 +573,10 @@ fn move_onto(source: &Path, destination: &Path) -> Result<(), String> {
 /// finished move, and deletes the source.
 #[expect(
     clippy::disallowed_methods,
-    reason = "the caller holds the name, by an empty file or by having looked"
+    reason = "the caller has looked that the name is free"
 )]
 fn move_by_copy(source: &Path, destination: &Path) -> Result<(), String> {
-    let copy = destination.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let copy = destination.with_file_name(crate::durable::temporary_name());
     copy_recursively(source, &copy)
         .and_then(|()| std::fs::rename(&copy, destination))
         .inspect_err(|_| {
@@ -1159,6 +1145,42 @@ mod tests {
             .join("relocation/abc/directory-move.json")
             .is_file());
         std::fs::remove_dir_all(vault).unwrap();
+    }
+
+    /// Whatever step the app dies in, the note is in one place and whole.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_rescue_that_dies_shows_no_empty_note() {
+        use crate::fault_sweep::libc_hooks::{watch, Fault};
+        let mut step = 1;
+        loop {
+            let vault = legacy_vault("legacy-kill");
+            let stranded = helixnotes_dir(&vault).join("relocation-recovery");
+            std::fs::create_dir_all(stranded.join("def")).unwrap();
+            let staged = stranded.join("def/Plan.md");
+            std::fs::write(&staged, b"only copy").unwrap();
+
+            let run = watch(
+                std::slice::from_ref(&vault),
+                Fault::Kill(step),
+                false,
+                || rescue_legacy_staged_notes(&stranded, &helixnotes_dir(&vault)),
+            );
+
+            let rescued = helixnotes_dir(&vault)
+                .join(crate::vault::para::UNFILED_DIR)
+                .join("Plan.md");
+            let kept: Vec<_> = [&staged, &rescued]
+                .into_iter()
+                .filter_map(|path| std::fs::read(path).ok())
+                .collect();
+            assert_eq!(kept, [b"only copy"], "{step} of {:?}", run.steps);
+            std::fs::remove_dir_all(vault).unwrap();
+            if run.steps.len() < step {
+                break;
+            }
+            step += 1;
+        }
     }
 
     /// Two stranded notes sharing a name must both survive, using the vault's own collision

@@ -1,0 +1,6 @@
+# LF in every checkout: Git for Windows otherwise converts to CRLF.
+* text=auto eol=lf
+
+# Byte-exact records and fixtures. Some evidence files were captured with CRLF.
+docs/reports/evidence/** -text
+src-tauri/test-fixtures/** -text

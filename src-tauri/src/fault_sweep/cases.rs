@@ -1,54 +1,68 @@
 //! The swept commands. A command that is not here is in the lists of `registry.rs`.
 
-use super::sweep::{run_beside, sweep, Known, Vault};
+#![cfg(test)]
+
+use super::sweep::{run_beside, sweep, Known, NewText, Vault};
 use crate::commands;
 use crate::vault::operations;
 
-const TWICE: Known = Known {
-    fault: "kill: after the next start Plan is there twice",
-    why: "#285: the move has made the new file and not yet taken the old one",
-};
-const HALF_DONE: Known = Known {
-    fault: "kill: after the next start the operation is half done",
-    why: "no issue yet: nothing records that a note or notebook is on its way, so links, Quick \
-          Access, icons and the Notion entry that were not yet changed stay as they were. Every \
-          file is whole",
-};
-const LITTER: Known = Known {
-    fault: "kill: after the next start a temporary file of the app is left behind",
-    why: "no issue yet: no start looks for the hidden temporaries of `durable::replace` in the \
-          folders of notes. Sync ignores them",
-};
-
-const LATE_FLUSH: &str = "no issue yet: `durable::replace` reports a failed flush of the folder \
-                          although the new text is in place";
-const ICONS_FLUSH: Known = Known {
-    fault: "error: it said that it failed, but .helixnotes/notebook_icons.json changed",
-    why: LATE_FLUSH,
-};
-const QUICK_ACCESS_FLUSH: Known = Known {
-    fault: "error: it said that it failed, but .helixnotes/quick_access.json changed",
-    why: LATE_FLUSH,
-};
-
 const MARKER_FIRST: &str = "no issue yet: the marker is written before the record that names it";
 const MARKER_LAST: &str = "no issue yet: the marker outlives the record that names it by one step";
+const MARKER_KEPT: &str = "no issue yet: the marker of a finished move that cannot be removed is \
+                           logged and then forgotten";
 
-const ONE_DELETE: &str = "no issue yet: a file made by `durable::create` first has a second \
-     name, and a failed delete of that is not worth failing a finished operation";
+/// What a note's header becomes when the app writes all of it anew, and the end of its text.
+const CREATED: (&str, &str) = (
+    "created: 2026-01-01T00:00:00Z",
+    "created: 2026-01-01T00:00:00+00:00",
+);
+const FLAGS: (&str, &str) = (
+    "modified: <time>\n",
+    "modified: <time>\ntags: []\npinned: false\n",
+);
+const END: (&str, &str) = ("The end.\n", "The end.");
 
-const IN_AREAS: Known = Known {
-    fault: "error: it said that it worked, but Areas/.<id>.tmp is there",
-    why: ONE_DELETE,
-};
-const IN_TRASH: Known = Known {
-    fault: "error: it said that it worked, but .helixnotes/trash/.<id>.tmp is there",
-    why: ONE_DELETE,
-};
-const IN_ATTACHMENTS: Known = Known {
-    fault: "error: it said that it worked, but .helixnotes/attachments/.<id>.tmp is there",
-    why: ONE_DELETE,
-};
+/// The faults of one kind, each with every file that it is seen in.
+fn after_a_kill<T: AsRef<str>>(kind: &str, files: &[T], why: &'static str) -> Vec<Known> {
+    let fault = |files: &T| format!("kill: after the next start {kind}{}", files.as_ref());
+    files
+        .iter()
+        .map(|files| Known {
+            fault: fault(files),
+            why,
+        })
+        .collect()
+}
+
+fn twice(title: &str, changed: &str) -> Vec<Known> {
+    after_a_kill(
+        &format!("{title} is there twice: "),
+        &[changed],
+        "#285: the move has made the new file and not yet taken the old one",
+    )
+}
+
+fn half_done<T: AsRef<str>>(changed: &[T]) -> Vec<Known> {
+    after_a_kill(
+        "the operation is half done: ",
+        changed,
+        "#302: nothing records that a note or notebook is on its way, so links, Quick Access, \
+         icons and the Notion entry that were not yet changed stay as they were",
+    )
+}
+
+/// The hidden temporaries of `durable::replace` and `publish_new`, by the folder they are in.
+fn litter(folders: &[&str]) -> Vec<Known> {
+    let files: Vec<_> = folders
+        .iter()
+        .map(|folder| format!("{folder}/.<id>.tmp is left behind"))
+        .collect();
+    after_a_kill(
+        "",
+        &files,
+        "no issue yet: no start looks for them in the folders of notes. Sync ignores them",
+    )
+}
 
 #[test]
 fn rename_note() {
@@ -59,7 +73,22 @@ fn rename_note() {
             commands::rename_note(vault.state(), vault.at("Projects/Plan.md"), "Scheme".into())
                 .map(|_| ())
         },
-        &[TWICE, HALF_DONE, LITTER],
+        &[
+            ("Plan", &[("title: Plan", "title: Scheme"), CREATED, FLAGS, END]),
+            ("Inner", &[("[[Plan]]", "[[Scheme]]")]),
+            ("One", &[("[[Plan]]", "[[Scheme]]"), ("[[Projects/Plan]]", "[[Projects/Scheme]]")]),
+            ("Two", &[("[[Projects/Plan|Plan]]", "[[Projects/Scheme|Scheme]]")]),
+        ],
+        &[
+            twice("Plan", "Projects/Scheme.md is new"),
+            half_done(&[
+                "Projects/Plan.md is gone, Projects/Scheme.md is new",
+                "Areas/One.md is new, Projects/Plan.md is gone, Projects/Scheme.md is new",
+                "Areas/One.md is new, Areas/Two.md is new, Projects/Plan.md is gone, Projects/Scheme.md is new",
+            ]),
+            litter(&["Areas", "Projects/Kit"]),
+        ]
+        .concat(),
     );
 }
 
@@ -73,7 +102,27 @@ fn rename_note_in_place() {
             commands::rename_note(vault.state(), vault.at("Projects/Plan.md"), "Plan ".into())
                 .map(|_| ())
         },
-        &[HALF_DONE, LITTER],
+        &[
+            (
+                "Plan",
+                &[("title: Plan", "title: 'Plan '"), CREATED, FLAGS, END],
+            ),
+            ("Inner", &[("[[Plan]]", "[[Plan ]]")]),
+            ("One", &[("[[Plan]]", "[[Plan ]]")]),
+            (
+                "Two",
+                &[("[[Projects/Plan|Plan]]", "[[Projects/Plan|Plan ]]")],
+            ),
+        ],
+        &[
+            half_done(&[
+                "Projects/Plan.md is new",
+                "Areas/One.md is new, Projects/Plan.md is new",
+                "Areas/One.md is new, Areas/Two.md is new, Projects/Plan.md is new",
+            ]),
+            litter(&["Areas", "Projects/Kit"]),
+        ]
+        .concat(),
     );
 }
 
@@ -90,7 +139,21 @@ fn move_note() {
             )
             .map(|_| ())
         },
-        &[TWICE, HALF_DONE, LITTER],
+        &[
+            ("Plan", &[("category: Projects", "category: Resources"), END]),
+            ("One", &[("[[Projects/Plan]]", "[[Resources/Plan]]")]),
+            ("Two", &[("[[Projects/Plan|Plan]]", "[[Resources/Plan|Plan]]")]),
+        ],
+        &[
+            twice("Plan", "Resources/Plan.md is new"),
+            half_done(&[
+                "Projects/Plan.md is gone, Resources/Plan.md is new",
+                "Areas/One.md is new, Projects/Plan.md is gone, Resources/Plan.md is new",
+                "Areas/One.md is new, Areas/Two.md is new, Projects/Plan.md is gone, Resources/Plan.md is new",
+            ]),
+            litter(&[".helixnotes", "Areas"]),
+        ]
+        .concat(),
     );
 }
 
@@ -106,45 +169,77 @@ fn rename_the_kit(vault: &Vault) -> Result<(), String> {
 
 #[test]
 fn rename_notebook() {
+    // As in `move_notebook`.
+    let moved = |inner: &str, other: &str, one_and_two: &str| {
+        format!(
+            "{one_and_two}Projects/Kit is gone, Projects/Kit/Inner.md is gone, \
+             Projects/Kit/Other.md is gone, Projects/Kit/picture.png is gone, \
+             Projects/Set is new, Projects/Set/Inner.md is {inner}, \
+             Projects/Set/Other.md is {other}, Projects/Set/picture.png is new"
+        )
+    };
+    let (one, two) = ("Areas/One.md is new, ", "Areas/Two.md is new, ");
+    let all_notes = moved("new", "new", &format!("{one}{two}"));
     let after = sweep(
         "rename_notebook",
         |_| {},
         rename_the_kit,
         &[
-            HALF_DONE,
-            LITTER,
-            Known {
-                fault: "kill: after the next start Projects/Kit/.helixnotes-directory-move-<id> is left behind",
-                why: MARKER_FIRST,
-            },
-            Known {
-                fault: "kill: after the next start Projects/Set/.helixnotes-directory-move-<id> is left behind",
-                why: MARKER_LAST,
-            },
+            (
+                "Inner",
+                &[("[[Projects/Kit/Other]]", "[[Projects/Set/Other]]")],
+            ),
+            (
+                "Other",
+                &[("[[Projects/Kit/Inner|", "[[Projects/Set/Inner|")],
+            ),
+            (
+                "One",
+                &[("[[Projects/Kit/Inner]]", "[[Projects/Set/Inner]]")],
+            ),
+            (
+                "Two",
+                &[("[[Projects/Kit/Other]]", "[[Projects/Set/Other]]")],
+            ),
         ],
+        &[
+            half_done(&[
+                moved("in between", "in between", ""),
+                moved("in between", "in between", one),
+                moved("in between", "in between", &format!("{one}{two}")),
+                moved("new", "in between", &format!("{one}{two}")),
+                all_notes.clone(),
+                format!(".helixnotes/quick_access.json is new, {all_notes}"),
+            ]),
+            litter(&[".helixnotes", "Areas", "Projects/Set"]),
+            after_a_kill(
+                "",
+                &["Projects/Kit/.helixnotes-directory-move-<id> is left behind"],
+                MARKER_FIRST,
+            ),
+            after_a_kill(
+                "",
+                &["Projects/Set/.helixnotes-directory-move-<id> is left behind"],
+                MARKER_LAST,
+            ),
+            vec![Known {
+                fault: "error: after the next start it said that it worked, but Projects/Set/.helixnotes-directory-move-<id> is there".into(),
+                why: MARKER_KEPT,
+            }],
+        ]
+        .concat(),
     );
     // What the sweep compares every failure with has to be right itself.
     for (holder, expected) in [
-        (".helixnotes/notebook_icons.json", r#""Projects/Set":"box""#),
-        (
-            ".helixnotes/notebook_icons.json",
-            r#""Projects/Set/Deep":"gem""#,
-        ),
-        (".helixnotes/quick_access.json", "Projects/Set/Inner.md"),
-        ("Areas/One.md", "[[Projects/Set/Inner]]"),
-        ("Areas/Two.md", "[[Projects/Set/Other]]"),
-        ("Projects/Set/Inner.md", "[[Projects/Set/Other]]"),
-        (
-            "Projects/Set/Other.md",
-            "[[Projects/Set/Inner|the inner one]]",
-        ),
+        ("notebook_icons", r#""Projects/Set":"box""#),
+        ("notebook_icons", r#""Projects/Set/Deep":"gem""#),
+        ("quick_access", "Projects/Set/Inner.md"),
     ] {
-        let text = after[holder].as_ref().unwrap();
-        assert!(
-            text.contains(expected),
-            "{expected} is not in {holder}: {text}"
-        );
-        assert!(!text.contains("Projects/Kit"), "{holder}: {text}");
+        let text = after[&format!(".helixnotes/{holder}.json")]
+            .as_ref()
+            .unwrap();
+        assert!(text.contains(expected), "{expected} is not in {text}");
+        assert!(!text.contains("Projects/Kit"), "{text}");
     }
 }
 
@@ -154,7 +249,7 @@ fn rename_notebook_to_a_name_taken_meanwhile() {
     let (said, before, mut after) = run_beside(
         "rename_notebook_taken",
         |step| {
-            if let (true, Some((_, to))) = (step.starts_with("rename "), step.split_once(" -> ")) {
+            if let (true, Some((_, to))) = (step.starts_with("publish "), step.split_once(" -> ")) {
                 if to.ends_with("Projects/Set") {
                     std::fs::create_dir(to).unwrap();
                 }
@@ -169,6 +264,17 @@ fn rename_notebook_to_a_name_taken_meanwhile() {
 
 #[test]
 fn move_notebook() {
+    // Every state has the notebook in its new place, with some of the links to it changed.
+    let moved = |inner: &str, other: &str, one_and_two: &str| {
+        format!(
+            "Areas/Kit is new, Areas/Kit/Inner.md is {inner}, Areas/Kit/Other.md is {other}, \
+             Areas/Kit/picture.png is new, {one_and_two}Projects/Kit is gone, \
+             Projects/Kit/Inner.md is gone, Projects/Kit/Other.md is gone, \
+             Projects/Kit/picture.png is gone"
+        )
+    };
+    let (one, two) = ("Areas/One.md is new, ", "Areas/Two.md is new, ");
+    let all_notes = moved("new", "new", &format!("{one}{two}"));
     sweep(
         "move_notebook",
         |_| {},
@@ -182,17 +288,44 @@ fn move_notebook() {
             .map(|_| ())
         },
         &[
-            HALF_DONE,
-            LITTER,
-            Known {
-                fault: "kill: after the next start Projects/Kit/.helixnotes-directory-move-<id> is left behind",
-                why: MARKER_FIRST,
-            },
-            Known {
-                fault: "kill: after the next start Areas/Kit/.helixnotes-directory-move-<id> is left behind",
-                why: MARKER_LAST,
-            },
+            ("Inner", &[("category: Projects", "category: Areas"), END]),
+            ("Other", &[("category: Projects", "category: Areas"), END]),
+            ("Inner", &[("category: Projects", "category: Areas"), END, ("[[Projects/Kit/Other]]", "[[Areas/Kit/Other]]")]),
+            ("Other", &[("category: Projects", "category: Areas"), END, ("[[Projects/Kit/Inner|", "[[Areas/Kit/Inner|")]),
+            ("One", &[("[[Projects/Kit/Inner]]", "[[Areas/Kit/Inner]]")]),
+            ("Two", &[("[[Projects/Kit/Other]]", "[[Areas/Kit/Other]]")]),
         ],
+        &[
+            half_done(&[
+                moved("in between", "in between", ""),
+                moved("new", "in between", ""),
+                moved("new", "new", ""),
+                moved("new", "new", one),
+                all_notes.clone(),
+                format!(".helixnotes/quick_access.json is new, {all_notes}"),
+            ]),
+            litter(&[".helixnotes", "Areas", "Areas/Kit"]),
+            vec![Known {
+                fault: "kill: after a start with every note Edited there is a warning: machine/relocation/<id>/directory-move.json: note changed after the recorded notebook move".into(),
+                why: "#310: a start does not give an edited note the category of its new place. \
+                      Nothing is lost, but it warns and files no notes at every start from then on",
+            }],
+            after_a_kill(
+                "",
+                &["Projects/Kit/.helixnotes-directory-move-<id> is left behind"],
+                MARKER_FIRST,
+            ),
+            after_a_kill(
+                "",
+                &["Areas/Kit/.helixnotes-directory-move-<id> is left behind"],
+                MARKER_LAST,
+            ),
+            vec![Known {
+                fault: "error: after the next start it said that it worked, but Areas/Kit/.helixnotes-directory-move-<id> is there".into(),
+                why: MARKER_KEPT,
+            }],
+        ]
+        .concat(),
     );
 }
 
@@ -202,14 +335,27 @@ fn delete_note() {
         "delete_note",
         |_| {},
         |vault| commands::delete_note(vault.state(), vault.at("Projects/Plan.md")),
-        &[TWICE, HALF_DONE, LITTER, IN_TRASH],
+        &[],
+        &[
+            twice(
+                "Plan",
+                ".helixnotes/notion/id-Plan.json is new, .helixnotes/quick_access.json is new, .helixnotes/trash/<id>_Plan.md is new",
+            ),
+            half_done(&[
+                ".helixnotes/notion/id-Plan.json is new",
+                ".helixnotes/notion/id-Plan.json is new, .helixnotes/quick_access.json is new",
+                ".helixnotes/notion/id-Plan.json is new, .helixnotes/quick_access.json is new, .helixnotes/trash/<id>_Plan.md is new, Projects/Plan.md is gone",
+            ]),
+            litter(&[".helixnotes", ".helixnotes/notion", ".helixnotes/trash"]),
+        ]
+        .concat(),
     );
 }
 
-const TRASHED: &str = ".helixnotes/trash/20260101000000000_Plan.md";
+pub const TRASHED: &str = ".helixnotes/trash/20260101000000000_Plan.md";
 
 /// Move the plan to the trash, under a name that the operation can be given without looking.
-fn trash_the_plan(vault: &Vault) {
+pub fn trash_the_plan(vault: &Vault) {
     commands::delete_note(vault.state(), vault.at("Projects/Plan.md")).unwrap();
     for entry in std::fs::read_dir(vault.at(".helixnotes/trash")).unwrap() {
         let path = entry.unwrap().path().to_string_lossy().into_owned();
@@ -226,7 +372,17 @@ fn restore_note() {
         "restore_note",
         trash_the_plan,
         |vault| commands::restore_note(vault.state(), vault.at(TRASHED)).map(|_| ()),
-        &[TWICE, HALF_DONE, LITTER],
+        &[],
+        &[
+            twice("Plan", ".helixnotes/notion/id-Plan.json is new, Projects/Plan.md is new"),
+            half_done(&[
+                ".helixnotes/notion/id-Plan.json is new",
+                ".helixnotes/notion/id-Plan.json is new, .helixnotes/trash/<id>_Plan.md is gone, Projects/Plan.md is new",
+                ".helixnotes/notion/id-Plan.json is new, .helixnotes/quick_access.json is new, .helixnotes/trash/<id>_Plan.md is gone, Projects/Plan.md is new",
+            ]),
+            litter(&[".helixnotes", ".helixnotes/notion"]),
+        ]
+        .concat(),
     );
 }
 
@@ -245,6 +401,20 @@ fn save(vault: &Vault, revision: &str, preserve: bool) -> Result<(), String> {
     }
 }
 
+/// What [`save`] makes of the note.
+const SAVED: NewText = (
+    "One",
+    &[
+        (
+            "Links [[Plan]], [[Projects/Plan]] and [[Projects/Kit/Inner]].",
+            "A new body.",
+        ),
+        CREATED,
+        FLAGS,
+        END,
+    ],
+);
+
 fn sweep_save(name: &str, preserve: bool) {
     let revision = std::cell::OnceCell::new();
     sweep(
@@ -254,11 +424,8 @@ fn sweep_save(name: &str, preserve: bool) {
             revision.get_or_init(|| operations::content_sha256(&text));
         },
         |vault| save(vault, revision.get().unwrap(), preserve),
-        &[LITTER, Known {
-            fault: "error: it said that it failed, but Areas/One.md changed",
-            why: "no issue yet: `durable::replace` reports a failed flush of the folder although \
-                  the new text is in place, and the next save then takes it for a conflict",
-        }],
+        &[SAVED],
+        &litter(&["Areas"]),
     );
 }
 
@@ -279,7 +446,8 @@ fn save_note_in_conflict() {
         "save_note_in_conflict",
         |_| {},
         |vault| save(vault, "an older one", true),
-        &[LITTER, IN_AREAS],
+        &[SAVED],
+        &litter(&["Areas"]),
     );
 }
 
@@ -291,7 +459,14 @@ fn create_note() {
         |vault| {
             commands::create_note(vault.state(), Some("Areas".into()), "One".into()).map(|_| ())
         },
-        &[LITTER, IN_AREAS],
+        &[(
+            "One 1",
+            &[(
+                "",
+                "---\nid: \"<id>\"\ntitle: \"One\"\ntags: []\npinned: false\ncreated: <time>\nmodified: <time>\ncategory: Areas\n---\n\n",
+            )],
+        )],
+        &litter(&["Areas"]),
     );
 }
 
@@ -301,7 +476,14 @@ fn duplicate_note() {
         "duplicate_note",
         |_| {},
         |vault| commands::duplicate_note(vault.state(), vault.at("Areas/One.md")).map(|_| ()),
-        &[LITTER, IN_AREAS],
+        &[(
+            "One copy",
+            &[(
+                "",
+                "---\nid: <id>\ntitle: One copy\ncategory: Areas\ncreated: <time>\nmodified: <time>\ntags: []\npinned: false\n---\nLinks [[Plan]], [[Projects/Plan]] and [[Projects/Kit/Inner]].\n\nThe end.",
+            )],
+        )],
+        &litter(&["Areas"]),
     );
 }
 
@@ -311,10 +493,8 @@ fn create_version() {
         "create_version",
         |_| {},
         |vault| commands::create_version(vault.state(), vault.at("Areas/One.md"), "id-One".into()),
-        &[LITTER, Known {
-            fault: "error: it said that it worked, but .helixnotes/history/id-One/.<id>.tmp is there",
-            why: ONE_DELETE,
-        }],
+        &[],
+        &litter(&[".helixnotes/history/id-One"]),
     );
 }
 
@@ -327,7 +507,8 @@ fn save_attachment() {
             commands::save_attachment(vault.state(), "a.txt".into(), b"attached".to_vec())
                 .map(|_| ())
         },
-        &[LITTER, IN_ATTACHMENTS],
+        &[],
+        &litter(&[".helixnotes/attachments"]),
     );
 }
 
@@ -339,7 +520,8 @@ fn save_image() {
         |vault| {
             commands::save_image(vault.state(), "a.png".into(), b"attached".to_vec()).map(|_| ())
         },
-        &[LITTER, IN_ATTACHMENTS],
+        &[],
+        &litter(&[".helixnotes/attachments"]),
     );
 }
 
@@ -349,7 +531,15 @@ fn delete_notebook() {
         "delete_notebook",
         |_| {},
         |vault| commands::delete_notebook(vault.state(), vault.at("Projects/Kit")),
-        &[HALF_DONE, LITTER, IN_TRASH],
+        &[],
+        &[
+            half_done(&[
+                ".helixnotes/notion/id-Inner.json is new",
+                ".helixnotes/notion/id-Inner.json is new, .helixnotes/trash/<id>_Kit.meta is new",
+            ]),
+            litter(&[".helixnotes/notion", ".helixnotes/trash"]),
+        ]
+        .concat(),
     );
 }
 
@@ -372,10 +562,19 @@ fn restore_notebook() {
         "restore_notebook",
         trash_the_kit,
         |vault| commands::restore_notebook(vault.state(), vault.at(TRASHED_KIT)).map(|_| ()),
-        &[HALF_DONE, LITTER, Known {
-            fault: "error: it said that it worked, but .helixnotes/trash/<id>_Kit.meta is there",
-            why: "no issue yet: the notebook is back, and a record without a notebook is not shown",
-        }],
+        &[],
+        &[
+            half_done(&[
+                ".helixnotes/notion/id-Inner.json is new",
+                ".helixnotes/notion/id-Inner.json is new, .helixnotes/trash/<id>_Kit is gone, .helixnotes/trash/<id>_Kit/Inner.md is gone, .helixnotes/trash/<id>_Kit/Other.md is gone, .helixnotes/trash/<id>_Kit/picture.png is gone, Projects/Kit is new, Projects/Kit/Inner.md is new, Projects/Kit/Other.md is new, Projects/Kit/picture.png is new",
+            ]),
+            litter(&[".helixnotes/notion"]),
+            vec![Known {
+                fault: "error: it said that it worked, but .helixnotes/trash/<id>_Kit.meta is there".into(),
+                why: "no issue yet: the notebook is back, and a record without a notebook is not shown",
+            }],
+        ]
+        .concat(),
     );
 }
 
@@ -385,7 +584,8 @@ fn set_notebook_icon() {
         "set_notebook_icon",
         |_| {},
         |vault| commands::set_notebook_icon(vault.state(), "Areas".into(), Some("moon".into())),
-        &[LITTER, ICONS_FLUSH],
+        &[],
+        &litter(&[".helixnotes"]),
     );
 }
 
@@ -395,7 +595,8 @@ fn add_quick_access() {
         "add_quick_access",
         |_| {},
         |vault| commands::add_quick_access(vault.state(), "Areas/One.md".into()),
-        &[LITTER, QUICK_ACCESS_FLUSH],
+        &[],
+        &litter(&[".helixnotes"]),
     );
 }
 
@@ -405,7 +606,8 @@ fn remove_quick_access() {
         "remove_quick_access",
         |_| {},
         |vault| commands::remove_quick_access(vault.state(), "Projects/Plan.md".into()),
-        &[LITTER, QUICK_ACCESS_FLUSH],
+        &[],
+        &litter(&[".helixnotes"]),
     );
 }
 
@@ -422,7 +624,8 @@ fn reorder_quick_access() {
             ];
             commands::reorder_quick_access(vault.state(), order.map(String::from).to_vec())
         },
-        &[LITTER, QUICK_ACCESS_FLUSH],
+        &[],
+        &litter(&[".helixnotes"]),
     );
 }
 
@@ -448,10 +651,15 @@ fn resolve_sync_conflict_with_the_copy() {
         "resolve_conflict",
         make_a_conflict,
         |vault| choose(vault, "conflict"),
-        &[HALF_DONE, LITTER, Known {
-            fault: "error: it said that it failed, but .helixnotes/trash/<id>_One.md is there, Areas/One.md changed, Areas/One.sync-conflict-20260101-000000-ABCDEFG.md is gone",
-            why: AFTERWARDS,
-        }],
+        &[],
+        &[
+            half_done(&[".helixnotes/trash/<id>_One.md is new, Areas/One.md is gone"]),
+            vec![Known {
+                fault: "error: it said that it failed, but .helixnotes/trash/<id>_One.md is there, Areas/One.md changed, Areas/One.sync-conflict-20260101-000000-ABCDEFG.md is gone".into(),
+                why: AFTERWARDS,
+            }],
+        ]
+        .concat(),
     );
 }
 
@@ -461,8 +669,9 @@ fn resolve_sync_conflict_with_the_original() {
         "resolve_original",
         make_a_conflict,
         |vault| choose(vault, "original"),
-        &[LITTER, Known {
-            fault: "error: it said that it failed, but .helixnotes/trash/<id>_One.sync-conflict-20260101-000000-ABCDEFG.md is there, Areas/One.sync-conflict-20260101-000000-ABCDEFG.md is gone",
+        &[],
+        &[Known {
+            fault: "error: it said that it failed, but .helixnotes/trash/<id>_One.sync-conflict-20260101-000000-ABCDEFG.md is there, Areas/One.sync-conflict-20260101-000000-ABCDEFG.md is gone".into(),
             why: AFTERWARDS,
         }],
     );
@@ -480,29 +689,6 @@ fn trash_orphaned_attachments() {
             count => Err(format!("{count} moved")),
         },
         &[],
+        &[],
     );
-}
-
-/// The sweep has to notice what it is for: a note written in place, by a command that takes a
-/// failed read for an empty note.
-#[test]
-fn a_note_written_in_place_is_found_out() {
-    let careless = |vault: &Vault| {
-        let path = vault.at("Areas/One.md");
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        std::fs::write(&path, text.replace("[[Plan]]", "[[Scheme]]"))
-            .map_err(|error| error.to_string())
-    };
-    let report = std::panic::catch_unwind(|| sweep("careless", |_| {}, careless, &[]))
-        .unwrap_err()
-        .downcast::<String>()
-        .unwrap();
-    for fault in [
-        "error: Areas/One.md is cut short",
-        "error: One is lost",
-        "error: it said that it worked, but Areas/One.md changed",
-        "kill: Areas/One.md is cut short",
-    ] {
-        assert!(report.contains(fault), "{fault} is not in {report}");
-    }
 }

@@ -1,5 +1,7 @@
 //! Every command that changes files in the vault is swept, or says here why it is not.
 
+#![cfg(test)]
+
 use std::collections::BTreeSet;
 use std::path::Path;
 

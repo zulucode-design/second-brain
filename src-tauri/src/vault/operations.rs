@@ -1201,15 +1201,7 @@ fn delete_note_inner(
     };
     if let Some(index) = quick_access_index {
         quick_access.remove(index);
-        if let Err(error) = save_quick_access_entries(vault_path, &quick_access) {
-            // The last step of a save can fail with the new list in place.
-            return Err(match restore_quick_access() {
-                Ok(()) => error,
-                Err(rollback_error) => format!(
-                    "Repair required: {error}. Quick Access rollback also failed: {rollback_error}"
-                ),
-            });
-        }
+        save_quick_access_entries(vault_path, &quick_access)?;
     }
 
     let filename = src
@@ -1625,7 +1617,9 @@ fn is_walked_note(entry: &walkdir::DirEntry) -> Result<bool, String> {
 fn linking_notes(vault_path: &str) -> Result<Vec<PathBuf>, String> {
     let helixnotes = helixnotes_dir(vault_path);
     let mut notes = Vec::new();
+    // Sorted, so that a change that is cut off leaves the same notes changed on every filesystem.
     for entry in WalkDir::new(vault_path)
+        .sort_by_file_name()
         .into_iter()
         .filter_entry(|entry| !is_hidden(entry.path()) && !entry.path().starts_with(&helixnotes))
     {
@@ -1783,17 +1777,15 @@ fn rewrite_linking_notes(
             } else {
                 replace_linked_note(&path, &result)
             };
-            // Listed even when it failed: the last step of a replacement can fail with the new
-            // text in place.
-            update.notes.push(RewrittenNote {
-                path: path.clone(),
-                before: content,
-                after: result,
-            });
             if let Err(error) = written {
                 let error = format!("Could not update links in {}: {error}", path.display());
                 return Err(undo(update, error));
             }
+            update.notes.push(RewrittenNote {
+                path,
+                before: content,
+                after: result,
+            });
         }
     }
     Ok(update)
@@ -2344,7 +2336,7 @@ fn relocate_notebook(
 
     let mut notes = Vec::new();
     let mut rewrites = Vec::new();
-    for entry in WalkDir::new(src) {
+    for entry in WalkDir::new(src).sort_by_file_name() {
         let entry = entry.map_err(|error| format!("Could not scan notebook: {error}"))?;
         let path = entry.path();
         if !is_walked_note(&entry)? {
@@ -3914,6 +3906,35 @@ mod tests {
 
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(fs::read_to_string(&real).unwrap(), "See [[Renamed]].");
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn links_change_in_notes_with_any_name_the_filesystem_takes() {
+        let vault = scaffolded_vault("rename-backlink-names");
+        let vault_str = vault.to_string_lossy().to_string();
+        let target = create_note(&vault_str, Some("Projects"), "Target").unwrap();
+        #[cfg_attr(any(windows, target_os = "macos"), allow(unused_mut))]
+        let mut linked = vec![vault.join("Areas").join("n".repeat(251) + ".md")];
+        // macOS refuses such a name itself.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            linked.push(
+                vault
+                    .join("Areas")
+                    .join(std::ffi::OsStr::from_bytes(b"caf\xe9.md")),
+            );
+        }
+        for path in &linked {
+            fs::write(path, "See [[Target]].").unwrap();
+        }
+
+        super::rename_note(&target.path, "Renamed", &vault_str).unwrap();
+
+        for path in &linked {
+            assert_eq!(fs::read_to_string(path).unwrap(), "See [[Renamed]].");
+        }
         fs::remove_dir_all(vault).unwrap();
     }
 

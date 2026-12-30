@@ -100,9 +100,7 @@ fn stage(
     name: Name,
     fill: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    // Sync ignores hidden `.tmp` files. Without the file's name in it, which may be as long as the
-    // filesystem allows.
-    let temporary = path.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let temporary = path.with_file_name(temporary_name());
     fill(&temporary)
         .and_then(|()| match name {
             Name::Any => atomic_replace(&temporary, path),
@@ -111,11 +109,17 @@ fn stage(
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&temporary);
         })?;
-    sync_folder_of(path).inspect_err(|_| {
-        if name == Name::Free {
-            let _ = std::fs::remove_file(path);
+    match (name, sync_folder_of(path)) {
+        // The old file is gone, so nothing may be reported as failed.
+        (Name::Any, Err(error)) => {
+            log::warn!("A power cut may undo the last change of {path:?}: {error}");
+            Ok(())
         }
-    })
+        (Name::Free, synced) => synced.inspect_err(|_| {
+            let _ = std::fs::remove_file(path);
+        }),
+        (Name::Any, Ok(())) => Ok(()),
+    }
 }
 
 fn copy_synced(source: &Path, copy: &Path) -> std::io::Result<()> {
@@ -172,95 +176,103 @@ pub fn sync_folder_of(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A name for a file that is not finished yet. Sync ignores hidden `.tmp` files. Not made from the
+/// name of the finished file, which may be as long as the filesystem allows, or not be UTF-8.
+pub fn temporary_name() -> String {
+    format!(".{}.tmp", uuid::Uuid::new_v4())
+}
+
 /// Move a finished file to `destination` in one step, so that nobody sees a part of it there, and
-/// only if that name is free: otherwise this fails with `AlreadyExists`.
+/// only if that name is free: otherwise this fails with `AlreadyExists`. After any failure the
+/// file is still at `source`.
 ///
 /// The caller syncs the destination's directory.
 #[cfg(not(windows))]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the name is claimed first, and the claim is this function's own"
-)]
 pub fn publish_new(source: &Path, destination: &Path) -> std::io::Result<()> {
-    match std::fs::hard_link(source, destination) {
-        Ok(()) => {
-            // The file has its name. A second one for it in the caller's scratch folder is litter.
-            let _ = std::fs::remove_file(source);
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
-        // shortcut: a filesystem without hard links (exFAT, some network mounts) shows an empty
-        // file for a moment, use renameat2 with RENAME_NOREPLACE if that proves to matter.
-        Err(_) => {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(destination)?;
-            std::fs::rename(source, destination).inspect_err(|_| {
-                let _ = std::fs::remove_file(destination);
-            })
-        }
+    match rename_exclusive(source, destination) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Err(error),
+        // Not every filesystem has it: NFS and some FUSE mounts do not. Those that have no hard
+        // links either are refused, because nothing else is both one step and sure not to replace.
+        Err(_) => std::fs::hard_link(source, destination)?,
     }
+    // The file has its name. A second one for it in the caller's scratch folder is litter.
+    let _ = std::fs::remove_file(source);
+    Ok(())
 }
 
-#[cfg(windows)]
-pub fn publish_new(source: &Path, destination: &Path) -> std::io::Result<()> {
-    move_file(source, destination, 0)
-}
-
-/// Give a folder another name or place in one step, and only if that name is free: otherwise this
-/// fails with `AlreadyExists`. `fs::rename` would take the place of an empty folder.
-#[cfg(target_os = "linux")]
-pub fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
+/// A rename that fails when the new name is taken, which `std::fs` does not have.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_exclusive(source: &Path, destination: &Path) -> std::io::Result<()> {
     use std::ffi::{c_char, c_int, c_uint, CString};
     use std::os::unix::ffi::OsStrExt;
 
-    const AT_FDCWD: c_int = -100;
-    const RENAME_NOREPLACE: c_uint = 1;
-    const EINVAL: i32 = 22;
-    const ENOSYS: i32 = 38;
-
-    extern "C" {
-        fn renameat2(
-            source_dir: c_int,
-            source: *const c_char,
-            destination_dir: c_int,
-            destination: *const c_char,
-            flags: c_uint,
-        ) -> c_int;
-    }
-
-    let from = CString::new(source.as_os_str().as_bytes())?;
-    let to = CString::new(destination.as_os_str().as_bytes())?;
-    // SAFETY: both strings are NUL-terminated and remain alive for the call.
-    let result = unsafe {
-        renameat2(
-            AT_FDCWD,
-            from.as_ptr(),
-            AT_FDCWD,
-            to.as_ptr(),
-            RENAME_NOREPLACE,
-        )
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let destination = CString::new(destination.as_os_str().as_bytes())?;
+    #[cfg(target_os = "linux")]
+    let result = {
+        extern "C" {
+            fn renameat2(
+                from_dir: c_int,
+                from: *const c_char,
+                to_dir: c_int,
+                to: *const c_char,
+                flags: c_uint,
+            ) -> c_int;
+        }
+        const AT_FDCWD: c_int = -100;
+        const RENAME_NOREPLACE: c_uint = 1;
+        // SAFETY: both strings are NUL-terminated and remain alive for the call.
+        unsafe {
+            renameat2(
+                AT_FDCWD,
+                source.as_ptr(),
+                AT_FDCWD,
+                destination.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let result = {
+        extern "C" {
+            fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+        }
+        const RENAME_EXCL: c_uint = 4;
+        // SAFETY: both strings are NUL-terminated and remain alive for the call.
+        unsafe { renamex_np(source.as_ptr(), destination.as_ptr(), RENAME_EXCL) }
     };
     if result == 0 {
-        return Ok(());
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
-    let error = std::io::Error::last_os_error();
-    match error.raw_os_error() {
-        // Some network and FUSE filesystems do not know the flag.
-        Some(EINVAL | ENOSYS) => rename_if_free(source, destination),
-        _ => Err(error),
-    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn rename_exclusive(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(windows)]
-pub fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
+pub fn publish_new(source: &Path, destination: &Path) -> std::io::Result<()> {
     move_file(source, destination, 0)
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+/// Give a file or folder another name or place, and only if that name is free: otherwise this fails
+/// with `AlreadyExists`. `fs::rename` would take the place of a file or of an empty folder.
 pub fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
-    rename_if_free(source, destination)
+    match publish_new(source, destination) {
+        // A folder has no hard links, which a filesystem without the one-step rename needs.
+        #[cfg(not(windows))]
+        Err(error)
+            if error.kind() != std::io::ErrorKind::AlreadyExists
+                && std::fs::symlink_metadata(source).is_ok_and(|found| found.is_dir()) =>
+        {
+            rename_folder_if_free(source, destination)
+        }
+        result => result,
+    }
 }
 
 // shortcut: an empty folder that appears between the two steps is replaced, use the system's own
@@ -270,7 +282,7 @@ pub fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
     clippy::disallowed_methods,
     reason = "the name was free one step before"
 )]
-fn rename_if_free(source: &Path, destination: &Path) -> std::io::Result<()> {
+fn rename_folder_if_free(source: &Path, destination: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(destination) {
         Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -401,6 +413,58 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// On filesystems with and without a rename that replaces nothing, and with and without hard
+    /// links, whatever step the app dies in or sees fail.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn publish_new_never_shows_a_part_of_the_file() {
+        use crate::fault_sweep::libc_hooks::{watch, without, Fault};
+        for missing in [&[][..], &["publish"], &["link"], &["publish", "link"]] {
+            for step in 0..6 {
+                for fault in [Fault::None, Fault::Error(step), Fault::Kill(step)] {
+                    let dir = scratch();
+                    let (source, note) = (dir.join("copy"), dir.join("note.md"));
+                    std::fs::write(&source, b"whole").unwrap();
+                    let run = without(missing, || {
+                        watch(std::slice::from_ref(&dir), fault, false, || {
+                            publish_new(&source, &note)
+                        })
+                    });
+                    let read = |path: &Path| std::fs::read(path).ok();
+                    let case = format!("{step} of {:?}, without {missing:?}", run.steps);
+                    if let Some(bytes) = read(&note) {
+                        assert_eq!(bytes, b"whole", "{case}");
+                    }
+                    if run.result.is_err() || missing.len() == 2 {
+                        assert_eq!(read(&source).as_deref(), Some(&b"whole"[..]), "{case}");
+                        assert_eq!(read(&note), None, "{case}");
+                    }
+                    std::fs::remove_dir_all(dir).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replace_takes_every_name_the_filesystem_takes() {
+        let dir = scratch();
+        #[cfg_attr(any(windows, target_os = "macos"), allow(unused_mut))]
+        let mut names = vec![std::ffi::OsString::from("n".repeat(251) + ".md")];
+        // macOS refuses such a name itself.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            names.push(std::ffi::OsStr::from_bytes(b"caf\xe9.md").to_owned());
+        }
+        for name in names {
+            let path = dir.join(name);
+            std::fs::write(&path, b"old").unwrap();
+            replace(&path, b"new", Mode::Shared).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_copy_of_a_read_only_file_replaces_one_only_where_it_may() {
         let dir = scratch();
@@ -430,8 +494,18 @@ pub(crate) mod tests {
         type Rename = fn(&Path, &Path) -> std::io::Result<()>;
         let renames: &[Rename] = &[
             rename_new,
-            #[cfg(not(windows))]
-            rename_if_free,
+            // A filesystem without the one-step rename.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            |source, destination| {
+                use crate::fault_sweep::libc_hooks::{watch, without, Fault};
+                let folder = [source.parent().unwrap().to_path_buf()];
+                without(&["publish"], || {
+                    watch(&folder, Fault::None, false, || {
+                        rename_new(source, destination)
+                    })
+                    .result
+                })
+            },
         ];
         for rename in renames {
             let dir = scratch();

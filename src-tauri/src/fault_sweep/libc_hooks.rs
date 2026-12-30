@@ -10,6 +10,8 @@
 //! on disk that no step accounts for is reported by [`Watched::unseen`], and
 //! `every_file_call_of_std_is_a_step` fails if the standard library starts using another function.
 
+#![cfg(test)]
+
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr, OsStr};
@@ -53,6 +55,7 @@ struct Watch {
 }
 
 thread_local! {
+    static WITHOUT: Cell<&'static [&'static str]> = const { Cell::new(&[]) };
     static WATCHING: Cell<bool> = const { Cell::new(false) };
     static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
 }
@@ -92,6 +95,14 @@ pub fn watch<T>(
         steps: watch.steps,
         unseen: watch.unseen,
     }
+}
+
+/// Run `operation` as if the filesystem had no such steps, by the word they start with: each fails.
+pub fn without<T>(steps: &'static [&'static str], operation: impl FnOnce() -> T) -> T {
+    WITHOUT.set(steps);
+    let result = operation();
+    WITHOUT.set(&[]);
+    result
 }
 
 pub fn files(roots: &[PathBuf]) -> Files {
@@ -170,6 +181,9 @@ fn turn(what: &str, paths: &[Option<PathBuf>]) -> Turn {
         let step = format!("{what} {}", names.join(" -> "));
         watch.note_unseen(&step);
         watch.steps.push(step);
+        if WITHOUT.get().contains(&what) {
+            return Turn::Fail;
+        }
         let half = what == "write";
         match watch.fault {
             Fault::Error(at) if at == watch.steps.len() && half => Turn::Half,
@@ -307,7 +321,7 @@ hook!("chmod", fn chmod(path: *const c_char, mode: u32) -> c_int, -1, [path_of(p
 hook!("chmod", fn fchmod(fd: c_int, mode: u32) -> c_int, -1, [path_of_fd(fd)]);
 hook!("resize", fn ftruncate64(fd: c_int, size: i64) -> c_int, -1, [path_of_fd(fd)]);
 hook!("rename", fn rename(from: *const c_char, to: *const c_char) -> c_int, -1, [path_of(from), path_of(to)]);
-hook!("rename", fn renameat2(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: u32) -> c_int, -1, [path_at(from_dir, from), path_at(to_dir, to)]);
+hook!("publish", fn renameat2(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: u32) -> c_int, -1, [path_at(from_dir, from), path_at(to_dir, to)]);
 hook!("link", fn link(from: *const c_char, to: *const c_char) -> c_int, -1, [path_of(from), path_of(to)]);
 hook!("link", fn linkat(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: c_int) -> c_int, -1, [path_at(from_dir, from), path_at(to_dir, to)]);
 hook!("symlink", fn symlink(target: *const c_char, path: *const c_char) -> c_int, -1, [path_of(path)]);
@@ -390,7 +404,7 @@ mod tests {
     #[test]
     fn every_file_call_of_std_is_a_step() {
         type Call = fn(&Path) -> std::io::Result<()>;
-        let calls: [(&str, Call); 25] = [
+        let calls: [(&str, Call); 24] = [
             ("read", |at| fs::read(at.join("one")).map(drop)),
             ("read_to_string", |at| {
                 fs::read_to_string(at.join("one")).map(drop)
@@ -448,9 +462,6 @@ mod tests {
             }),
             ("remove_file", |at| fs::remove_file(at.join("one"))),
             ("remove_dir_all", |at| fs::remove_dir_all(at.join("full"))),
-            ("durable::rename_new", |at| {
-                crate::durable::rename_new(&at.join("full"), &at.join("new"))
-            }),
             ("durable::replace", |at| {
                 crate::durable::replace(&at.join("one"), b"x", crate::durable::Mode::Shared)
                     .map_err(std::io::Error::other)

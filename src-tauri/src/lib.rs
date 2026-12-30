@@ -14,7 +14,6 @@ mod commands;
 mod diagnostic_export;
 mod durable;
 mod events;
-#[cfg(test)]
 mod fault_sweep;
 mod history;
 mod hotkey;

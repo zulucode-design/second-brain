@@ -1,6 +1,8 @@
 //! Run a command once for every file step it takes, with that step failing or the process dying
 //! in it, and check what is left in the vault each time.
 
+#![cfg(test)]
+
 use super::libc_hooks::{changes_files, watch, Fault};
 use crate::state::AppState;
 use crate::types::AppConfig;
@@ -10,9 +12,10 @@ use std::rc::Rc;
 use tauri::Manager;
 
 /// A fault the sweep is known to find: the test fails when it no longer does, or finds another.
+#[derive(Clone)]
 pub struct Known {
-    /// The line the sweep reports.
-    pub fault: &'static str,
+    /// The whole line the sweep reports, which names every file that is not as it should be.
+    pub fault: String,
     /// The issue it belongs to, or what happens and why it is still there.
     pub why: &'static str,
 }
@@ -29,19 +32,20 @@ pub type App = tauri::App<tauri::test::MockRuntime>;
 /// Every file of the vault and of its machine-local state by portable path, with ids and times
 /// that differ from run to run replaced. A folder has no text.
 pub type Tree = BTreeMap<String, Option<String>>;
+type Json = serde_json::Value;
 
 const MACHINE: &str = "machine/";
-/// When every note of the vault was made.
-const MADE: &str = "2026-01-01T00:00:00Z";
 const STAGING: &str = ".helixnotes/staging/";
 const RELOCATION: &str = "machine/relocation/";
-/// Written by opening a vault, or telling the user what happened. No operation answers for them.
-const NOT_COMPARED: [&str; 4] = [
-    ".helixnotes/.gitignore",
-    ".helixnotes/settings.json",
-    ".helixnotes/vault_id",
-    "machine/repair_issues.json",
-];
+const NOT_THE_APPS: &str = "not the app's";
+/// What the report says of a note that is cut short or mixed up.
+const NO_WHOLE_TEXT: &str = "has neither its old nor its new text";
+/// What the user was told, which is in no expected state. Only has to be whole.
+const TOLD: &str = "machine/repair_issues.json";
+/// Differs from vault to vault.
+const VAULT_ID: &str = ".helixnotes/vault_id";
+/// What a notebook carries while it is moved: it names the recovery record.
+const MOVE_MARKER: &str = "/.helixnotes-directory-move-";
 
 const NOTES: [(&str, &str); 7] = [
     ("Projects/Plan.md", "The plan itself. See [[Free]]."),
@@ -66,7 +70,6 @@ const NOTES: [(&str, &str); 7] = [
     ("Resources/Plan 1.md", "Somebody else's note."),
 ];
 
-const NOT_THE_APPS: &str = "not the app's";
 /// Files the app did not write, next to where it writes its own and named like them.
 const FOREIGN: [&str; 8] = [
     "Projects/.Plan.md.tmp",
@@ -118,7 +121,7 @@ impl Vault {
             let category = path.split('/').next().unwrap();
             vault.write(
                 path,
-                &format!("---\nid: id-{title}\ntitle: {title}\ncategory: {category}\ncreated: {MADE}\nmodified: {MADE}\n---\n{body}\n\nThe end.\n"),
+                &format!("---\nid: id-{title}\ntitle: {title}\ncategory: {category}\ncreated: 2026-01-01T00:00:00Z\nmodified: 2026-01-01T00:00:00Z\n---\n{body}\n\nThe end.\n"),
             );
         }
         for (path, text) in STATE {
@@ -127,6 +130,8 @@ impl Vault {
         for path in FOREIGN {
             vault.write(path, NOT_THE_APPS);
         }
+        // Makes the files that every vault has once it was open.
+        assert_eq!(vault.start(), [""; 0]);
         vault
     }
 
@@ -157,31 +162,31 @@ impl Vault {
     }
 
     fn tree(&self) -> Tree {
-        super::libc_hooks::files(&self.roots())
+        let mut files: Vec<_> = super::libc_hooks::files(&self.roots())
             .into_iter()
             .map(|(path, bytes)| {
-                let text = bytes.map(|bytes| {
-                    // The app may write the same JSON with other spacing.
-                    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                        return json.to_string();
-                    }
-                    // A new note has a new id.
-                    without_ids(&String::from_utf8_lossy(&bytes))
-                        .lines()
-                        .filter(|line| !line.starts_with("modified:"))
-                        // Only a new note was made at another time than the vault's.
-                        .filter(|line| !line.starts_with("created:") || line.contains(MADE))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                });
-                (self.name(&path), text)
+                let name = self.name(&path);
+                let text = bytes.map(|bytes| comparable(&name, bytes));
+                (name, text)
             })
-            .filter(|(path, text)| {
-                !NOT_COMPARED.contains(&path.as_str())
-                    // The app makes and drops its own folders as it needs them.
-                    && (text.is_some() || !path.starts_with('.') && !path.starts_with("machine"))
+            .filter(|(path, text)| match text {
+                Some(text) => path != TOLD || serde_json::from_str::<Json>(text).is_err(),
+                // The app makes and drops its own folders as it needs them, but not one per run.
+                None => {
+                    path.contains("<id>") || !path.starts_with('.') && !path.starts_with("machine")
+                }
             })
-            .collect()
+            .collect();
+        files.sort();
+        let mut tree = Tree::new();
+        for (mut path, text) in files {
+            // Two files whose names differ in an id only.
+            while tree.contains_key(&path) {
+                path.insert_str(path.rfind('/').map_or(0, |at| at + 1), "another ");
+            }
+            tree.insert(path, text);
+        }
+        tree
     }
 
     fn name(&self, path: &Path) -> String {
@@ -228,13 +233,15 @@ impl Drop for Vault {
     }
 }
 
+const UUID: &str = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}";
+const TIME: &str = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|\+00:00)";
+
 fn without_ids(text: &str) -> String {
     use std::sync::LazyLock;
     static ID: LazyLock<regex::Regex> = LazyLock::new(|| {
-        let uuid = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}";
         let snapshot = r"\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d";
         regex::Regex::new(&format!(
-            r"{uuid}|{snapshot}|\d{{17}}|\d{{14}}|\d{{8}}-\d{{6}}-[0-9A-F]{{7}}"
+            r"{UUID}|{snapshot}|\d{{17}}|\d{{14}}|\d{{8}}-\d{{6}}-[0-9A-F]{{7}}"
         ))
         .unwrap()
     });
@@ -244,26 +251,217 @@ fn without_ids(text: &str) -> String {
     ID.replace_all(text, "<id>").into_owned()
 }
 
+/// The content of a file, with nothing left out but the spacing of JSON and the time that a note
+/// was last changed, as long as that is one. A note with an id of the app's own making was made by
+/// the operation, so its id and the time of its making are left out too.
+fn comparable(path: &str, bytes: Vec<u8>) -> String {
+    use std::sync::LazyLock;
+    static MODIFIED: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(&format!(
+            r#"\A(---\n([^-\n].*\n)*?modified: )['"]?{TIME}['"]?\n"#
+        ))
+        .unwrap()
+    });
+    static MADE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(&format!(
+            r#"\A---\nid: (?<quote>"?){UUID}(?<between>"?\n([^-\n].*\n)*?)created: {TIME}\n"#
+        ))
+        .unwrap()
+    });
+    let text = String::from_utf8(bytes).unwrap_or_else(|error| format!("not UTF-8: {error:?}"));
+    if path == VAULT_ID {
+        return without_ids(&text);
+    }
+    if path.ends_with(".json") {
+        return serde_json::from_str::<Json>(&text).map_or(text, |json| json.to_string());
+    }
+    let text = MADE.replace(&text, "---\nid: $quote<id>${between}created: <time>\n");
+    MODIFIED.replace(&text, "$1<time>\n").into_owned()
+}
+
 fn is_note(path: &str) -> bool {
     path.ends_with(".md") && !path.starts_with(STAGING)
 }
 
-/// Every note here starts and ends like this, whatever happened to its links and title.
-fn is_whole(text: &str) -> bool {
-    text.starts_with("---\nid: ") && text.ends_with("\nThe end.")
+fn is_recovery(path: &str) -> bool {
+    !FOREIGN.contains(&path)
+        && (path.starts_with(STAGING) || path.starts_with(RELOCATION) || path.contains(MOVE_MARKER))
 }
 
-fn is_recovery(path: &str) -> bool {
-    path.starts_with(STAGING) || path.starts_with(RELOCATION)
+/// Whether an operation left something for the next start.
+fn is_recorded(tree: &Tree) -> bool {
+    tree.keys().any(|path| is_recovery(path))
 }
 
 /// The tree without what waits for the next start.
 fn settled(tree: &Tree) -> Tree {
     let mut tree = tree.clone();
-    tree.retain(|path, _| !is_recovery(path) || FOREIGN.contains(&path.as_str()));
-    // A notebook being moved carries a marker that names its recovery record.
-    tree.retain(|path, _| !path.contains("/.helixnotes-directory-move-"));
+    tree.retain(|path, _| !is_recovery(path));
     tree
+}
+
+/// The line of a note's text that names it. Every note here has it at the same place.
+fn id_of(text: &str) -> &str {
+    text.lines().nth(1).unwrap_or_default()
+}
+
+/// A text that a note may have besides its old one: the note's title, and what is replaced in the
+/// old text by what. An operation that changes a note in two steps gives it two. For a note that the
+/// operation makes, a title that no note has, and the whole text in place of nothing.
+pub type NewText = (&'static str, &'static [(&'static str, &'static str)]);
+
+/// The states an operation may leave, whatever fault it meets.
+struct Expected {
+    before: Tree,
+    after: Tree,
+    /// Every whole text that each note may have. Never taken from what the operation wrote.
+    texts: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Expected {
+    fn new(before: Tree, after: Tree, new_texts: &[NewText]) -> Self {
+        let mut texts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (path, text) in &before {
+            if let (true, Some(text)) = (is_note(path), text) {
+                let id = id_of(text).to_string();
+                texts.entry(id).or_default().insert(text.clone());
+            }
+        }
+        for (title, changes) in new_texts {
+            let id = format!("id: id-{title}");
+            let mut old_texts = before.values().flatten().filter(|text| id_of(text) == id);
+            let mut text = old_texts.next().cloned().unwrap_or_default();
+            for (old, new) in *changes {
+                assert!(text.contains(old), "{title} has no {old}");
+                text = text.replace(old, new);
+            }
+            let of_the_note = texts.entry(id_of(&text).to_string()).or_default();
+            assert!(of_the_note.insert(text));
+        }
+        Self {
+            before,
+            after,
+            texts,
+        }
+    }
+
+    /// The notes that were there before, which must not be lost.
+    fn old_notes(&self) -> impl Iterator<Item = (&String, &BTreeSet<String>)> {
+        let is_old = |id: &str| self.before.values().flatten().any(|text| id_of(text) == id);
+        self.texts.iter().filter(move |(id, _)| is_old(id))
+    }
+
+    /// Whether a note has a whole text that it may have.
+    fn allows(&self, text: &str) -> bool {
+        let texts = self.texts.get(id_of(text));
+        texts.is_some_and(|texts| texts.contains(text))
+    }
+
+    /// Every path that is there before or after, except those of notes and of what waits for the
+    /// next start.
+    fn other_paths(&self) -> impl Iterator<Item = &String> {
+        let new = self
+            .after
+            .keys()
+            .filter(|path| !self.before.contains_key(*path));
+        self.before
+            .keys()
+            .chain(new)
+            .filter(|path| !is_note(path) && !is_recovery(path))
+    }
+
+    /// What is wrong with the files that are not notes: each has to be what it was before or what
+    /// it is after, and one that is taken along to be in one of its two places.
+    fn other_damage(&self, now: &Tree) -> Vec<String> {
+        let mut found = Vec::new();
+        for path in self.other_paths() {
+            let (now_there, old, new) =
+                (now.get(path), self.before.get(path), self.after.get(path));
+            if now_there != old && now_there != new {
+                found.push(match now_there {
+                    Some(_) => format!("{path} is neither the old nor the new one"),
+                    None => format!("{path} is lost"),
+                });
+            } else if let (None, Some(text)) = (now_there, old) {
+                let name = path.rsplit('/').next();
+                let moved_to = self.after.iter().find(|(to, moved)| {
+                    !self.before.contains_key(*to)
+                        && to.rsplit('/').next() == name
+                        && *moved == text
+                });
+                if moved_to.is_some_and(|(to, _)| now.get(to) != Some(text)) {
+                    found.push(format!("{path} is lost on its way"));
+                }
+            }
+        }
+        found
+    }
+
+    /// What must hold after any fault, before the next start as well as after it.
+    fn damage(&self, now: &Tree) -> Vec<String> {
+        let mut found = Vec::new();
+        for (path, text) in now.iter().filter(|(path, _)| is_note(path)) {
+            if text.as_ref().is_some_and(|text| !self.allows(text)) {
+                found.push(format!("{path} {NO_WHOLE_TEXT}"));
+            }
+        }
+        for (id, texts) in self.old_notes() {
+            // A copy in staging counts until the next start has put it back or swept it away.
+            let mut notes = now.iter().filter(|(path, _)| path.ends_with(".md"));
+            if !notes.any(|(_, text)| text.as_ref().is_some_and(|text| texts.contains(text))) {
+                found.push(format!("{} is lost", id.trim_start_matches("id: id-")));
+            }
+        }
+        found.extend(self.other_damage(now));
+        found
+    }
+
+    /// How the files differ from both the old and the new state, once the next start is done with
+    /// them: every file that is there and in neither, and then every file that is not the old one.
+    fn unfinished(&self, now: &Tree) -> Vec<String> {
+        let (before, after) = (&self.before, &self.after);
+        let is_known = |path: &String| before.contains_key(path) || after.contains_key(path);
+        let mut found: Vec<_> = now
+            .keys()
+            .filter(|path| !is_known(path))
+            .map(|path| format!("{path} is left behind"))
+            .collect();
+        let mut known = now.clone();
+        known.retain(|path, _| is_known(path));
+        if known == *before || known == *after {
+            return found;
+        }
+        let paths: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+        let changed: Vec<_> = paths
+            .into_iter()
+            .filter(|path| known.get(*path) != before.get(*path))
+            .map(|path| match known.get(path) {
+                None => format!("{path} is gone"),
+                now if now == after.get(path) => format!("{path} is new"),
+                Some(_) => format!("{path} is in between"),
+            })
+            .collect();
+        let copies = |tree: &Tree| visible(tree).into_iter().map(|(id, _)| id);
+        let twice: Vec<_> = self
+            .texts
+            .keys()
+            .filter(|id| {
+                let count = |tree: &Tree| copies(tree).filter(|copy| copy == *id).count();
+                count(&known) > count(before).max(count(after))
+            })
+            .map(|id| id.trim_start_matches("id: id-"))
+            .collect();
+        found.push(if twice.is_empty() {
+            format!("the operation is half done: {}", changed.join(", "))
+        } else {
+            format!(
+                "{} is there twice: {}",
+                twice.join(", "),
+                changed.join(", ")
+            )
+        });
+        found
+    }
 }
 
 /// The first few differences, for a person to read.
@@ -280,123 +478,43 @@ fn difference(now: &Tree, expected: &Tree) -> String {
     lines.join(", ")
 }
 
-/// What must hold after any fault, before the next start as well as after it.
-fn damage(now: &Tree, before: &Tree, after: &Tree) -> Vec<String> {
-    let mut found = Vec::new();
-    for (path, text) in now.iter().filter(|(path, _)| is_note(path)) {
-        // A new one is whole when it is what the operation makes of it.
-        let made = after.get(path) == Some(text);
-        if text.as_ref().is_some_and(|text| !made && !is_whole(text)) {
-            found.push(format!("{path} is cut short"));
-        }
-    }
-    for (path, _) in NOTES {
-        let title = Path::new(path).file_stem().unwrap().to_str().unwrap();
-        let id = format!("id: id-{title}\n");
-        // A copy in staging counts until the next start has put it back or swept it away.
-        let kept = now
-            .iter()
-            .filter(|(path, _)| path.ends_with(".md"))
-            .filter_map(|(_, text)| text.as_ref())
-            .any(|text| text.contains(&id) && is_whole(text));
-        if !kept {
-            found.push(format!("{title} is lost"));
-        }
-    }
-    for path in FOREIGN {
-        if now.get(path) != before.get(path) {
-            // A notebook takes the files in it along.
-            let moved = after.get(path) != before.get(path)
-                && now.iter().any(|(at, text)| {
-                    at.rsplit('/').next() == path.rsplit('/').next()
-                        && text.as_deref() == Some(NOT_THE_APPS)
-                });
-            if !moved {
-                found.push(format!("{path}, which is not the app's, did not survive"));
-            }
-        }
-    }
-    for (path, _) in STATE {
-        let now = now.get(path);
-        if now != before.get(path) && now != after.get(path) {
-            found.push(format!("{path} is neither the old nor the new one"));
-        }
-    }
-    found
-}
-
-/// How the files differ from both the old and the new state, once the next start is done with
-/// them. That some are old and others new is one finding, whichever they are.
-fn unfinished(now: &Tree, before: &Tree, after: &Tree) -> Vec<String> {
-    let mut found = Vec::new();
-    for (path, _) in NOTES {
-        let title = Path::new(path).file_stem().unwrap().to_str().unwrap();
-        let id = format!("id: id-{title}\n");
-        let copies = |tree: &Tree| {
-            tree.iter()
-                .filter(|(path, _)| is_note(path))
-                .filter(|(_, text)| text.as_ref().is_some_and(|text| text.contains(&id)))
-                .count()
-        };
-        if copies(now) > copies(before).max(copies(after)) {
-            found.push(format!("{title} is there twice"));
-        }
-    }
-    let mut known = now.clone();
-    known.retain(|path, _| before.contains_key(path) || after.contains_key(path));
-    for path in now.keys().filter(|path| !known.contains_key(*path)) {
-        found.push(if path.ends_with(".<id>.tmp") {
-            "a temporary file of the app is left behind".to_string()
-        } else {
-            format!("{path} is left behind")
-        });
-    }
-    if found.is_empty() && known != *before && known != *after {
-        found.push("the operation is half done".to_string());
-    }
-    found
-}
-
 /// Everything wrong with the vault after a run, or nothing.
 fn check(
     vault: &Vault,
     fault: Fault,
     failed: bool,
-    before: &Tree,
-    after: &Tree,
+    expected: &Expected,
     settled_before: &mut Settled,
 ) -> Vec<String> {
     let now = vault.tree();
-    let mut found = damage(&now, before, after);
+    let mut found = expected.damage(&now);
     let killed = matches!(fault, Fault::Kill(_));
-    let recorded = now
-        .keys()
-        .any(|path| is_recovery(path) && !FOREIGN.contains(&path.as_str()));
+    let (said, state) = if failed {
+        ("it said that it failed", &expected.before)
+    } else {
+        ("it said that it worked", &expected.after)
+    };
     if !killed {
-        let (said, expected) = if failed {
-            ("it said that it failed", before)
-        } else {
-            ("it said that it worked", after)
-        };
+        // Its recovery record may still be there, as long as the next start then clears it away.
         let settled = settled(&now);
-        // A failure may leave its recovery record, as long as the next start then settles it.
-        if settled != self::settled(expected) && !(recorded && failed) {
-            found.push(format!("{said}, but {}", difference(&settled, expected)));
+        if settled != *state {
+            found.push(format!("{said}, but {}", difference(&settled, state)));
         }
-        if !recorded {
+        if !is_recorded(&now) {
             return found;
         }
     }
     // Most steps only read, so that many runs end with the same files.
     let later = settled_before
-        .entry((killed || failed, now))
+        .entry((killed, failed, now))
         .or_insert_with(|| {
             let warnings = vault.start();
             let now = vault.tree();
-            let mut later = damage(&now, before, after);
-            later.extend(unfinished(&now, before, after));
-            if !killed && !failed && later.is_empty() && now != *after {
-                later.push("what it did is undone".to_string());
+            let mut later = expected.damage(&now);
+            if killed {
+                later.extend(expected.unfinished(&now));
+            } else if now != *state {
+                later.push(format!("{said}, but {}", difference(&now, state)));
             }
             if !warnings.is_empty() {
                 later.push(format!("there is a warning: {}", warnings.join("; ")));
@@ -411,8 +529,85 @@ fn check(
     found
 }
 
-/// What the next start makes of files that a run left, by whether the run may have done nothing.
-type Settled = BTreeMap<(bool, Tree), Vec<String>>;
+/// What a user may do to the notes in a file manager, or another program, before the next start.
+#[derive(Clone, Copy, Debug)]
+enum Meanwhile {
+    Deleted,
+    Renamed,
+    Edited,
+}
+
+/// The id and text of every note that can be seen.
+fn visible(tree: &Tree) -> Vec<(String, String)> {
+    tree.iter()
+        .filter(|(path, _)| is_note(path))
+        .filter_map(|(_, text)| text.clone())
+        .map(|text| (id_of(&text).to_string(), text))
+        .collect()
+}
+
+/// Everything wrong once the vault is opened again after `meanwhile` happened to every note that
+/// could be seen: each has to be as the user left it, and none may come back.
+fn check_meanwhile(vault: &Vault, meanwhile: Meanwhile, expected: &Expected) -> Vec<String> {
+    let seen = visible(&vault.tree());
+    for (path, _) in super::libc_hooks::files(&vault.roots()) {
+        if !is_note(&vault.name(&path)) || path.is_dir() {
+            continue;
+        }
+        match meanwhile {
+            Meanwhile::Deleted => std::fs::remove_file(path).unwrap(),
+            Meanwhile::Renamed => {
+                let name = path.file_name().unwrap().to_str().unwrap();
+                std::fs::rename(&path, path.with_file_name(format!("New {name}"))).unwrap();
+            }
+            Meanwhile::Edited => {
+                let text = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(path, format!("{text}\nEdited.\n")).unwrap();
+            }
+        }
+    }
+    let left = visible(&vault.tree());
+    let warnings = vault.start();
+    let now = vault.tree();
+    let mut found = expected.other_damage(&now);
+    let mut others = visible(&now);
+    for note in left {
+        match others.iter().position(|other| *other == note) {
+            Some(at) => drop(others.swap_remove(at)),
+            None => found.push(format!("{} is not as the user left it", note.0)),
+        }
+    }
+    for (id, text) in others {
+        if seen.iter().any(|(seen, _)| *seen == id) {
+            found.push(format!("{id} is back"));
+        } else if !expected.allows(&text) {
+            // The only copy waited for the start to put it back.
+            found.push(format!("{id} {NO_WHOLE_TEXT}"));
+        }
+    }
+    for (id, _) in expected.old_notes() {
+        let is_seen = |notes: &[(String, String)]| notes.iter().any(|(note, _)| note == id);
+        if !is_seen(&seen) && !is_seen(&visible(&now)) {
+            found.push(format!("{id} is lost"));
+        }
+    }
+    if !warnings.is_empty() {
+        found.push(format!("there is a warning: {}", warnings.join("; ")));
+    }
+    found
+        .into_iter()
+        .map(|line| {
+            let line = line.replace(&format!("{}/", vault.root.display()), "");
+            let line = line.replace(&format!("{}/", vault.machine.display()), MACHINE);
+            let line = without_ids(&line);
+            format!("after a start with every note {meanwhile:?} {line}")
+        })
+        .collect()
+}
+
+/// What the next start makes of files that a run left, by whether it was killed and whether it said
+/// that it failed.
+type Settled = BTreeMap<(bool, bool, Tree), Vec<String>>;
 
 /// Run `operation` in a vault where `meanwhile` acts before each step, and return what the
 /// operation says and what is then in the vault.
@@ -454,11 +649,14 @@ pub fn interrupt(prepare: impl Fn(&Path), operation: impl Fn(&Path), check: impl
 }
 
 /// Sweep `operation`, after `prepare` has set the vault up for it, and hold what it finds against
-/// `known`. Returns the vault as it is when no step fails. Set `SWEEP_PRINT` to see every case.
+/// `known`. Each note has to keep its whole old text, or have a whole one of `new_texts`, and
+/// nothing in `known` can excuse it. Returns the vault as it is when no step fails. Set
+/// `SWEEP_PRINT` to see every case.
 pub fn sweep(
     name: &str,
     prepare: impl Fn(&Vault),
     operation: impl Fn(&Vault) -> Result<(), String>,
+    new_texts: &[NewText],
     known: &[Known],
 ) -> Tree {
     let app = Rc::new(tauri::test::mock_app());
@@ -476,7 +674,21 @@ pub fn sweep(
     );
     let after = vault.tree();
     assert_ne!(before, after, "{name} changes the vault");
-    assert_eq!(damage(&after, &before, &after), [""; 0]);
+    let expected = Expected::new(before, after, new_texts);
+    assert_eq!(expected.damage(&expected.before), [""; 0]);
+    assert_eq!(expected.damage(&expected.after), [""; 0]);
+    let foreign = |text: &&String| *text == NOT_THE_APPS;
+    assert_eq!(
+        expected.after.values().flatten().filter(foreign).count(),
+        FOREIGN.len(),
+        "{name} keeps every file that is not the app's"
+    );
+    for known in known {
+        assert!(
+            !known.fault.contains(NO_WHOLE_TEXT) && !known.fault.contains("is lost"),
+            "nothing excuses damage"
+        );
+    }
     let steps: Vec<_> = clean
         .steps
         .iter()
@@ -490,16 +702,32 @@ pub fn sweep(
     // Each finding, with the steps that lead to it.
     let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut settled = Settled::new();
+    let mut meanwhile: BTreeMap<Tree, Vec<String>> = BTreeMap::new();
     for (step, at) in steps.iter().zip(1..) {
         for (mode, fault) in [("error", Fault::Error(at)), ("kill", Fault::Kill(at))] {
             if mode == "kill" && !changes_files(step) {
                 continue;
             }
-            let vault = Vault::new(name, &app);
-            prepare(&vault);
-            let run = watch(&vault.roots(), fault, false, || operation(&vault));
-            let failed = run.result.is_err();
-            for line in check(&vault, fault, failed, &before, &after, &mut settled) {
+            let run = || {
+                let vault = Vault::new(name, &app);
+                prepare(&vault);
+                let run = watch(&vault.roots(), fault, false, || operation(&vault));
+                (vault, run.result.is_err())
+            };
+            let (vault, failed) = run();
+            let left = vault.tree();
+            let mut lines = check(&vault, fault, failed, &expected, &mut settled);
+            // Without a record in it, a start has nothing to do to the notes.
+            if is_recorded(&left) {
+                let later = meanwhile.entry(left).or_insert_with(|| {
+                    [Meanwhile::Deleted, Meanwhile::Renamed, Meanwhile::Edited]
+                        .into_iter()
+                        .flat_map(|meanwhile| check_meanwhile(&run().0, meanwhile, &expected))
+                        .collect()
+                });
+                lines.extend(later.iter().cloned());
+            }
+            for line in lines {
                 let steps = found.entry(format!("{mode}: {line}")).or_default();
                 steps.push(format!("{at} {step}"));
             }
@@ -519,7 +747,7 @@ pub fn sweep(
     }
     let new: Vec<_> = found
         .iter()
-        .filter(|(fault, _)| !known.iter().any(|known| known.fault == *fault))
+        .filter(|(fault, _)| !known.iter().any(|known| known.fault == **fault))
         .map(report)
         .collect();
     assert!(
@@ -529,11 +757,11 @@ pub fn sweep(
     );
     for known in known {
         assert!(
-            found.contains_key(known.fault),
+            found.contains_key(&known.fault),
             "{name} no longer has this fault, so take it off the list: {} ({})",
             known.fault,
             known.why,
         );
     }
-    after
+    expected.after
 }
