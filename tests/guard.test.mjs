@@ -51,6 +51,47 @@ test('guard-allow on the line above excuses a hit, for its own rule and with a r
   assert.deepEqual(newExceptions(tree({ [A]: comment + comment }), tree({ [B]: comment })), [{ path: A, line: 2, rule: 'raw-write', reason: 'a reason' }]);
 });
 
+test('a rule on syntax sees no text, and text hides no code from it', () => {
+  const at = (path, lines) => found('editor-update-flag', { [path]: lines.join('\n') }, {}).map((hit) => Number(hit.split(':')[1]));
+  assert.deepEqual(at('src/a.ts', [
+    'e.setContent(`<p>${name}, :) hello</p>`);',
+    "e.setContent(')', { emitUpdate: false });",
+    "const text = 'it\\'s e.setContent(html)' + \"e.setContent(html)\"; // e.setContent(html)",
+    'const both = `e.setContent(html) ${e.setContent(html)} ${`${`}`} e.setContent(html)`}`;',
+    "const pattern = /[/'\"`]e.setContent\\(html\\)/g; e.setContent(html);",
+    "const half = (a + b) / 2; const url = 'https://x'; e.setContent(html); const third = n++ / 3;",
+    "const open = 'src/**'; e.setContent(html); /* e.setContent(html)",
+    "e.setContent(html) don't */ e.setContent(html);",
+    'if (x) return /`/.test(y); e.setContent(html);',
+  ]), [1, 4, 5, 6, 7, 8, 9]);
+  assert.deepEqual(at('src/A.svelte', [
+    '<script lang="ts">',
+    "  const tag = '<p>'; e.setContent(html);",
+    '</script>',
+    "<p title=\"e.setContent(html)\">It's e.setContent(html)</p> <!-- { e.setContent(html) -->",
+    "{#if it}<button class=\"a {b}\" onclick={() => e.setContent(html)}>Don't</button>{:else if /`/.test(it)}`{/if}",
+    '<style>p::after { content: "e.setContent(html)"; }</style>',
+    '{@html e.setContent(html)}',
+  ]), [2, 5, 7]);
+});
+
+test('a field, an argument or a statement for tests only hides nothing after it', () => {
+  const after = (text) => found('raw-write', { [A]: `${text}\n${write}` }, {}).length;
+  for (const text of [
+    'struct A {\n    #[cfg(test)]\n    hook: Option<Box<dyn Fn() + Send>>,\n}',
+    'fn a() {\n    A {\n        #[cfg(test)]\n        hook: None,\n    };\n}',
+    'fn a() -> bool {\n    #[cfg(test)]\n    if tests::FAIL.with(|fail| fail.get()) {\n        return false;\n    }\n    true\n}',
+    'enum A {\n    B,\n    #[cfg(test)]\n    C\n}',
+    '#[cfg(test)]\nuse a::{b, c};',
+    '#[cfg(test)]\nfn a<A, B>(a: A) -> Result<A, B> where A: C {\n    b()\n}',
+    '#[cfg(test)]\npub(crate) const NAME: &str = "x";',
+  ]) {
+    assert.equal(after(text), 1, text);
+  }
+  assert.equal(after(`#[cfg(test)]\npub(crate) mod tests {\n    ${write}}`), 1);
+  assert.equal(after(`#[cfg(test)]\nimpl<A, B> C<A, B> for D {\n    ${write}}`), 1);
+});
+
 const FORMS = 'docs/agents/defects/forms.json';
 const form = (id, more = {}) => ({ id, title: `Title of ${id}`, rule: 'Do the right thing.', signs: '', globs: ['src/**'], helper: '', count: 2, p1: 0, block: { state: 'part', by: ['test:it holds'], left: 'x' }, ...more });
 const listed = (forms, files = {}) => tree({
@@ -81,7 +122,12 @@ test('a block must exist', () => {
   for (const by of ['test:it', 'test:helper', 'test:skipped', 'ci:verify', 'clippy:std::fs::write', 'issue:294', 'guard:raw-write', 'hope:x']) {
     assert.match(problems([form('race/a', block('part', [by]))]).join(), /does not exist/, by);
   }
-  assert.deepEqual(problems([form('race/a', block('part', ['clippy:std::fs::write']))], [], { 'src-tauri/clippy.toml': 'disallowed-methods = ["std::fs::write"]' }), []);
+  const clippy = (text) => problems([form('race/a', block('part', ['clippy:std::fs::write']))], [], { 'src-tauri/clippy.toml': text }).length;
+  assert.equal(clippy('disallowed-methods = [{ reason = "see #294", path = "std::fs::write" }]'), 0);
+  assert.equal(clippy('disallowed-methods = [ # "std::fs::write",\n]'), 1);
+  const cites = (name, files) => problems([form('race/a', block('part', [`test:${name}`]))], [], files).length;
+  for (const text of ["// test('gone', () => {});", "test('gone', { skip: true }, () => {});", "const code = `test('gone', f)`;"]) assert.equal(cites('gone', { 'tests/b.test.mjs': text }), 1, text);
+  for (const text of ['// #[test]\n// fn gone() {}', '#[ignore]\n#[test]\nfn gone() {}', '/*\n#[test]\nfn gone() {}\n*/']) assert.equal(cites('gone', { [B]: text }), 1, text);
 });
 
 test('a rule and the list name each other', () => {

@@ -1,4 +1,6 @@
 // The list of known mistakes: the check that nothing in it is lost, and the guide made from it.
+import { bannedPaths, maskScript, rustFiles } from './source.mjs';
+
 export const FORMS = 'docs/agents/defects/forms.json';
 export const CHECKLIST = 'docs/agents/defect-checklist.md';
 const words = (text) => text.split(/\s+/).filter(Boolean).length;
@@ -29,13 +31,18 @@ export function checkForms(files, base) {
     else for (const count of ['count', 'p1']) if (form[count] < old[count]) problems.push(`${old.id}: ${count} fell from ${old[count]} to ${form[count]}`);
   }
 
-  const text = (test) => [...files].filter(([path]) => test.test(path)).map(([, content]) => content).join('\n');
-  const [workflows, clippy] = [text(/^\.github\/workflows\//), text(/(?:^|\/)\.?clippy\.toml$/)];
+  const workflows = [...files].filter(([path]) => path.startsWith('.github/workflows/')).map(([, text]) => text).join('\n');
+  const bans = new Set(bannedPaths(files));
+  // Only a test that runs counts: not one in a comment or a text, and not a skipped one.
   const tests = new Set([
-    ...[...text(/^tests\/.*\.mjs$/).matchAll(/\btest\(\s*(['"`])((?:\\.|(?!\1).)+)\1/g)]
+    ...[...files].filter(([path]) => /^tests\/.*\.mjs$/.test(path)).flatMap(([path, text]) => {
+      const code = maskScript(path, text);
+      return [...text.matchAll(/\btest\(\s*(['"`])((?:\\.|(?!\1).)+)\1(?!\s*,\s*\{\s*skip: true)/g)].filter((match) => code[match.index] === 't');
+    })
       // `${platform}: it holds` runs once per platform, so its fixed part is the name to cite.
       .flatMap((match) => match[2].replace(/\\(.)/g, '$1').split(/\$\{[^}]*\}/).map((part) => part.replace(/^[:\s]+/, ''))),
-    ...[...text(/^src-tauri\/src\/.*\.rs$/).matchAll(/#\[(?:tokio::)?test\b[^\]]*\]\s*(?:#\[(?!ignore)[^\n]*\]\s*)*(?:async )?fn (\w+)/g)].map((match) => match[1]),
+    ...rustFiles(files).flatMap(({ tests: code }) => [...code.matchAll(/((?:#\[[^\]]*\]\s*)+)(?:async )?fn (\w+)/g)])
+      .filter(([, attributes]) => /#\[(?:tokio::)?test\b/.test(attributes) && !/#\[ignore\b/.test(attributes)).map((match) => match[2]),
   ]);
   const claimed = claims(files);
   for (const [rule, ids] of claimed) {
@@ -45,7 +52,7 @@ export function checkForms(files, base) {
     guard: (name, id) => claimed.get(name)?.includes(id),
     test: (name) => tests.has(name),
     ci: (name) => new RegExp(`^  ${name}:`, 'm').test(workflows),
-    clippy: (name) => clippy.includes(`"${name}"`),
+    clippy: (name) => bans.has(name),
   };
   for (const form of forms) {
     const complain = (what) => problems.push(`${form.id}: ${what}`);

@@ -1,10 +1,8 @@
-import { lineAt, rustFiles, squeeze } from '../source.mjs';
+import { bannedPaths, lineAt, rustFiles, squeeze } from '../source.mjs';
 import { STATE, stateLocks } from '../locks.mjs';
 import { ORDER } from './lock-order.mjs';
 
 const BANNED = /#!?\[(?:cfg_attr\([^\]]*?)?\b(?:allow|expect)\([^\]]*\bclippy::(?:disallowed_\w+|await_holding_\w+)[^\]]*\]/g;
-const bans = (files) => [...files].filter(([path]) => /(^|\/)\.?clippy\.toml$/.test(path))
-  .flatMap(([, text]) => [...text.replace(/^\s*#.*$/gm, '').matchAll(/"((?:\w+::)+\w+)"/g)].map((match) => match[1]));
 const order = (files) => JSON.parse(files.get(ORDER) ?? '{"order":[]}').order;
 
 export default {
@@ -24,8 +22,8 @@ export default {
       const sample = path.match(/^tests\/fixtures\/guard\/([^/]+)\/([^/]+)$/);
       if (sample && !files.has(path) && !rules.includes(sample[1])) gone(`sample ${sample[1]}/${sample[2]}`);
     }
-    const kept = new Set(bans(files));
-    for (const ban of new Set(bans(base))) if (!kept.has(ban)) gone(`clippy ${ban}`);
+    const kept = new Set(bannedPaths(files));
+    for (const ban of new Set(bannedPaths(base))) if (!kept.has(ban)) gone(`clippy ${ban}`);
     const [now, locks] = [order(files), stateLocks(files.get(STATE))];
     const before = order(base).filter((lock) => now.includes(lock) || locks.includes(lock));
     const after = now.filter((lock) => before.includes(lock));

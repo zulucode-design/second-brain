@@ -4,7 +4,6 @@
 const blank = (text) => text.split('\n').map((line) => ' '.repeat(line.length)).join('\n');
 
 const RUST_SKIP = /\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?:\b(?:br|b|r))?(#*)"|'(?:\\u\{[^}]*\}|\\?[^\n])'/g;
-const JS_SKIP = /(?<=^|[\s;,({])\/\/[^\n]*|\/\*[\s\S]*?\*\/|<!--[\s\S]*?-->/gm;
 
 /** Rust source with comments, strings and character literals blanked. */
 export function maskRust(text) {
@@ -30,7 +29,83 @@ export function maskRust(text) {
   return out + text.slice(from);
 }
 
-export const maskScript = (text) => text.replace(JS_SKIP, blank);
+// A slash after one of these starts a regular expression, and after anything else it divides.
+const BEFORE_REGEX = /(?:^|[(,=:[!&|?{}<>;*%~^]|(?<!\+)\+|(?<!-)-|\b(?:return|typeof|case|in|of|delete|void|throw|new|else|do|await|yield))$/;
+const REGEX = /\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\//y;
+const QUOTED = /'(?:\\[^]|[^'\\\n])*'?|"(?:\\[^]|[^"\\\n])*"?/y;
+const SCRIPT_COMMENT = /\/\/[^\n]*|\/\*[^]*?(?:\*\/|$)/y;
+const MARKUP = /<!--[^]*?-->|<style\b[^]*?<\/style>|<script\b[^>]*>|\{(?:[#/:@]\w*)?/g;
+
+/**
+ * JavaScript, TypeScript or Svelte with comments, the inside of strings, templates and regular
+ * expressions, and Svelte's markup blanked. Quotes stay, so a text still counts as an argument.
+ */
+export function maskScript(path, text) {
+  let at = text.startsWith('#!') ? text.indexOf('\n') : 0;
+  let out = ' '.repeat(at);
+  const keep = (end) => { out += text.slice(at, end); at = end; };
+  const hide = (end) => { out += blank(text.slice(at, end)); at = end; };
+  const match = (pattern) => { pattern.lastIndex = at; return pattern.exec(text)?.[0].length ?? 0; };
+
+  const template = () => {
+    keep(at + 1);
+    let end = at;
+    while (end < text.length && text[end] !== '`') {
+      if (text.startsWith('${', end)) {
+        hide(end);
+        keep(end + 2);
+        code();
+        keep(at + 1);
+        end = at;
+      } else end += text[end] === '\\' ? 2 : 1;
+    }
+    hide(end);
+    keep(at + 1);
+  };
+  /** Reads code up to the brace that closes the one before it, or to the end of its script. */
+  const code = () => {
+    let depth = 0;
+    // The end of the last code before a slash, which tells what the slash is.
+    let before = at;
+    for (let length; at < text.length && !text.startsWith('</script', at); ) {
+      const char = text[at];
+      if (/\s/.test(char)) { keep(at + 1); continue; }
+      if (char === '/' && (length = match(SCRIPT_COMMENT))) { hide(at + length); continue; }
+      if (char === '}' && (depth -= 1) < 0) return;
+      if (char === '{') depth += 1;
+      const inside = /['"]/.test(char) ? match(QUOTED) : char === '/' && BEFORE_REGEX.test(text.slice(Math.max(0, before - 12), before)) ? match(REGEX) : 0;
+      if (char === '`') template();
+      else if (inside > 1) {
+        keep(at + 1);
+        hide(at + inside - 2);
+        keep(at + 1);
+      } else keep(at + 1);
+      before = at;
+    }
+  };
+
+  if (!path.endsWith('.svelte')) {
+    // A brace too many ends one round, and the rest is still code.
+    while (at < text.length) { code(); keep(at + 1); }
+    return out;
+  }
+  for (let found; (MARKUP.lastIndex = at, found = MARKUP.exec(text)); ) {
+    const [mark] = found;
+    hide(found.index);
+    if (mark[0] === '{') keep(at + 1);
+    hide(found.index + mark.length);
+    if (mark[0] === '{' || mark.startsWith('<script')) {
+      code();
+      if (mark[0] === '{') keep(at + 1);
+    }
+  }
+  hide(text.length);
+  return out;
+}
+
+/** What clippy.toml bans. A path in a comment is not banned. */
+export const bannedPaths = (files) => [...files].filter(([path]) => /(?:^|\/)\.?clippy\.toml$/.test(path))
+  .flatMap(([, text]) => [...text.replace(/("[^"\n]*")|#[^\n]*/g, '$1').matchAll(/"((?:\w+::)+\w+)"/g)].map((match) => match[1]));
 
 /** The offset just past the bracket that closes the one at `open`. */
 export function closing(code, open) {
@@ -47,11 +122,15 @@ export function closing(code, open) {
 /** The parts of masked Rust that only test builds compile, as [start, end] offsets. */
 function testRanges(code) {
   const ranges = [];
-  const attribute = /#\[(?:cfg\((?:all\()?test\b|(?:tokio::)?test\b)/g;
+  const attribute = /(?:#\[[^\]]*\]\s*)*?#\[(?:cfg\((?:all\()?test\b|(?:tokio::)?test\b)/g;
+  const item = /^(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|extern|default)\s+)*(?:const|static|fn|mod|use|impl|struct|enum|trait|type|let|thread_local|macro_rules)\b/;
   for (let match; (match = attribute.exec(code)); ) {
-    let at = closing(code, match.index + 1);
-    while (at < code.length && !/[;{]/.test(code[at])) at = /[([]/.test(code[at]) ? closing(code, at) : at + 1;
-    const end = code[at] === '{' ? closing(code, at) : at + 1;
+    let at = match.index;
+    for (; code[at] === '#'; at += code.slice(at).search(/\S|$/)) at = closing(code, at + 1);
+    // A field, an argument or a match arm ends at its comma, or with the braces around it.
+    const ends = item.test(code.slice(at, at + 80)) ? /[;{]/ : /[;{},)]/;
+    while (at < code.length && !ends.test(code[at])) at = /[([]/.test(code[at]) ? closing(code, at) : at + 1;
+    const end = code[at] === '{' ? closing(code, at) : /[})]/.test(code[at]) ? at : at + 1;
     ranges.push([match.index, end]);
     attribute.lastIndex = end;
   }
@@ -103,8 +182,8 @@ export const rustStatements = (pattern, skip = () => false) => (files) =>
 
 /** A rule's scan over the app's and the scripts' JavaScript, TypeScript and Svelte. */
 export const scriptStatements = (pattern, roots) => (files) =>
-  [...files].filter(([path]) => /\.(mjs|js|ts|svelte)$/.test(path) && roots.some((root) => path.startsWith(root)))
-    .flatMap(([path, text]) => statementHits(path, text, maskScript(text), pattern));
+  [...files].filter(([path]) => /\.(?:[cm]?[jt]s|svelte)$/.test(path) && roots.some((root) => path.startsWith(root)))
+    .flatMap(([path, text]) => statementHits(path, text, maskScript(path, text), pattern));
 
 /** Splits at the commas that are not inside brackets. */
 export function splitArguments(text) {
