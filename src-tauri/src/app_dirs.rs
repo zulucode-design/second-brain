@@ -74,7 +74,7 @@ fn move_children(from: &Path, to: &Path) -> io::Result<()> {
         let entry = entry?;
         let target = to.join(entry.file_name());
         if !target.exists() {
-            match fs::rename(entry.path(), &target) {
+            match crate::durable::rename_new(&entry.path(), &target) {
                 // A second launch racing this one moved it first.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 result => result?,

@@ -1,8 +1,5 @@
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
-use std::fs::File;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -136,18 +133,14 @@ impl RepairStatus {
 }
 
 /// The ledger records what went wrong on *this* machine, so it lives outside the vault
-/// alongside the rest of the machine-local state. All three paths share a parent, which
-/// is what keeps the rename dance below atomic.
+/// alongside the rest of the machine-local state.
 fn ledger_path(vault_path: &str) -> Result<PathBuf, String> {
     crate::machine_local::repair_ledger_path(Path::new(vault_path))
 }
 
+/// Where earlier builds put the ledger for a moment while they saved a new one.
 fn backup_path(vault_path: &str) -> Result<PathBuf, String> {
     ledger_path(vault_path).map(|path| path.with_extension("json.backup"))
-}
-
-fn temporary_path(vault_path: &str) -> Result<PathBuf, String> {
-    ledger_path(vault_path).map(|path| path.with_extension("json.tmp"))
 }
 
 /// Where the ledger lives, for showing the user in a repair warning. Falls back to the
@@ -163,7 +156,7 @@ pub fn load(vault_path: &str) -> Result<RepairStatus, String> {
     let path = ledger_path(vault_path)?;
     let backup = backup_path(vault_path)?;
     if !path.exists() && backup.exists() {
-        fs::rename(&backup, &path).map_err(|error| error.to_string())?;
+        crate::durable::rename_new(&backup, &path).map_err(|error| error.to_string())?;
     }
     if !path.exists() {
         return Ok(RepairStatus::default());
@@ -184,41 +177,7 @@ pub fn save(vault_path: &str, status: &RepairStatus) -> Result<(), String> {
         }
     }
     let data = serde_json::to_vec_pretty(status).map_err(|error| error.to_string())?;
-    let temporary = temporary_path(vault_path)?;
-    let backup = backup_path(vault_path)?;
-    let _ = fs::remove_file(&temporary);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .map_err(|error| error.to_string())?;
-    file.write_all(&data).map_err(|error| error.to_string())?;
-    file.sync_all().map_err(|error| error.to_string())?;
-    drop(file);
-
-    if path.exists() {
-        let _ = fs::remove_file(&backup);
-        fs::rename(&path, &backup).map_err(|error| error.to_string())?;
-    }
-    if let Err(error) = fs::rename(&temporary, &path) {
-        if backup.exists() {
-            let _ = fs::rename(&backup, &path);
-        }
-        let _ = fs::remove_file(&temporary);
-        return Err(error.to_string());
-    }
-    let _ = fs::remove_file(backup);
-    sync_parent(&path).map_err(|error| error.to_string())
-}
-
-#[cfg(unix)]
-fn sync_parent(path: &Path) -> std::io::Result<()> {
-    File::open(path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_parent(_path: &Path) -> std::io::Result<()> {
-    Ok(())
+    crate::durable::replace(&path, &data, crate::durable::Mode::Shared)
 }
 
 #[cfg(test)]

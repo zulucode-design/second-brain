@@ -92,7 +92,7 @@ impl OllamaEmbeddingBackend {
         if let Some(client) = self.client.get() {
             return Ok(client);
         }
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::tls::blocking_client_builder()
             .connect_timeout(crate::ai_health::REQUEST_CONNECT_TIMEOUT)
             .timeout(crate::ai_health::REQUEST_STALL_TIMEOUT)
             .build()

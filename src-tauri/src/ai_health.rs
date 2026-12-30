@@ -309,7 +309,7 @@ pub async fn probe(target: &AiBackendTarget) -> AiStatus {
 async fn probe_with_timeout(target: &AiBackendTarget, timeout: Duration) -> AiStatus {
     let base_url = target.id().endpoint.as_str();
     let model = target.id().model.as_str();
-    let client = match reqwest::Client::builder().timeout(timeout).build() {
+    let client = match crate::tls::client_builder().timeout(timeout).build() {
         Ok(client) => client,
         Err(e) => {
             return AiStatus::unavailable_for(

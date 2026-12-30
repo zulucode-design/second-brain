@@ -442,7 +442,11 @@ impl SearchIndex {
                     Index::open_or_create(dir, schema.clone()).map_err(|e| e.to_string())?
                 }
             };
-            let _ = fs::write(&version_path, INDEX_SCHEMA_VERSION);
+            let _ = crate::durable::replace(
+                &version_path,
+                INDEX_SCHEMA_VERSION.as_bytes(),
+                crate::durable::Mode::Shared,
+            );
             idx
         };
 

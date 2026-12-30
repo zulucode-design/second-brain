@@ -19,7 +19,7 @@ use crate::types::AiStreamEvent;
 /// Building it can fail: on Linux it reads the system's certificates and fails when there are
 /// none. The request then reports AI as unavailable, with the reason.
 fn client() -> Result<Client, String> {
-    Client::builder()
+    crate::tls::client_builder()
         .connect_timeout(crate::ai_health::REQUEST_CONNECT_TIMEOUT)
         .read_timeout(crate::ai_health::REQUEST_STALL_TIMEOUT)
         .build()
