@@ -3,6 +3,7 @@
 //   pnpm guard                      check HEAD and the working tree against the merge base with origin/main
 //   pnpm guard --base <ref>         compare with another commit
 //   pnpm guard --head <ref>         check that commit, without the working tree
+//   pnpm guard --staged             check what the next commit would hold, without the working tree
 //   pnpm guard --rules-from <ref>   use the rules of that commit instead, so a branch cannot weaken them
 //   pnpm guard --exceptions         list the guard-allow comments this change adds
 //   pnpm guard --guide [paths...]   print the known mistakes that matter for those files (default: the changed ones)
@@ -30,22 +31,34 @@ function runRulesOf(ref, options) {
       mkdirSync(dirname(join(folder, name)), { recursive: true });
       writeFileSync(join(folder, name), git(['show', `${ref}:${name}`]));
     }
-    const pass = [...['base', 'head'].flatMap((name) => (options[name] ? [`--${name}`, options[name]] : [])), ...(options.json ? ['--json'] : [])];
+    const pass = [...['base', 'head'].flatMap((name) => (options[name] ? [`--${name}`, options[name]] : [])), ...['staged', 'json'].flatMap((name) => (options[name] ? [`--${name}`] : []))];
     return spawnSync(process.execPath, [join(folder, 'scripts/guard.mjs'), ...pass], { stdio: 'inherit' }).status ?? 2;
   } finally {
     rmSync(folder, { recursive: true, force: true });
   }
 }
 
+const mergeBase = (heads) => git(['merge-base', 'origin/main', ...heads]).toString().trim();
+/** The commit that is being merged into HEAD, if any: what it brings is not this branch's own change. */
+const merging = () => {
+  try {
+    return [commit('MERGE_HEAD')];
+  } catch {
+    return [];
+  }
+};
+
 async function run() {
   const { values: options, positionals } = parseArgs({
     allowPositionals: true,
-    options: { base: { type: 'string' }, head: { type: 'string' }, 'rules-from': { type: 'string' }, exceptions: { type: 'boolean' }, guide: { type: 'boolean' }, json: { type: 'boolean' } },
+    options: { base: { type: 'string' }, head: { type: 'string' }, staged: { type: 'boolean' }, 'rules-from': { type: 'string' }, exceptions: { type: 'boolean' }, guide: { type: 'boolean' }, json: { type: 'boolean' } },
   });
   if (options['rules-from']) return runRulesOf(options['rules-from'], options);
   if (positionals.length && !options.guide) throw new Error(`unexpected argument: ${positionals[0]}`);
-  const head = options.head && commit(options.head);
-  const base = options.base ? commit(options.base) : git(['merge-base', 'origin/main', head ?? 'HEAD']).toString().trim();
+  if (options.staged && options.head) throw new Error('--staged and --head name two different things to check');
+  // The commit hook gets the index of that commit from git, so the tree is the one the commit will hold.
+  const head = options.staged ? git(['write-tree']).toString().trim() : options.head && commit(options.head);
+  const base = options.base ? commit(options.base) : mergeBase(options.head ? [head] : ['HEAD', ...merging()]);
   const { files, base: before, changed } = readTrees(base, head);
 
   if (options.guide) {

@@ -173,6 +173,61 @@ test('pnpm guard judges commits and the working tree', (t) => {
   git('checkout', '-q', '.');
 });
 
+test('--staged judges what would be committed, whatever the working copy holds', (t) => {
+  const { root, git, put, commit, guard } = makeRepository(t);
+  const allowed = write.replace('    fs', '    // guard-allow raw-write: a scratch file\n    fs');
+  put(B, write);
+  git('add', '-A');
+  put(B, 'fn save() {}\n');
+  assert.equal(guard().status, 0);
+  assert.equal(guard('--staged').status, 1);
+  assert.equal(guard('--staged', '--rules-from', 'origin/main').status, 1);
+  const report = JSON.parse(guard('--staged', '--json').stdout);
+  assert.deepEqual([report.problems[0].path, report.head], [B, git('write-tree')]);
+
+  put(B, allowed);
+  git('add', '-A');
+  put(B, write);
+  put('src-tauri/src/untracked.rs', write);
+  put('src/staged.ts', '');
+  git('add', 'src/staged.ts');
+  rmSync(join(root, 'src/staged.ts'));
+  assert.match(guard('--staged', '--guide').stdout, /\(half-applied\/write-in-place\)/);
+  assert.equal(guard().status, 1);
+  assert.equal(guard('--staged').status, 0);
+  assert.match(guard('--staged', '--exceptions').stdout, /b\.rs:2 {2}raw-write/);
+
+  // The list of known mistakes is read from the index too.
+  const list = readFileSync(join(repo, 'docs/agents/defect-checklist.md'), 'utf8');
+  put('docs/agents/defect-checklist.md', list + 'word '.repeat(701));
+  git('add', 'docs');
+  put('docs/agents/defect-checklist.md', list);
+  assert.match(guard('--staged').stdout, /it must exist and stay within 700/);
+  assert.equal(guard('--staged', '--head', 'HEAD').status, 2);
+  commit('x');
+});
+
+test('a merge being committed answers only for its own side', (t) => {
+  const { run, git, put, commit, guard } = makeRepository(t);
+  git('checkout', '-qb', 'topic');
+  put('src/a.ts', 'mine');
+  commit('topic');
+  git('checkout', '-q', 'main');
+  put('src/a.ts', 'theirs');
+  put(B, write);
+  git('update-ref', 'refs/remotes/origin/main', commit('main moved on'));
+  git('checkout', '-q', 'topic');
+  assert.notEqual(run('git', ['merge', '-q', 'main'], { env: { ...environment, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com' } }).status, 0);
+  assert.equal(guard('--staged').status, 2, 'an index with conflicts cannot be judged');
+  put('src/a.ts', 'both');
+  git('add', '-A');
+  assert.equal(guard('--staged').status, 0, guard('--staged').stdout);
+  assert.equal(guard().status, 0);
+  put('src-tauri/src/c.rs', write);
+  git('add', '-A');
+  assert.equal(guard('--staged').status, 1);
+});
+
 test('pnpm guard fails closed', (t) => {
   const { root, git, guard } = makeRepository(t);
   assert.equal(guard('--base', 'no-such-commit').status, 2);
@@ -247,6 +302,17 @@ test('the commit hook runs the guard, and installing sets it up only at the root
   const refused = run('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'bad']);
   assert.notEqual(refused.status, 0);
   assert.match(refused.stdout + refused.stderr, /raw-write/);
+
+  // Git hands the hook an index of its own for `commit -a` and `commit <path>`.
+  const attempt = (...args) => run('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'x', ...args]).status;
+  put(B, 'fn save() {}\n');
+  assert.notEqual(attempt(), 0, 'the staged write is what the commit would hold');
+  assert.equal(attempt('-a'), 0);
+  put(B, write);
+  put('note.txt', 'x');
+  git('add', 'note.txt');
+  assert.notEqual(attempt(B), 0);
+  assert.equal(attempt('note.txt'), 0, 'the bad working copy is not part of this commit');
 });
 
 test('the pull request text names the head and closes no issue by accident', () => {
