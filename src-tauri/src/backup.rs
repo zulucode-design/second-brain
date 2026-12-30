@@ -260,7 +260,8 @@ fn write_archive(vault: &Path, archive: &Path, include_attachments: bool) -> Res
     let walker = WalkDir::new(vault).into_iter().filter_entry(|entry| {
         let name = entry.file_name().to_string_lossy();
         let in_restore = entry.depth() != 1 || name == METADATA_DIR || restore_replaces(&name);
-        in_restore && (include_attachments || entry.path() != attachments_dir)
+        let is_wanted = include_attachments || entry.path() != attachments_dir;
+        in_restore && is_wanted && entry.path() != archive
     });
 
     for entry in walker {
@@ -1372,6 +1373,22 @@ mod tests {
                 done()
             }
         })
+    }
+
+    /// The folder of the backups can be in the vault.
+    #[test]
+    fn a_backup_does_not_have_a_part_of_itself_in_it() {
+        let (root, vault, _, _) = restore_fixture("backup-in-vault");
+        let backups = vault.join("Backups");
+        let backup = create_backup(vault.to_str().unwrap(), &backups, true).unwrap();
+        let archive = ZipArchive::new(fs::File::open(&backup.path).unwrap()).unwrap();
+        let itself: Vec<_> = archive
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .filter(|name| name.contains(UNFINISHED_PREFIX))
+            .collect();
+        assert_eq!(itself, [""; 0]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
