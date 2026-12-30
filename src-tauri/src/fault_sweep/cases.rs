@@ -78,8 +78,8 @@ fn rename_note() {
             twice("Plan", "Projects/Scheme.md is new"),
             half_done(&[
                 "Projects/Plan.md is gone, Projects/Scheme.md is new",
-                "Projects/Kit/Inner.md is new, Projects/Plan.md is gone, Projects/Scheme.md is new",
-                "Areas/Two.md is new, Projects/Kit/Inner.md is new, Projects/Plan.md is gone, Projects/Scheme.md is new",
+                "Areas/One.md is new, Projects/Plan.md is gone, Projects/Scheme.md is new",
+                "Areas/One.md is new, Areas/Two.md is new, Projects/Plan.md is gone, Projects/Scheme.md is new",
             ]),
             litter(&["Areas", "Projects/Kit"]),
         ]
@@ -112,8 +112,8 @@ fn rename_note_in_place() {
         &[
             half_done(&[
                 "Projects/Plan.md is new",
-                "Projects/Kit/Inner.md is new, Projects/Plan.md is new",
-                "Areas/Two.md is new, Projects/Kit/Inner.md is new, Projects/Plan.md is new",
+                "Areas/One.md is new, Projects/Plan.md is new",
+                "Areas/One.md is new, Areas/Two.md is new, Projects/Plan.md is new",
             ]),
             litter(&["Areas", "Projects/Kit"]),
         ]
@@ -143,7 +143,7 @@ fn move_note() {
             twice("Plan", "Resources/Plan.md is new"),
             half_done(&[
                 "Projects/Plan.md is gone, Resources/Plan.md is new",
-                "Areas/Two.md is new, Projects/Plan.md is gone, Resources/Plan.md is new",
+                "Areas/One.md is new, Projects/Plan.md is gone, Resources/Plan.md is new",
                 "Areas/One.md is new, Areas/Two.md is new, Projects/Plan.md is gone, Resources/Plan.md is new",
             ]),
             litter(&[".helixnotes", "Areas"]),
@@ -224,9 +224,9 @@ fn move_notebook() {
         &[
             half_done(&[
                 moved("in between", "in between", ""),
-                moved("new", "in between", ""),
-                moved("new", "in between", two),
-                moved("new", "new", two),
+                moved("in between", "new", ""),
+                moved("in between", "new", one),
+                moved("new", "new", one),
                 all_notes.clone(),
                 format!(".helixnotes/quick_access.json is new, {all_notes}"),
             ]),

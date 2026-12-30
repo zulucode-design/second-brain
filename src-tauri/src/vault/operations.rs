@@ -1631,7 +1631,9 @@ fn is_walked_note(entry: &walkdir::DirEntry) -> Result<bool, String> {
 fn linking_notes(vault_path: &str) -> Result<Vec<PathBuf>, String> {
     let helixnotes = helixnotes_dir(vault_path);
     let mut notes = Vec::new();
+    // Sorted, so that a change that is cut off leaves the same notes changed on every filesystem.
     for entry in WalkDir::new(vault_path)
+        .sort_by_file_name()
         .into_iter()
         .filter_entry(|entry| !is_hidden(entry.path()) && !entry.path().starts_with(&helixnotes))
     {
@@ -2289,7 +2291,7 @@ pub fn move_notebook_with_active(
     }
 
     let mut notes = Vec::new();
-    for entry in WalkDir::new(&src) {
+    for entry in WalkDir::new(&src).sort_by_file_name() {
         let entry = entry.map_err(|error| format!("Could not scan notebook: {error}"))?;
         let path = entry.path();
         if !is_walked_note(&entry)? {
