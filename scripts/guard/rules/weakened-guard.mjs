@@ -6,7 +6,7 @@ import { STATE, stateLocks } from '../locks.mjs';
 import { ORDER } from './lock-order.mjs';
 
 // The lints the project relies on, and the groups that hold them.
-const LINTS = String.raw`(?:disallowed_\w+|await_holding_\w+|let_underscore_\w+|all|style|suspicious|correctness)`;
+const LINTS = String.raw`(?:disallowed_\w+|await_holding_\w+|let_underscore_\w+|all|style|suspicious|correctness|restriction)`;
 const PLAIN = '(?:warnings|unused|unused_must_use)';
 const BANNED = new RegExp(String.raw`#!?\[(?:cfg_attr\([^\]]*?)?\b(?:allow|expect)\([^\]]*\b(?:clippy::${LINTS}|${PLAIN})\b[^\]]*\]`, 'g');
 const NAME = `["']?(?:${LINTS}|${PLAIN})["']?`;

@@ -1,5 +1,6 @@
 // Catches reqwest's `Client` and `ClientBuilder` made outside tls.rs, and `reqwest::get`.
-// Does not see a client that a derived `Default` makes, or another library.
+// Does not see a client that a derived `Default` makes or a builder under a name falls back to, a TLS setup made by
+// hand, or another library.
 import { rustStatements } from '../source.mjs';
 
 export default {

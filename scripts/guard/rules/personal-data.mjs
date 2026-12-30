@@ -1,7 +1,8 @@
 // Catches home paths and mounted disks with a user name, e-mail addresses, shell prompts, Tailscale addresses,
 // private host names, device ids of Syncthing and tokens of the services used here, in every text file of the tree.
-// Does not see the names of people and machines, a user name in another column, such as that of `ls -l`, addresses of
-// a home network, which the tests of the fetch rules use as samples, or what stands in a picture.
+// Does not see the names of people and machines, a user name in another column, such as that of `ls -l`, or after
+// `USER=`, a hardware address, addresses of a home network, which the tests of the fetch rules use as samples, or what
+// stands in a picture.
 import { lineAt } from '../source.mjs';
 
 const NOBODY = String.raw`(?!(?:user|username|you|me|name|u|someone|runner|runneradmin|verifier|example|public|default|shared|linuxbrew)\b)`;

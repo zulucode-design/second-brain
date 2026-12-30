@@ -1,6 +1,6 @@
 // Catches `.ok()`, `unwrap_or…`, `map_or…` and `is_ok_and` after a read or a parse, in one statement, and an `if let Ok`,
 // a `let … else` or a `match` that goes on without its error.
-// Does not see a result named first, or an error that is only logged.
+// Does not see a result named first, an error that is only logged, or a read that an `exists()` skips.
 import { matchHits, rustFiles, statementHits } from '../source.mjs';
 
 const READ = String.raw`(?:read_to_string\(|\bfs::read\(|\bFile::open\(|\bfrom_(?:str|slice|value|reader)\(|\.text\(\)|\.json\(\)|\.deserialize\(\))`;
