@@ -90,6 +90,19 @@ fn trash_path(vault: &Path, source: &Path) -> Result<PathBuf, String> {
     )))
 }
 
+/// Take from the conflict copy, which is about to become the note, the access that the note does
+/// not give.
+#[cfg(unix)]
+fn drop_wider_access(conflict: &Path, note: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path| std::fs::metadata(path).map(|found| found.permissions().mode());
+    let (copy, note) = (mode(conflict)?, mode(note)?);
+    if copy & note != copy {
+        std::fs::set_permissions(conflict, std::fs::Permissions::from_mode(copy & note))?;
+    }
+    Ok(())
+}
+
 fn resolve_files(vault: &Path, conflict: &Path, choice: ConflictChoice) -> Result<(), String> {
     let original = original_for_conflict(conflict)
         .ok_or_else(|| "Not a Syncthing conflict copy".to_string())?;
@@ -104,6 +117,11 @@ fn resolve_files(vault: &Path, conflict: &Path, choice: ConflictChoice) -> Resul
                 .map_err(|error| format!("Could not archive conflict copy: {error}"))?
         }
         ConflictChoice::Conflict => {
+            #[cfg(unix)]
+            if original.exists() {
+                drop_wider_access(conflict, &original)
+                    .map_err(|error| format!("Could not keep the note as private: {error}"))?;
+            }
             let archived = original
                 .exists()
                 .then(|| trash_path(vault, &original))
@@ -241,5 +259,22 @@ mod tests {
             .path();
         assert_eq!(std::fs::read_to_string(archived).unwrap(), "current");
         std::fs::remove_dir_all(vault).unwrap();
+    }
+
+    /// Either version can be the private one: sync keeps the permissions of each.
+    #[cfg(unix)]
+    #[test]
+    fn choosing_conflict_opens_neither_version_to_more_people() {
+        use std::os::unix::fs::PermissionsExt;
+        for (note_mode, copy_mode) in [(0o600, 0o644), (0o644, 0o600), (0o644, 0o644)] {
+            let (vault, original, conflict) = conflict_fixture();
+            for (path, mode) in [(&original, note_mode), (&conflict, copy_mode)] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            resolve_files(&vault, &conflict, ConflictChoice::Conflict).unwrap();
+            let mode = std::fs::metadata(&original).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, note_mode & copy_mode);
+            std::fs::remove_dir_all(vault).unwrap();
+        }
     }
 }
