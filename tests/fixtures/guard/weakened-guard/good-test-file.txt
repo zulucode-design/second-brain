@@ -1,0 +1,7 @@
+A test file that only test builds compile.
+--- src-tauri/src/vault/mod.rs
+#[cfg(test)]
+mod import_tests;
+--- src-tauri/src/vault/import_tests.rs
+#[test]
+fn converts() {}

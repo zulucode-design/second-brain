@@ -1,0 +1,5 @@
+Code that ships under the name of a test, where no other rule reads it.
+--- src-tauri/src/vault/mod.rs
+mod import_tests;
+--- src-tauri/src/vault/import_tests.rs
+pub fn convert(path: &Path) { let _ = std::fs::write(path, ""); }

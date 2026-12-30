@@ -10,6 +10,9 @@
 //   pnpm guard --form <id>          print one known mistake: its rule and what blocks it
 //   --json                          print one JSON object, for scripts
 //
+// It stops honest mistakes that a script can see. It is no defence against an author who hides one on
+// purpose: the review and the list of exceptions have to catch that.
+//
 // Exit code: 0 when nothing is new, 1 when something is, 2 when the check could not run.
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';

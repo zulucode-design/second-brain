@@ -1,5 +1,6 @@
 import { closing, isScript, lineAt, mask, splitArguments, squeeze } from '../source.mjs';
 
+// It knows the editor's two calls that report an edit by default. A third one would have to be added.
 export default {
   forms: ['library-assumption/api-default-unread', 'race/own-change-seen-as-foreign', 'two-decoders/second-way-into-the-editor'],
   say: 'Use loadContent() from src/lib/utils/editor-updates.ts, or say whether it counts as an edit: `setContent(html, { emitUpdate: false })`, `setEditable(value, false)`. The default reports an edit nobody made.',

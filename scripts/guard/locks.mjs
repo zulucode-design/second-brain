@@ -1,6 +1,7 @@
 // Which AppState lock is taken while another is held, read from the source.
 // It follows named callees, helpers that return a guard and mutexes passed by reference. It works out
 // how long a guard lives from Rust's rules for `let`, temporaries, `match` and `if let`.
+// A lock that a closure or a trait object takes, or that lies inside another type, is not seen.
 
 import { callFinder, closing, lineAt, maskRust, rustFiles, rustFunctions } from './source.mjs';
 
@@ -20,7 +21,7 @@ export function stateFields(text = '') {
   if (start < 0) return [];
   const body = source.slice(start, closing(source, source.indexOf('{', start)));
   return [...body.matchAll(/^[ \t]*(?:pub(?:\([^)]*\))? )?(\w+)\s*:([^]*?)(?:,[ \t]*$|\n\})/gm)]
-    .map((match) => ({ name: match[1], line: lineAt(source, start + match.index), lock: /\b(?:Mutex|RwLock)</.test(match[2]) }));
+    .map((match) => ({ name: match[1], line: lineAt(source, start + match.index), lock: /\b(?:Mutex|RwLock)</.test(match[2]), atomic: /^\s*(?:[\w:]+::)?Atomic\w+\s*$/.test(match[2]) }));
 }
 export const stateLocks = (text) => stateFields(text).filter(({ lock }) => lock).map(({ name }) => name);
 

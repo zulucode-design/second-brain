@@ -1,5 +1,8 @@
 import { callFinder, lineAt, rustFunctions } from '../source.mjs';
 
+// Two lists of names that must stay lists: most text parameters of commands hold no path, and what a
+// helper proves cannot be read from its code. A path under another name, or a helper that only sounds
+// strict, is for review.
 const CONFINES = /^(?:ensure_\w*(?:path|dir|entry|destination|note|notebook|content|vault)\w*|safe_relative_path|validate\w*_path\w*|validated_\w+|vault_note_path|safe_child_name)$/;
 const PATH_PARAMETER = /^(?!\w+_ids?\b)(\w*(?:path|dir|folder|file|parent|relative|notebook|source|destination)\w*)\s*:\s*(?:Option<|Vec<)?\s*(?:String|PathBuf)\b/;
 
@@ -19,7 +22,7 @@ export default {
     }
     return functions.flatMap((fn) => {
       const named = fn.parameters.map((parameter) => parameter.match(PATH_PARAMETER)?.[1]).filter(Boolean);
-      if (!/#\[tauri::command\b/.test(fn.attributes) || !named.length || confined.has(fn)) return [];
+      if (!/#\[(?:tauri::)?command\b/.test(fn.attributes) || !named.length || confined.has(fn)) return [];
       return [{ path: fn.file.path, line: lineAt(fn.file.text, fn.start), at: fn.body + 1, key: 'unconfined', core: '', text: `the command ${fn.name} takes ${named.join(', ')} and never confines it` }];
     });
   },

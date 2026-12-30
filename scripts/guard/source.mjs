@@ -237,7 +237,7 @@ function testRanges(code) {
   return ranges;
 }
 
-const isTestFile = (path) => /(?:^|[/_])tests?\.rs$|(?:^|\/)tests\//.test(path);
+export const isTestFile = (path) => /(?:^|[/_])tests?\.rs$|(?:^|\/)tests\//.test(path);
 export const isScript = (path) => /\.(?:[cm]?[jt]s|svelte)$/.test(path);
 const parsed = new Map();
 
@@ -256,9 +256,9 @@ export function rust(path, text) {
   return parsed.get(text);
 }
 
-/** Every Rust file but the build script, which runs on no user's machine. */
+/** Every Rust file but the app's build script, which runs on no user's machine. */
 export function rustFiles(files) {
-  return [...files].filter(([path]) => path.endsWith('.rs') && !path.endsWith('/build.rs')).map(([path, text]) => rust(path, text));
+  return [...files].filter(([path]) => path.endsWith('.rs') && path !== 'src-tauri/build.rs').map(([path, text]) => rust(path, text));
 }
 
 export const lineAt = (text, offset) => text.slice(0, offset).split('\n').length;
@@ -280,9 +280,9 @@ export function statementHits(path, text, code, pattern) {
 export const rustStatements = (pattern, skip = () => false) => (files) =>
   rustFiles(files).filter(({ path }) => !skip(path)).flatMap(({ path, text, code }) => statementHits(path, text, code, pattern));
 
-/** A rule's scan over the app's and the scripts' JavaScript, TypeScript and Svelte. */
-export const scriptStatements = (pattern, roots) => (files) =>
-  [...files].filter(([path]) => isScript(path) && roots.some((root) => path.startsWith(root)))
+/** A rule's scan over every JavaScript, TypeScript and Svelte file that is not a report's evidence. */
+export const scriptStatements = (pattern) => (files) =>
+  [...files].filter(([path]) => isScript(path) && !path.startsWith('docs/'))
     .flatMap(([path, text]) => statementHits(path, text, mask(path, text), pattern));
 
 /** Splits at the commas that are not inside brackets. */
@@ -321,13 +321,15 @@ export function rustFunctions(files) {
       const afterParameters = closing(code, open);
       const bodyAt = afterParameters + code.slice(afterParameters).search(/[{;]/);
       if (code[bodyAt] !== '{') continue;
+      let head = match.index;
+      while (head > 0 && !/[;{}]/.test(code[head - 1])) head -= 1;
       const parameters = splitArguments(code.slice(open + 1, afterParameters - 1)).map(squeeze).filter(Boolean);
       functions.push({
         file,
         name: match[1],
         type: impls.findLast(({ start, end }) => start < match.index && match.index < end)?.type,
         start: match.index,
-        attributes: code.slice(Math.max(0, match.index - 200), match.index).split(/[;{}]/).at(-1),
+        attributes: code.slice(head, match.index),
         method: /^(?:&\s*(?:'\w+\s+)?)?(?:mut\s+)?self\b/.test(parameters[0] ?? ''),
         parameters,
         returns: squeeze(code.slice(afterParameters, bodyAt)),

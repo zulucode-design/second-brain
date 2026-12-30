@@ -11,6 +11,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const STEPS = ['guard', 'check', 'test', 'test:rust', 'lint:rust', 'build'];
+// Everything else counts as code. The list of known mistakes is a document too, and CI's guard job checks it.
 const isDocument = (path) => path.startsWith('docs/') || path.endsWith('.md');
 
 function git(...args) {

@@ -1,5 +1,6 @@
 import { rustStatements } from '../source.mjs';
 
+// It knows these reads and these ways to drop their error. A `match` that does the same passes.
 export default {
   // A warning only: about half of today's hits are harmless, so it would cry wolf as a block.
   warning: true,

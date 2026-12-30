@@ -605,6 +605,12 @@ test('the pull request text names the head and closes no issue by accident', () 
   assert.match(check('Closes #1.').stderr, /no "Final review/);
   assert.match(check(`Final review: ${'b'.repeat(40)}`).stderr, /the head is a7b5c66/);
   assert.equal(check(`Final review: ${head}`, '').status, 1);
-  for (const phrase of ['This PR does not close #137', "It doesn't fully fix #137", 'This will never resolve zulucode-design/second-brain#137']) assert.match(check(`Final review: ${head}\n${phrase}.`).stderr, /still closes/, phrase);
-  assert.equal(check(`Final review: ${head}\nThis does not change the format.\nCloses #137. Part of #138, which is not fixed.`).status, 0);
+  for (const phrase of ['This PR does not close #137', "It doesn't fully fix #137", 'This will never resolve zulucode-design/second-brain#137']) assert.match(check(`Final review: ${head}\n\n${phrase}.`).stderr, /closes the issue whatever/, phrase);
+  // Any keyword inside a sentence may be a slip, whatever the words around it.
+  for (const text of ['By itself this hardly closes #137.', 'The next change is the one that fixes\nhttps://github.com/zulucode-design/second-brain/issues/137', 'It is too early to say that this\ncloses #137.', '- a step towards the rest, not yet\n  closes: GH-137', '| #138 | resolved #137 |']) {
+    assert.match(check(`Final review: ${head}\n\n${text}`).stderr, /closes the issue whatever/, text);
+  }
+  for (const text of ['This does not change the format.\n\nCloses #137. Part of #138, which is not fixed.', '## Issues\nCloses #137, closes #138 and fixes #139.', 'Done here:\n- Closes #137\n* **Fixes #138**\n2. Resolves zulucode-design/second-brain#139', 'Closes #137\nCloses #138', 'It closes the window and fixes 3 faults.']) {
+    assert.equal(check(`Final review: ${head}\n\n${text}`).status, 0, text);
+  }
 });

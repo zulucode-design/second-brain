@@ -15,12 +15,13 @@ export default {
       return [];
     }
     // A tree from before the list existed is judged by the one beside this rule.
-    const { order } = JSON.parse(files.get(ORDER) ?? readFileSync(new URL('../lock-order.json', import.meta.url), 'utf8'));
+    const { order, without_order: without = [] } = JSON.parse(files.get(ORDER) ?? readFileSync(new URL('../lock-order.json', import.meta.url), 'utf8'));
     const fields = stateFields(files.get(STATE));
     const hits = [
       ...locks.filter((lock) => !order.includes(lock)).map((lock) => [lock, `AppState.${lock} has no place in ${ORDER}`]),
       // A lock behind another type name would drop out of every check below.
       ...fields.filter(({ name, lock }) => !lock && order.includes(name)).map(({ name }) => name).map((lock) => [lock, `AppState.${lock} is in ${ORDER}, and its type does not show a Mutex or an RwLock`]),
+      ...fields.filter(({ name, lock, atomic }) => !lock && !atomic && !order.includes(name) && !without.includes(name)).map(({ name }) => [name, `the type of AppState.${name} shows no lock. Name it under without_order in ${ORDER}, or its lock under order`]),
     ].map(([lock, text]) => ({ path: STATE, line: fields.find(({ name }) => name === lock).line, key: text, text }));
     const { pairs, unresolved } = lockPairs(files, locks);
     const seen = new Set();
