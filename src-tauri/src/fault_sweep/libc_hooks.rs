@@ -18,8 +18,10 @@ use std::ffi::{c_char, c_int, c_void, CStr, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+const EPERM: c_int = 1;
 const EIO: c_int = 5;
 const EXDEV: c_int = 18;
+const EINVAL: c_int = 22;
 const ENOSPC: c_int = 28;
 const AT_FDCWD: c_int = -100;
 
@@ -97,7 +99,8 @@ pub fn watch<T>(
     }
 }
 
-/// Run `operation` as if the filesystem had no such steps, by the word they start with: each fails.
+/// Run `operation` as if the filesystem did not support such steps, by the word they start with: each
+/// fails with what Linux says then.
 pub fn without<T>(steps: &'static [&'static str], operation: impl FnOnce() -> T) -> T {
     WITHOUT.set(steps);
     let result = operation();
@@ -179,8 +182,8 @@ enum Turn {
     /// Call libc. `true` when the call is a step, which [`done`] must follow.
     Go(bool),
     Fail,
-    /// Fail because the two paths are on different filesystems.
-    Apart,
+    /// Fail with this error, because the filesystem cannot do it.
+    Refuse(c_int),
     /// Write half of the bytes, then fail.
     Half,
 }
@@ -207,7 +210,7 @@ fn turn(what: &str, paths: &[Option<PathBuf>]) -> Turn {
         watch.note_unseen(&step);
         watch.steps.push(step);
         if WITHOUT.get().contains(&what) {
-            return Turn::Fail;
+            return Turn::Refuse(if what == "link" { EPERM } else { EINVAL });
         }
         let is_apart = |path: &PathBuf| {
             APART.get().is_some_and(|folder| {
@@ -225,7 +228,7 @@ fn turn(what: &str, paths: &[Option<PathBuf>]) -> Turn {
             Fault::Error(at) if at == watch.steps.len() => Turn::Fail,
             Fault::Kill(at) if at == watch.steps.len() && half => Turn::Half,
             Fault::Kill(at) if at <= watch.steps.len() => Turn::Fail,
-            _ if apart => Turn::Apart,
+            _ if apart => Turn::Refuse(EXDEV),
             _ => Turn::Go(true),
         }
     });
@@ -326,8 +329,8 @@ macro_rules! hook {
             }
             match turn($what, &[$($path),*]) {
                 Turn::Go(step) => go(step),
-                Turn::Apart => {
-                    set_errno(EXDEV);
+                Turn::Refuse(error) => {
+                    set_errno(error);
                     $fail
                 }
                 Turn::Fail | Turn::Half => {
@@ -388,7 +391,7 @@ unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: usize) -> is
             set_errno(ENOSPC);
             -1
         }
-        Turn::Fail | Turn::Apart => {
+        Turn::Fail | Turn::Refuse(_) => {
             set_errno(EIO);
             -1
         }
@@ -413,7 +416,7 @@ unsafe extern "C" fn fsync(fd: c_int) -> c_int {
             done(true);
             0
         }
-        Turn::Fail | Turn::Half | Turn::Apart => {
+        Turn::Fail | Turn::Half | Turn::Refuse(_) => {
             set_errno(EIO);
             -1
         }
