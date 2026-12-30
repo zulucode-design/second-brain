@@ -28,7 +28,7 @@ function makeProject(t, { git: withGit = true, scripts = {} } = {}) {
   };
   put('package.json', JSON.stringify({ private: true, scripts: {
     guard: pass(), check: pass(), test: JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8')).scripts.test,
-    'test:rust': pass(['test a::it_is_kept ... ok', 'test a::it_panics - should panic ... ok', 'test a::it_waits ... ignored, needs a server', 'test a::twice ... ok', 'test b::twice ... ignored', 'test result: ok. 5 passed; 0 failed; 2 ignored;', 'test result: ok. 1 passed; 0 failed; 0 ignored;'].join('\\n')),
+    'test:rust': pass(['test a::it_is_kept ... ok', 'test a::it_panics - should panic ... ok', 'test a::it_waits ... ignored, needs a server', 'test a::twice ... ok', 'test b::twice ... ignored', 'test a::shared ... ignored', 'test result: ok. 5 passed; 0 failed; 3 ignored;', 'test result: ok. 1 passed; 0 failed; 0 ignored;'].join('\\n')),
     'lint:rust': pass(), build: pass(), ...scripts,
   } }));
   // pnpm leaves these behind on its first run.
@@ -42,9 +42,13 @@ test('it gives up', (t) => t.skip());
 test('it is planned', { todo: true }, () => {});
 for (const name of []) test('it is not registered', () => {});
 describe('a group', () => { for (const name of ['one']) test(\`\${name}: it ends\`, () => {}); });
+describe('another', () => { describe('inner', () => { test('it is not registered', () => {}); }); test('it waits', { skip: true }, () => {}); });
+test('it waits', () => {});
 `);
+  // Namesakes of tests elsewhere that did not run or were skipped.
+  put('tests/b.test.mjs', "import test from 'node:test';\ntest('shared', () => {});\ntest('it is skipped', () => {});");
   const cite = (...by) => put(FORMS, JSON.stringify({ forms: [{ id: 'race/a', block: { by } }, { id: 'race/b', merged_into: 'race/a' }] }));
-  cite(HERE + 'it holds');
+  cite(HERE + 'a.test.mjs > it holds');
   for (const name of ['verify.mjs', 'passed-tests.mjs']) cpSync(join(repo, 'scripts', name), join(root, 'scripts', name));
   const commit = () => { git('add', '-A'); git('commit', '-qm', 'x'); };
   if (withGit) { git('init', '-q'); commit(); }
@@ -66,8 +70,8 @@ test('a passing run is recorded for the code, and a commit of documents keeps it
   const [record] = records();
   assert.deepEqual(record.steps.map(({ name, exit }) => [name, exit]), [['guard', 0], ['check', 0], ['test', 0], ['test:rust', 0], ['lint:rust', 0], ['build', 0]]);
   assert.deepEqual([record.passed, record.dirty, record.platform], [true, false, process.platform]);
-  assert.deepEqual(record.steps[2].tests, { passed: 2, failed: 0, skipped: 2 });
-  assert.deepEqual(record.steps[3].tests, { passed: 6, failed: 0, skipped: 2 });
+  assert.deepEqual(record.steps[2].tests, { passed: 6, failed: 0, skipped: 3 });
+  assert.deepEqual(record.steps[3].tests, { passed: 6, failed: 0, skipped: 3 });
   assert.equal(verify(['--has']).status, 0);
 
   put('docs/a.html', 'x');
@@ -149,13 +153,16 @@ test('without git history only CI may leave the guard out, and it says so', (t) 
 
 test('every test the list rests on must pass in the run, and on the system it names', (t) => {
   const { cite, commit, records, verify } = makeProject(t);
-  const good = ['it holds', 'one: it ends', 'it_is_kept', 'it_panics'].map((name) => HERE + name);
+  const good = ['a.test.mjs > it holds', 'a.test.mjs > it waits', 'a.test.mjs > a group > one: it ends', 'a.test.mjs > another > inner > it is not registered', 'b.test.mjs > shared', 'b.test.mjs > it is skipped', 'a::it_is_kept', 'a::it_panics', 'a::twice'].map((name) => HERE + name);
   cite(...good, `${ELSEWHERE}it is not here`, 'gate:review');
   commit();
   assert.equal(verify().status, 0);
   assert.equal(verify(['--has']).status, 0);
   // The code is the same, so the record stays, and a later list is held against it.
-  const bad = ['it is skipped', 'it gives up', 'it is planned', 'it is not registered', 'it ends', 'a group', 'it_waits', 'twice'];
+  const bad = [
+    ...['it is skipped', 'it gives up', 'it is planned', 'it is not registered', 'it ends', 'a group', 'another > it waits', 'shared'].map((name) => `a.test.mjs > ${name}`),
+    'a::it_waits', 'a::shared', 'b::twice', 'b::it_is_kept', 'it holds', 'shared', 'twice', 'it_is_kept',
+  ];
   for (const name of bad) {
     cite(...good, HERE + name);
     commit();

@@ -206,7 +206,7 @@ test('a rule that lost what it reads says so', () => {
 });
 
 const FORMS = 'docs/agents/defects/forms.json';
-const form = (id, more = {}) => ({ id, title: `Title of ${id}`, rule: 'Do the right thing.', signs: '', globs: ['src**'], helper: '', count: 2, p1: 0, block: { state: 'part', by: ['test:it holds'], left: 'x' }, ...more });
+const form = (id, more = {}) => ({ id, title: `Title of ${id}`, rule: 'Do the right thing.', signs: '', globs: ['src**'], helper: '', count: 2, p1: 0, block: { state: 'part', by: ['test:a.test.mjs > it holds'], left: 'x' }, ...more });
 const listed = (forms, files = {}) => tree({
   [FORMS]: JSON.stringify({ kinds: [{ id: 'race' }], forms }),
   'docs/agents/defect-checklist.md': 'Read this first.',
@@ -247,8 +247,8 @@ test('a form must show in the guide', () => {
 
 test('a block must exist', () => {
   // That a test runs and passes is for scripts/verify.mjs to see.
-  for (const by of ['test:it holds', 'test:linux: it ends', 'test:it_is_kept', 'test@windows:it_is_kept', 'ci:guards', 'issue:#294']) assert.deepEqual(problems([form('race/a', block('part', [by]))]), [], by);
-  for (const by of ['test:it was', 'test@windows:it was', 'test@macos:it holds', 'ci:verify', 'clippy:std::fs::write', 'issue:294', 'guard:raw-write', 'hope:x', 'gate:hope']) {
+  for (const by of ['test:a.test.mjs > it holds', 'test:a.test.mjs > a group > linux: it ends', 'test:a::tests::it_is_kept', 'test@windows:a::tests::it_is_kept', 'ci:guards', 'issue:#294']) assert.deepEqual(problems([form('race/a', block('part', [by]))]), [], by);
+  for (const by of ['test:a.test.mjs > it was', 'test@windows:a::tests::it_was', 'test@macos:a.test.mjs > it holds', 'test:it holds', 'test:b.test.mjs > it holds', 'test:it_is_kept', 'test:tests::it_is_kept', 'test:b::tests::it_is_kept', 'test:a::it::it_is_kept', 'test:a::tests::it_is', 'ci:verify', 'clippy:std::fs::write', 'issue:294', 'guard:raw-write', 'hope:x', 'gate:hope']) {
     assert.match(problems([form('race/a', block('part', [by]))]).join(), /does not exist/, by);
   }
   const clippy = (text) => problems([form('race/a', block('part', ['clippy:std::fs::write']))], [], { 'src-tauri/clippy.toml': text }).length;
@@ -283,7 +283,7 @@ test('--guide picks forms by path and by signs, worst first, within its limit', 
     form('race/worst', { p1: 3 }),
     form('race/elsewhere', { globs: ['src-tauri/src/**'] }),
     form('race/signs', { signs: 'setContent\\(' }),
-    form('race/full', { block: { state: 'full', by: ['test:it holds'] } }),
+    form('race/full', { block: { state: 'full', by: ['test:a.test.mjs > it holds'] } }),
   ], { 'src/lib/a.ts': 'setContent(x)', 'src/lib/b.ts': '' });
   const ids = (...paths) => [...guide(files, paths).matchAll(/\((race\/\w+)\)/g)].map((match) => match[1]);
   assert.deepEqual(ids('src/lib/a.ts'), ['race/worst', 'race/minor', 'race/signs', 'race/full']);
@@ -302,7 +302,7 @@ test('--guide picks forms by path and by signs, worst first, within its limit', 
 
 test('--form prints one form whole', () => {
   const files = listed([form('race/a', { helper: 'src/a.ts::load' })]);
-  assert.match(describe(files, 'race/a'), /^Title of race\/a \(race\/a\)\. Do the right thing\. See src\/a\.ts::load\.\nBlocked in part by test:it holds\. x$/);
+  assert.match(describe(files, 'race/a'), /^Title of race\/a \(race\/a\)\. Do the right thing\. See src\/a\.ts::load\.\nBlocked in part by test:a\.test\.mjs > it holds\. x$/);
   assert.throws(() => describe(files, 'race/z'), /no form is called race\/z/);
 });
 

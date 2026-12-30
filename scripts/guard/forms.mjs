@@ -41,10 +41,20 @@ export function checkForms(files, base, paths) {
 
   const workflows = [...files].filter(([path]) => path.startsWith('.github/workflows/')).map(([, text]) => text).join('\n');
   const bans = new Set(bannedPaths(files));
-  const tests = [...files].filter(([path]) => /^tests\/.*\.test\.mjs$|\.rs$/.test(path)).map(([, text]) => text.replace(/\\(['"`])/g, '$1'));
-  // Whether it runs and passes shows only when it runs: scripts/verify.mjs checks that. The part before the
-  // last colon may come from a variable, as in `${system}: it holds`.
-  const test = (name) => tests.some((text) => text.includes(name.split(': ').at(-1)));
+  // Whether it runs and passes shows only when it runs: scripts/verify.mjs checks that. Here its file must hold it.
+  // The part before the last colon may come from a variable, as in `${system}: it holds`.
+  const test = (name) => {
+    const [file, ...inside] = name.split(' > ');
+    if (inside.length) return files.get(`tests/${file}`)?.replace(/\\(['"`])/g, '$1').includes(inside.at(-1).split(': ').at(-1)) === true;
+    const parts = name.split('::');
+    return parts.some((_, end) => {
+      const [mod, rest] = [parts.slice(0, end).join('/'), parts.slice(end, -1)];
+      return (mod ? [`${mod}.rs`, `${mod}/mod.rs`] : ['lib.rs', 'main.rs']).some((path) => {
+        const text = files.get(`src-tauri/src/${path}`) ?? '';
+        return new RegExp(`\\bfn ${parts.at(-1)}\\b`).test(text) && rest.every((one) => new RegExp(`\\bmod ${one}\\b`).test(text));
+      });
+    });
+  };
   const claimed = claims(files);
   for (const [rule, ids] of claimed) {
     for (const id of ids) if (!byId.get(id)?.block?.by?.includes(`guard:${rule}`)) problems.push(`${id}: the rule ${rule} says it blocks this form, and the list does not name guard:${rule}`);

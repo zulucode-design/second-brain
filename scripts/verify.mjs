@@ -5,7 +5,8 @@
 //   node scripts/verify.mjs --tests  run the tests only and record nothing, as CI does on Windows
 //
 // The list of known mistakes names tests that stop them. Each must pass in this run: a skipped, ignored or
-// unregistered one proves nothing. `test:<name>` must pass on Linux and `test@windows:<name>` on Windows.
+// unregistered one proves nothing. `test:<name>` must pass on Linux and `test@windows:<name>` on Windows. The name is
+// whole, so that no other test can stand in: `vault::import::tests::it_holds` or `editor.test.mjs > a group > it holds`.
 //
 // The record is <git dir>/sb-verify/<codehash>-<platform>.json. Its hash leaves out what no check reads: docs/ but its
 // scripts, and Markdown outside the source folders. So a commit of documents keeps the record of the code under it. The record holds the names
@@ -59,7 +60,7 @@ function testCounts(output) {
 function passedTests(step, output) {
   const results = step === 'test'
     ? readFileSync(NODE_TESTS, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line))
-    : [...stripVTControlCharacters(output).matchAll(/^test (?:\S+::)?(\w+)(?: - should panic)? \.\.\. (ok|ignored)\b/gm)].map(([, name, result]) => ({ name, passed: result === 'ok' }));
+    : [...stripVTControlCharacters(output).matchAll(/^test ([\w:]+)(?: - should panic)? \.\.\. (ok|ignored)\b/gm)].map(([, name, result]) => ({ name, passed: result === 'ok' }));
   const missed = new Set(results.filter(({ passed }) => !passed).map(({ name }) => name));
   const names = [...new Set(results.map(({ name }) => name))].filter((name) => !missed.has(name));
   if (!names.length) throw new Error(`no passed test could be read from ${step}`);
