@@ -130,22 +130,22 @@ test('a script the mask cannot read is an error, not a guess', () => {
 });
 
 const ODD_RUST = [
-  // Each line: the code, and the words that must be left of it.
-  [`fn a<'a>(x: &'a str, y: char) -> bool { y == 'a' || y == '\\'' || y == '"' }`, "fn a<'a>(x: &'a str, y: char) -> bool { y == || y == || y == }"],
-  [`let x = ('😀', '\\u{1F600}', b'"', b'\\'', '\\x41', "'"); after();`, 'let x = ( , , , , , ); after();'],
-  ['let x = r#"a "quoted" \\"#; let y = br##"b "# c"##; let z = b"\\""; after();', 'let x = ; let y = ; let z = ; after();'],
-  ['let x = c"a"; let y = cr#"b""#; let r#type = r"\\"; after();', 'let x = ; let y = ; let r#type = ; after();'],
+  // Each line: the code, and what must be left of it.
+  [`fn a<'a>(x: &'a str, y: char) -> bool { y == 'a' || y == '\\'' || y == '"' }`, "fn a<'a>(x: &'a str, y: char) -> bool { y == '' || y == '' || y == '' }"],
+  [`let x = ('😀', '\\u{1F600}', b'"', b'\\'', '\\x41', "'"); after();`, `let x = ('', '', '', '', '', ""); after();`],
+  ['let x = r#"a "quoted" \\"#; let y = br##"b "# c"##; let z = b"\\""; after();', 'let x = "" ; let y = "" ; let z = ""; after();'],
+  ['let x = c"a"; let y = cr#"b""#; let r#type = r"\\"; after();', 'let x = ""; let y = "" ; let r#type = ""; after();'],
   ['a(); /* one /* two */ " still */ b(); // " \' /*\nc();', 'a(); b(); c();'],
-  [`'outer: loop { break 'outer; } impl<'a, 'b: 'a> X<'a, 'b> {} f::<'_>('b');`, "'outer: loop { break 'outer; } impl<'a, 'b: 'a> X<'a, 'b> {} f::<'_>( );"],
-  ['let x = "two\nlines \\\n // more"; after();', 'let x = ; after();'],
-  [`bar!(#a 'b' "c");`, 'bar!(#a );'],
+  [`'outer: loop { break 'outer; } impl<'a, 'b: 'a> X<'a, 'b> {} f::<'_>('b');`, "'outer: loop { break 'outer; } impl<'a, 'b: 'a> X<'a, 'b> {} f::<'_>('');"],
+  ['let x = "two\nlines \\\n // more"; after();', 'let x = ""; after();'],
+  [`bar!(#a 'b' "c");`, `bar!(#a '' "");`],
 ];
 
 test('the Rust mask tells lifetimes, characters and strings apart', () => {
   for (const [text, wanted] of ODD_RUST) {
     const mask = maskRust('a.rs', text);
     assert.equal(mask.length, text.length);
-    assert.equal(mask.replace(/\s+/g, ' ').trim(), wanted);
+    assert.equal(mask.replace(/(['"])\s+\1/g, '$1$1').replace(/\s+/g, ' ').trim(), wanted);
   }
   for (const text of ['fn a() {', 'a)', '(]', '"a', 'r#"a"', '/* /* */', "let x = 'ab';"]) assert.throws(() => maskRust('src-tauri/src/a.rs', text), /src-tauri\/src\/a\.rs:\d+ cannot be read/, text);
 });
@@ -157,6 +157,6 @@ test('the Rust mask balances every bracket of every Rust file here', () => {
     const text = read(path);
     const mask = maskRust(path, text);
     assert.equal(mask.length, text.length, path);
-    assert.doesNotMatch(mask, /["\\]/, path);
+    assert.doesNotMatch(mask.replace(/"\s*"/g, ''), /["\\]/, path);
   }
 });

@@ -9,5 +9,5 @@ const EFFECT = String.raw`(?:\bfs::(?:write|copy|rename)\(|\bdurable::\w+\(|\.(?
 export default {
   forms: ['error-as-answer/success-over-ignored-errors', 'race/stop-not-confirmed'],
   say: 'Return the error, or log it and report the step as failed. A write, rename, kill or pause that failed must not read as done.',
-  scan: rustStatements(new RegExp(String.raw`^(?:let )?_(?:: [^=]+)? = (?![^;]*\?\s*;)[^;]*${EFFECT}|${EFFECT}[^;]*\.ok\(\)\s*;$`)),
+  scan: rustStatements(new RegExp(String.raw`^(?:let )?_(?::[^=]+)?=(?![^;]*\?;)[^;]*${EFFECT}|${EFFECT}[^;]*\.ok\(\);$`)),
 };

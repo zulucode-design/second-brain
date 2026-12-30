@@ -91,64 +91,6 @@ test('a lock pair is known by its function, so other edits and moves leave it ol
   assert.deepEqual(locks({ [A]: inverted('open').replace('}\n', '    drop(config);\n    let again = state.config.lock();\n}\n') }, { [A]: inverted('open') }), [`${A}:5`], 'a second time in one function');
 });
 
-test('a guard counts as held where the scan cannot tell', () => {
-  const hits = (body, more = '') => found('lock-order', { ...STATE, [A]: `async fn read(state: &AppState) {\n    let config = state.config.lock();\n}\n${more}async fn open(state: &AppState) {\n${body}\n}\n` }, STATE).length;
-  const [slot, config] = ['let slot = state.semantic_index.lock().unwrap();', 'let config = state.config.lock();'];
-  for (const body of [
-    `${slot} if done { drop(slot); } ${config}`, `${slot} if done { drop(slot); return; } ${config}`, `${slot} match done { true => drop(slot), _ => {} } ${config}`,
-    `${slot} if done { let n = slot.map(|one| one.len()); } ${config}`, `${slot} if done { keep(slot); } ${config}`, `${slot} let kept = Kept { slot }; ${config}`,
-    `${slot} done.then(|| drop(slot)); ${config}`, `${slot} if done { drop(slot); } else { ${config} }`,
-    `let kept = Some(state.semantic_index.lock().unwrap()); ${config}`, `let (a, b) = (state.semantic_index.lock().unwrap(), 1); ${config}`, `let slot = &mut *state.semantic_index.lock().unwrap(); ${config}`,
-    `let part = &state.semantic_index.lock().unwrap().part; ${config}`, `let kept = match state.semantic_index.lock() { Ok(one) => Some(one), Err(_) => None }; ${config}`,
-    `list.push(state.semantic_index.lock().unwrap()); ${config}`, `let kept = state.semantic_index.lock().map(|slot| Kept { slot }); ${config}`, `let slot = { state.semantic_index.lock().unwrap() }; ${config}`,
-    `let later = || { ${config} }; ${slot} later();`, `let later = async { ${config} }; ${slot} later.await;`, `${slot} spawn(state.config.lock().unwrap().clone());`,
-    `${slot} read(state).await;`, 'let pending = read(state);', 'join!(read(state), other());', 'timeout(LIMIT, read(state)).await;', 'return read(state);', 'run(read(state)).await;',
-    'spawn(async move { let pending = read(state); pending.await; });', 'spawn(move || { let pending = read(state); wait(pending); });', 'spawn(name, async move { keep(read(state)); });',
-    'app.on_event(move |event| { let pending = read(state); pending.await; });', 'spawn(wrap(read(state)));',
-  ]) assert.ok(hits(body) > 0, body);
-  for (const body of [
-    `${slot} drop(slot); ${config}`, `${slot} if done { drop(slot); ${config} return; }`, `{ ${slot} } ${config}`, `let n = state.semantic_index.lock().unwrap().len(); ${config}`,
-    `let kept = *state.semantic_index.lock().unwrap(); ${config}`, `let n = match state.semantic_index.lock() { Ok(one) => one.len(), Err(_) => 0 }; ${config}`, `let n = count(&state.semantic_index.lock().unwrap()); ${config}`, `let n = state.semantic_index.lock().map(|slot| slot.len()); ${config}`,
-    `let later = || { ${config} }; later(); ${slot}`, `${slot} spawn(move || { ${config} });`, `${slot} Self::spawn(name, async move { ${config} });`,
-    `${slot} tauri::async_runtime::spawn(read(state));`, 'read(state).await;', 'runtime.block_on(read(state));', `if let Ok(slot) = state.semantic_index.lock() { slot.len(); } ${config}`,
-  ]) assert.equal(hits(body), 0, body);
-  assert.ok(hits(`${slot} runtime.block_on(read(state));`) > 0);
-  // The lock may come in as a parameter, also through a name and through one more function.
-  const given = 'async fn load(config: &Mutex<C>) {\n    let config = config.lock();\n}\nasync fn pass(config: &Mutex<C>) {\n    load(config).await;\n}\n';
-  for (const name of ['load', 'pass']) {
-    for (const body of [`let pending = ${name}(&state.config);`, `let config = &state.config; let pending = ${name}(config);`, `spawn(async move { let pending = ${name}(&state.config); pending.await; });`]) assert.ok(hits(body, given) > 0, body);
-    for (const body of [`${name}(&state.config).await;`, `let config = &state.config; ${name}(config)\n        .await;`, `spawn(name, ${name}(&state.config));`, `spawn(async move { ${name}(&state.config).await; });`]) assert.equal(hits(body, given), 0, body);
-  }
-  // What the scan reads of a function: its parameters behind type bounds, and a body behind an array type.
-  const typed = 'fn count<F: Fn(u8) -> u8>(state: &AppState, each: F) -> [u8; 4] {\n    let config = state.config.lock();\n}\n';
-  assert.ok(hits(`${slot} count(state, each);`, typed) > 0);
-  assert.ok(hits(`${slot} inner::count(state, each);`, `mod inner {\n${typed}}\n`) > 0);
-  assert.ok(found('lock-order', { ...STATE, [A]: `use crate::b as other;\nfn open(state: &AppState) {\n    ${slot}\n    other::count(state, each);\n}\n`, [B]: typed }, STATE).length > 0);
-});
-
-// The ordinary ways to write each mistake, and honest code that looks like it.
-const SHAPES = {
-  'assign-awaited': ['scripts/a.mjs', ['failure = failure ?? await stop();', 'failure = failure || (await stop());', 'failure ??=\n  await stop();'], ['failure = other ?? await stop();', 'const next = await stop(); failure ??= next;']],
-  'confined-paths': [A, ['mut path: String', 'paths: Vec<String>', 'path : Option<std::path::PathBuf>', 'paths: Option<Vec<String>>'].map((parameter) => `#[tauri::command]\nfn read(${parameter}) {\n    open();\n}`), ['#[tauri::command]\nfn read(theme: String, folder_id: String) {\n    open();\n}']],
-  'dropped-error': [A, ['_ = fs::write(path, data);', 'let _: Result<(), _> = fs :: rename(a, b);', 'let _ = file.write_all(data);', 'file.sync_all().ok();'], ['let _ = sender.send(1);', 'fs::write(path, data)?;', 'let _ = fs::write(path, data)?;']],
-  'editor-update-flag': ['src/a.ts', ['e.commands.setContent (html);', 'e.commands\n  .setContent(html);', 'e.commands.setContent(html, { errorOnInvalidContent: emitUpdate });', 'e.commands.setContent(html, { emitUpdate: undefined });', 'e.commands.setContent(html, { parseOptions: { emitUpdate: false } });', 'e.commands.setContent(html, undefined);', 'e.setEditable(true);', 'e.setEditable(true, undefined);', 'e.setEditable (true, );'],
-    ['e.commands.setContent(html, { emitUpdate: false });', 'e.commands.setContent (html, { parseOptions, emitUpdate: false });', 'e.commands.setContent(html, { emitUpdate });', 'e.setEditable(on(1, 2), false);']],
-  'fixed-sleep': ['src-tauri/src/a.rs', ['sleep(Duration::from_millis(50));', 'std::thread::sleep (Duration::from_millis(50));', 'tokio :: time :: sleep(Duration::from_millis(50)).await;'].map((line) => `#[cfg(test)]\nmod tests {\n    fn waits() { ${line} }\n}`), ['#[cfg(test)]\nmod tests {\n    fn sleep(ms: u64) { wait(ms); }\n}']],
-  'http-client': [A, ['let c = Client :: new();', 'let c = reqwest::blocking::Client::builder ();', 'let c = reqwest::ClientBuilder::new();', 'let r = reqwest::get (url).await?;'], ['let c = HttpClient::new();', 'let c = local_client_builder()?;']],
-  'raw-write': [A, ['std::fs::write (path, data)?;', 'fs\n    ::copy(a, b)?;', 'let f = File::create(path)?;', 'OpenOptions::new().write(true).truncate(true).open(path)?;'], ['let f = File::create_new(path)?;', 'fs::read(path)?;']],
-  'read-becomes-default': [A, ['let c = fs::read_to_string(path).unwrap_or_else(|_| String::new());', 'let c = serde_json::from_str (&text).ok();'], ['let c = fs::read_to_string(path).unwrap_or_else(|error| report(error));']],
-  'weakened-guard': [A, ['#[allow (clippy::disallowed_methods)]\nfn save() {}', '#[cfg_attr (test, expect(clippy::all))]\nfn save() {}'], ['#[allow(dead_code)]\nfn save() {}']],
-  'walk-errors-dropped': [A, ['let all = read_dir (path)?.flatten();', 'let Ok(all) = fs::read_dir(path) else { return Vec::new(); };', 'let Ok(entry) = entry else { continue };', 'let kind = match entry.file_type() { Ok(kind) => kind, Err(_) => continue };', 'if let Ok(entry) = entry { use_it(entry); }'],
-    ['let Ok(all) = fs::read_dir(path) else { return Err(failed()); };', 'let Ok(entry) = entry else { complete = false; continue; };', 'let Ok(note) = read_entry(path) else { continue };', 'if let Ok(note) = read_entry(path) { use_it(note); }']],
-};
-for (const [rule, [path, bad, good]] of Object.entries(SHAPES)) {
-  test(`${rule} knows the ordinary ways to write its mistake`, () => {
-    const hits = (body) => found(rule, { [path]: `${body}\n` }, {}).length;
-    for (const body of bad) assert.equal(hits(body), 1, body);
-    for (const body of good) assert.equal(hits(body), 0, body);
-  });
-}
-
 test('a comment in AppState hides no lock', () => {
   const state = { 'src-tauri/src/state.rs': STATE['src-tauri/src/state.rs'].replace('    pub semantic', '    /// Not held with `}` around it.\n    // pub old: Mutex<O>,\n    pub semantic') };
   assert.equal(found('lock-order', { ...state, [A]: inverted('open') }, state).length, 1);

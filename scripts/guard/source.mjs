@@ -1,5 +1,6 @@
 // Reading source text for the guard's rules: what is code, what is a test, where a function starts.
-// Every mask keeps the length and the line breaks, so an offset means the same in all of them.
+// A mask keeps the length and the line breaks, so an offset means the same in all of them. Rules match on
+// the canonical text made from it, and `from` leads an offset there back to the file.
 
 const blank = (text) => text.split('\n').map((line) => ' '.repeat(line.length)).join('\n');
 
@@ -26,9 +27,10 @@ const RUST_CHAR = /(?:\bb)?'(?:\\u\{[^}]*\}|\\x..|\\.|[\ud800-\udbff][\udc00-\ud
 const LIFETIME = /'(?:r#)?[\p{L}_]\w*(?!')/uy;
 const WORD = /[\w$\u0080-\uffff]+/y;
 
-/** Rust source with comments, strings and character literals blanked. */
+/** Rust source with comments and the inside of strings and character literals blanked. Quotes stay. */
 export function maskRust(path, text) {
   const read = reader(path, text);
+  const literal = (start, end) => { read.hide(start); read.keep(start + 1); read.hide(end); read.keep(end + 1); };
   const open = [];
   while (read.at < text.length) {
     const char = text[read.at];
@@ -47,8 +49,9 @@ export function maskRust(path, text) {
     } else if ((found = read.match(RUST_RAW))) {
       const end = text.indexOf(`"${found.replace(/[^#]/g, '')}`, read.at + found.length);
       if (end < 0) read.fail('a string does not end');
+      literal(read.at + found.length - 1, end);
       read.hide(end + found.replace(/[^#]/g, '').length + 1);
-    } else if ((found = read.match(RUST_STRING) ?? read.match(RUST_CHAR))) read.hide(read.at + found.length);
+    } else if ((found = read.match(RUST_STRING) ?? read.match(RUST_CHAR))) literal(read.at + found.search(/["']/), read.at + found.length - 1);
     else if (char === '"') read.fail('a string does not end');
     else if ((found = read.match(LIFETIME) ?? read.match(WORD))) read.keep(read.at + found.length);
     else if (char === "'") read.fail('a quote starts neither a character nor a lifetime');
@@ -203,6 +206,53 @@ export function mask(path, text) {
   return masks.get(key);
 }
 
+const TOKEN = /[\w$\u0080-\uffff]+|\S/g;
+const WORDS = /[\w$\u0080-\uffff]{2}/;
+// A bracket after one of these holds a value and calls nothing.
+const BEFORE_GROUP = /^(?:[=([{,;:?&|<+\-*/%^~]|return|else|in|if|while|match|await|yield|throw|typeof|case)$/;
+const canonicals = new Map();
+
+/**
+ * Masked code in the one form that rules match on. Left out is what changes no meaning: space other than one
+ * between two words, a comma before a closing bracket, brackets around a single value, `mut` on a binding, and
+ * the question mark of `?.`.
+ */
+export function canonical(masked, isRust) {
+  const known = `${isRust}${masked}`;
+  if (canonicals.has(known)) return canonicals.get(known);
+  const tokens = [...masked.matchAll(TOKEN)].map(({ 0: text, index }) => ({ text, at: index, gone: false }));
+  const text = (index) => tokens[index]?.text ?? '';
+  const open = [];
+  tokens.forEach((token, i) => {
+    if (token.text === ',') {
+      if (/^[)\]}]$/.test(text(i + 1))) token.gone = true;
+      else if (open.length) open.at(-1).list = true;
+    } else if (token.text === 'mut' && isRust) token.gone = !/^[&*]$/.test(text(i - 1)) && text(i - 2) !== "'";
+    else if (token.text === '?' && !isRust && masked[token.at + 1] === '.' && !/^\d/.test(text(i + 2))) {
+      token.gone = true;
+      if (/^[([]$/.test(text(i + 2))) tokens[i + 1].gone = true;
+    } else if (/^[([{]$/.test(token.text)) {
+      const group = token.text === '(' && (!i || BEFORE_GROUP.test(text(i - 1)) || text(i - 2) + text(i - 1) === '=>');
+      open.push({ token, group, empty: /^[)]$/.test(text(i + 1)) });
+    } else if (/^[)\]}]$/.test(token.text)) {
+      const { token: start, group, empty, list } = open.pop() ?? {};
+      // In JavaScript the condition of an `if` needs its brackets, but no rule reads it.
+      if (group && !empty && !list && text(i + 1) !== '(') start.gone = token.gone = true;
+    }
+  });
+  let [code, last] = ['', ''];
+  const from = [];
+  for (const { text: word, at } of tokens.filter(({ gone }) => !gone)) {
+    if (WORDS.test(last + word[0])) { code += ' '; from.push(at - 1); }
+    code += word;
+    last = word.at(-1);
+    for (let i = 0; i < word.length; i += 1) from.push(at + i);
+  }
+  from.push(masked.length);
+  canonicals.set(known, { code, from });
+  return canonicals.get(known);
+}
+
 /** What clippy.toml bans. A path in a comment is not banned. */
 export const bannedPaths = (files) => [...files].filter(([path]) => /(?:^|\/)\.?clippy\.toml$/.test(path))
   .flatMap(([, text]) => [...text.replace(/("[^"\n]*")|#[^\n]*/g, '$1').matchAll(/"((?:\w+::)+\w+)"/g)].map((match) => match[1]));
@@ -219,14 +269,14 @@ export function closing(code, open) {
   return code.length;
 }
 
-/** The parts of masked Rust that only test builds compile, as [start, end] offsets. */
+/** The parts of canonical Rust that only test builds compile, as [start, end] offsets. */
 function testRanges(code) {
   const ranges = [];
-  const attribute = /(?:#\[[^\]]*\]\s*)*?#\[(?:cfg\((?:all\()?test\b|(?:tokio::)?test\b)/g;
-  const item = /^(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|extern|default)\s+)*(?:const|static|fn|mod|use|impl|struct|enum|trait|type|let|thread_local|macro_rules)\b/;
+  const attribute = /(?:#\[[^\]]*\])*?#\[(?:cfg\((?:all\()?test\b|(?:tokio::)?test\b)/g;
+  const item = /^(?:pub(?:\([^)]*\))? ?)?(?:(?:async|unsafe|extern(?:"")?|default) ?)*(?:const|static|fn|mod|use|impl|struct|enum|trait|type|let|thread_local|macro_rules)\b/;
   for (let match; (match = attribute.exec(code)); ) {
     let at = match.index;
-    for (; code[at] === '#'; at += code.slice(at).search(/\S|$/)) at = closing(code, at + 1);
+    while (code[at] === '#') at = closing(code, at + 1);
     // A field, an argument or a match arm ends at its comma, or with the braces around it.
     const ends = item.test(code.slice(at, at + 80)) ? /[;{]/ : /[;{},)]/;
     while (at < code.length && !ends.test(code[at])) at = /[([]/.test(code[at]) ? closing(code, at) : at + 1;
@@ -238,54 +288,54 @@ function testRanges(code) {
 }
 
 // Only the file itself proves that no user gets it, not its name or a `mod` line in some other file.
-const TEST_FILE = /^\s*(?:#!\[[^\]]*\]\s*)*?#!\[cfg\(test\)\]/;
+const TEST_FILE = /^(?:#!\[[^\]]*\])*?#!\[cfg\(test\)\]/;
 export const isScript = (path) => /\.(?:[cm]?[jt]s|svelte)$/.test(path);
 const parsed = new Map();
 
-/** One Rust file: `code` is what ships and `tests` what only test builds compile, both masked. */
+/** One Rust file: its mask, what ships and what only test builds compile. */
 export function rust(path, text) {
   if (parsed.get(text)?.path !== path) {
     const all = maskRust(path, text);
     let [code, tests, from] = ['', '', 0];
-    for (const [start, end] of TEST_FILE.test(all) ? [[0, all.length]] : testRanges(all)) {
+    const whole = canonical(all, true);
+    for (const [start, end] of TEST_FILE.test(whole.code) ? [[0, all.length]] : testRanges(whole.code).map((range) => range.map((at) => whole.from[at]))) {
       code += all.slice(from, start) + blank(all.slice(start, end));
       tests += blank(all.slice(from, start)) + all.slice(start, end);
       from = end;
     }
-    parsed.set(text, { path, text, all, code: code + all.slice(from), tests: tests + blank(all.slice(from)) });
+    const part = (masked) => ({ path, text, ...canonical(masked, true) });
+    parsed.set(text, { path, all, shipped: part(code + all.slice(from)), tests: part(tests + blank(all.slice(from))) });
   }
   return parsed.get(text);
 }
 
-/** Every Rust file but the app's build script, which runs on no user's machine. */
-export function rustFiles(files) {
-  return [...files].filter(([path]) => path.endsWith('.rs') && path !== 'src-tauri/build.rs').map(([path, text]) => rust(path, text));
+/** Every Rust file but the app's build script, which runs on no user's machine: { path, text, code, from }. */
+export function rustFiles(files, part = 'shipped') {
+  return [...files].filter(([path]) => path.endsWith('.rs') && path !== 'src-tauri/build.rs').map(([path, text]) => rust(path, text)[part]);
 }
+
+/** Every JavaScript, TypeScript and Svelte file whose path fits, in the same form. */
+export const scriptFiles = (files, fits) => [...files].filter(([path]) => isScript(path) && fits.test(path))
+  .map(([path, text]) => ({ path, text, ...canonical(mask(path, text), false) }));
 
 export const lineAt = (text, offset) => text.slice(0, offset).split('\n').length;
 export const squeeze = (text) => text.replace(/\s+/g, ' ').trim();
 
-/** The statements of masked code that match, each once, keyed by their text without its layout. */
-export function statementHits(path, text, code, pattern) {
-  const hits = [];
-  for (const match of code.matchAll(/[^;{}]+[;{}]?/g)) {
-    // Neither a line break nor a space inside a call changes what it is.
-    if (!pattern.test(squeeze(match[0]).replace(/ ?(::|\.) ?| (?=\()/g, '$1'))) continue;
-    const start = match.index + match[0].search(/\S/);
-    const shown = squeeze(text.slice(start, match.index + match[0].length));
-    hits.push({ path, line: lineAt(text, start), at: start, key: shown, text: shown, core: '' });
-  }
-  return hits;
+/** A hit on the canonical text between two offsets, shown as the file has it. */
+export function hitAt({ path, text, from }, start, end, more = {}) {
+  const shown = squeeze(text.slice(from[start], from[end - 1] + 1));
+  return { path, line: lineAt(text, from[start]), at: from[start], key: shown, text: shown, core: '', ...more };
 }
 
-/** A rule's scan over shipped Rust, one statement at a time. */
-export const rustStatements = (pattern, skip = () => false) => (files) =>
-  rustFiles(files).filter(({ path }) => !skip(path)).flatMap(({ path, text, code }) => statementHits(path, text, code, pattern));
+/** Every place in the files that matches. */
+export const matchHits = (files, pattern) => files.flatMap((file) => [...file.code.matchAll(pattern)].map((match) => hitAt(file, match.index, match.index + match[0].length)));
 
-/** A rule's scan over every JavaScript, TypeScript and Svelte file that is not a report's evidence. */
-export const scriptStatements = (pattern) => (files) =>
-  [...files].filter(([path]) => isScript(path) && !path.startsWith('docs/'))
-    .flatMap(([path, text]) => statementHits(path, text, mask(path, text), pattern));
+/** The statements that match, each once. */
+export const statementHits = (files, pattern) => files.flatMap((file) => [...file.code.matchAll(/[^;{}]+[;{}]?/g)]
+  .filter(([statement]) => pattern.test(statement)).map((match) => hitAt(file, match.index, match.index + match[0].length)));
+
+/** A rule's scan over shipped Rust, one statement at a time. */
+export const rustStatements = (pattern, skip = () => false) => (files) => statementHits(rustFiles(files).filter(({ path }) => !skip(path)), pattern);
 
 /** Splits at the commas that are not inside brackets. */
 export function splitArguments(text) {
@@ -302,7 +352,7 @@ export function splitArguments(text) {
 
 /** The type an `impl` or a `trait` is for, from the text before its brace. */
 export const implType = (head) => head.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:impl|trait)\b([^]*)$/)?.[1]
-  .replace(/^\s*<[^{]*?>\s+/, '').replace(/^.*\bfor\s+/s, '').match(/[\w:]+/)?.[0].split('::').at(-1);
+  .replace(/^\s*<(?:->|[^<>]|<(?:->|[^<>]|<[^<>]*>)*>)*>/, '').replace(/^.*\bfor\b(?!\s*<)/s, '').match(/[\w:]+/)?.[0].split('::').at(-1);
 
 const functionsOf = new WeakMap();
 
@@ -313,12 +363,12 @@ export function rustFunctions(files) {
   functionsOf.set(files, functions);
   for (const file of rustFiles(files)) {
     const { code } = file;
-    const impls = [...code.matchAll(/^[ \t]*(?:pub(?:\([^)]*\))? )?(?:unsafe )?(?:impl|trait)\b[^{;]*\{/gm)].map((match) => ({
+    const impls = [...code.matchAll(/(?<=^|[;{}\]])(?:pub(?:\([^)]*\))? ?)?(?:unsafe )?(?:impl|trait)\b[^{;]*\{/g)].map((match) => ({
       type: implType(match[0].slice(0, -1)),
       start: match.index,
       end: closing(code, match.index + match[0].length - 1),
     }));
-    for (const match of code.matchAll(/\bfn\s+(\w+)/g)) {
+    for (const match of code.matchAll(/\bfn (\w+)/g)) {
       let open = match.index + match[0].length;
       // The bounds of a type parameter may hold brackets and arrows of their own.
       for (let depth = 0; open < code.length && (depth || code[open] !== '('); open += 1) depth += code[open] === '<' ? 1 : code[open] === '>' && !/[-=]/.test(code[open - 1]) ? -1 : 0;
@@ -328,17 +378,17 @@ export function rustFunctions(files) {
       if (code[bodyAt] !== '{') continue;
       let head = match.index;
       while (head > 0 && !/[;{}]/.test(code[head - 1])) head -= 1;
-      const parameters = splitArguments(code.slice(open + 1, afterParameters - 1)).map(squeeze).filter(Boolean);
+      const parameters = splitArguments(code.slice(open + 1, afterParameters - 1)).filter(Boolean);
       functions.push({
         file,
         name: match[1],
         type: impls.findLast(({ start, end }) => start < match.index && match.index < end)?.type,
         start: match.index,
         attributes: code.slice(head, match.index),
-        async: /\basync\s+(?:unsafe\s+)?$/.test(code.slice(head, match.index)) || /\bFuture\b/.test(code.slice(afterParameters, bodyAt)),
-        method: /^(?:&\s*(?:'\w+\s+)?)?(?:mut\s+)?self\b/.test(parameters[0] ?? ''),
+        async: /\basync (?:unsafe )?$/.test(code.slice(head, match.index)) || /\bFuture\b/.test(code.slice(afterParameters, bodyAt)),
+        method: /^(?:&(?:'\w+ )?(?:mut )?)?self\b/.test(parameters[0] ?? ''),
         parameters,
-        returns: squeeze(code.slice(afterParameters, bodyAt)),
+        returns: code.slice(afterParameters, bodyAt),
         body: bodyAt,
         end: closing(code, bodyAt),
       });
@@ -352,16 +402,16 @@ const importsOf = new WeakMap();
 /** What the file's `use` lines bring in: the local name, the name where it comes from, and the modules on the way. */
 function imports(file) {
   if (!importsOf.has(file)) {
-    importsOf.set(file, [...file.code.matchAll(/^[ \t]*(?:pub(?:\([^)]*\))? )?use\s([^;]*);/gm)].flatMap(([, use]) => {
-      const modules = [...use.matchAll(/\b\w+(?=\s*::)/g)].map(([module]) => module);
-      return [...use.matchAll(/\b(\w+)\b(?!\s*::)(?:\s+as\s+(\w+))?/g)].map(([, name, local]) => ({ local: local ?? name, name, modules }));
+    importsOf.set(file, [...file.code.matchAll(/(?<=^|[;{}\])]|\bpub )use\b([^;]*);/g)].flatMap(([, use]) => {
+      const modules = [...use.matchAll(/\b\w+(?=::)/g)].map(([module]) => module);
+      return [...use.matchAll(/\b(\w+)\b(?!::)(?: as (\w+))?/g)].map(([, name, local]) => ({ local: local ?? name, name, modules }));
     }));
   }
   return importsOf.get(file);
 }
 
 const callsOf = new WeakMap();
-const CALL = /(\.\s*)?(?:\b(\w+)\s*(?:::\s*<[^()]*?>\s*)?::\s*)?\b([a-z_]\w*)\s*(?:::\s*<[^()]*?>\s*)?\(/g;
+const CALL = /(\.)?(?:\b(\w+)(?:::<[^()]*?>)?::)?\b([a-z_]\w*)(?:::<[^()]*?>)?\(/g;
 const NOT_CALLS = new Set(['if', 'while', 'match', 'for', 'return', 'in', 'fn', 'move', 'loop', 'let', 'else', 'mut', 'ref', 'as']);
 
 /** Finds what a call runs. Functions that share a name are told apart by type, module and file. */
@@ -379,7 +429,7 @@ export function callFinder(functions) {
       return here.length ? here : some;
     };
     if (method) {
-      const own = /\bself\s*$/.test(method) ? all.filter(({ type }) => type && type === caller.type) : [];
+      const own = /\bself$/.test(method) ? all.filter(({ type }) => type && type === caller.type) : [];
       return own.length ? near(own) : all.filter((target) => target.method);
     }
     if (qualifier === 'Self') return near(all.filter(({ type }) => type === caller.type));
@@ -402,15 +452,15 @@ export function callFinder(functions) {
     for (let match; (match = CALL.exec(code)) && match.index < caller.end; ) {
       const open = CALL.lastIndex - 1;
       const [, dot, qualifier, name] = match;
-      if (NOT_CALLS.has(name) || /\bfn\s+$/.test(code.slice(Math.max(0, match.index - 8), match.index))) continue;
+      if (NOT_CALLS.has(name) || /\bfn $/.test(code.slice(Math.max(0, match.index - 8), match.index))) continue;
       const end = closing(code, open);
       calls.push({
         name,
         start: match.index,
         open,
         end,
-        targets: targets(caller, dot && code.slice(Math.max(0, match.index - 40), match.index) + dot.replace('.', ''), qualifier, name),
-        arguments: splitArguments(code.slice(open + 1, end - 1)).map(squeeze),
+        targets: targets(caller, dot && code.slice(Math.max(0, match.index - 40), match.index), qualifier, name),
+        arguments: splitArguments(code.slice(open + 1, end - 1)),
       });
     }
     return calls;

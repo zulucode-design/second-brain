@@ -2,13 +2,13 @@
 // changed lock order.
 // Does not see a rule or a sample that was only edited, or a flag on a command line, such as `-A` in a script or
 // in CI.
-import { bannedPaths, lineAt, rustFiles, squeeze } from '../source.mjs';
+import { bannedPaths, hitAt, lineAt, rustFiles } from '../source.mjs';
 import { STATE, stateLocks } from '../locks.mjs';
 import { ORDER } from './lock-order.mjs';
 
 // The lints the project relies on, and the groups that hold them.
 const LINTS = String.raw`(?:disallowed_\w+|await_holding_\w+|all|style|suspicious)`;
-const BANNED = new RegExp(String.raw`#!?\[(?:cfg_attr\s*\([^\]]*?)?\b(?:allow|expect)\s*\([^\]]*\b(?:clippy::${LINTS}|warnings)\b[^\]]*\]`, 'g');
+const BANNED = new RegExp(String.raw`#!?\[(?:cfg_attr\([^\]]*?)?\b(?:allow|expect)\([^\]]*\b(?:clippy::${LINTS}|warnings)\b[^\]]*\]`, 'g');
 const SWITCHED_OFF = new RegExp(String.raw`^[ \t]*(?:${LINTS}|warnings)\s*=\s*(?:\{[^}\n]*\blevel\s*=\s*)?"allow"`, 'gm');
 const order = (files) => JSON.parse(files.get(ORDER) ?? '{"order":[]}').order;
 
@@ -17,11 +17,11 @@ export default {
   forms: ['bypassed-guard/safety-guard-fails-open', 'weak-test/check-script-never-proven'],
   say: 'Keep the check and fix what it found. If a check really has to go, say why in scripts/guard.mjs: `// guard-allow weakened-guard: <the name shown>: <reason>`.',
   scan(files, base) {
-    const hits = rustFiles(files).flatMap(({ path, text, code }) => [...code.matchAll(BANNED)].map((match) => {
-      const shown = squeeze(text.slice(match.index, match.index + match[0].length));
+    const hits = rustFiles(files).flatMap((file) => [...file.code.matchAll(BANNED)].map((match) => {
       // It belongs to the function it stands before.
-      const next = match.index + match[0].length + code.slice(match.index + match[0].length).search(/[;{]|$/);
-      return { path, line: lineAt(text, match.index), at: match[0][1] === '[' && code[next] === '{' ? next + 1 : match.index, key: shown, text: shown };
+      const end = match.index + match[0].length;
+      const next = end + file.code.slice(end).search(/[;{]|$/);
+      return hitAt(file, match.index, end, { core: undefined, ...(match[0][1] === '[' && file.code[next] === '{' && { at: file.from[next] + 1 }) });
     }));
     for (const [path, text] of files) {
       if (/(?:^|\/)Cargo\.toml$/.test(path)) for (const [shown] of text.matchAll(SWITCHED_OFF)) hits.push({ path, line: lineAt(text, text.indexOf(shown)), key: shown.trim(), text: shown.trim() });

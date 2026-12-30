@@ -18,11 +18,12 @@ export default {
     }
     const labels = new Set((windowsOf(files.get(base)) ?? []).map(({ label = 'main' }) => label));
     for (const system of SYSTEMS) for (const { label = 'main' } of windowsOf(files.get(`src-tauri/tauri.${system}.conf.json`)) ?? []) labels.add(label);
-    const matches = (pattern) => rustFiles(files).flatMap(({ text, code }) => [...text.matchAll(pattern)].filter(({ index }) => code[index].trim()));
-    const constants = matches(/\bconst\s+(\w+)\s*:\s*&(?:'static\s+)?str\s*=\s*"([\w-]+)"/g);
-    for (const [, label, constant] of matches(/\b(?:get_webview_window\s*\(|WebviewWindowBuilder(?:::<[^>]*>)?::new\s*\([^,;]*,)\s*(?:"([\w-]+)"|(?:\w+::)*([A-Z]\w*))/g)) {
+    // Each match, with the text that stands in quotes right after it.
+    const matches = (pattern) => rustFiles(files).flatMap(({ text, code, from }) => [...code.matchAll(pattern)].map((match) => [match[1], text.slice(from[match.index + match[0].length]).match(/^"([\w-]+)"/)?.[1]]));
+    const constants = matches(/\b(?:const|static) (\w+):&(?:'static )?str=/g);
+    for (const [constant, label] of matches(/\b(?:get_webview_window\(|WebviewWindowBuilder(?:::<[^>]*>)?::new\([^,;]*,)(?:(?:\w+::)*([A-Z]\w*))?/g)) {
       if (label) labels.add(label);
-      for (const [, name, value] of constants) if (name === constant) labels.add(value);
+      for (const [name, value] of constants) if (value && name === constant) labels.add(value);
     }
     const capabilities = [...files].filter(([path]) => /^src-tauri\/capabilities\/[^/]+\.json$/.test(path)).map(([, text]) => JSON.parse(text));
     const hits = [];

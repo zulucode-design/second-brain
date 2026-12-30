@@ -4,28 +4,31 @@
 // It follows no branch and no value: where it cannot tell, a guard counts as held and a future as a hit.
 //
 // It does not see a lock that a trait object, a macro or a function handed on by name takes, one inside
-// another type, one taken by a thread that this one waits for or by a method LOCK_CALLS does not name, a
-// named guard moved out of its block, or one whose name is bound again before `drop(name);`.
+// another type, one taken by a thread that this one waits for or by a method LOCK_CALLS does not name, or
+// a named guard moved out of its block.
 
-import { callFinder, closing, lineAt, maskRust, rustFiles, rustFunctions, splitArguments } from './source.mjs';
+import { callFinder, canonical, closing, lineAt, maskRust, rustFiles, rustFunctions, splitArguments } from './source.mjs';
 
 export const STATE = 'src-tauri/src/state.rs';
 const LOCK_CALLS = 'lock|try_lock|blocking_lock|read|write|try_read|try_write';
-const KEEPS_RESULT = /^\.\s*(ok|map_err|as_deref|as_deref_mut|as_ref|as_mut|filter|or_else)\s*\(/;
-const YIELDS_GUARD = /^\.\s*(unwrap|expect|unwrap_or_else)\s*\(/;
-const CONSUMES_RESULT = /^\.\s*(and_then|map|map_or|map_or_else|is_ok_and|is_some_and)\s*\(/;
+const KEEPS_RESULT = /^\.(ok|map_err|as_deref|as_deref_mut|as_ref|as_mut|filter|or_else)\(/;
+const YIELDS_GUARD = /^\.(unwrap|expect|unwrap_or_else)\(/;
+const CONSUMES_RESULT = /^\.(and_then|map|map_or|map_or_else|is_ok_and|is_some_and)\(/;
 // The marks a walk stops at.
-const MARKS = /=>|[()[\]{};,]|\bdrop\s*\(\s*(\w+)\s*\)\s*(?=;)/g;
+const MARKS = /=>|[()[\]{};,]|\bdrop\((\w+)\)(?=;)/g;
 const GUARD_TYPE = /\b\w*Guard\b|\b\w*Lease\b|\bDeref(?:Mut)?\b/;
 
 /** AppState's fields: the name, the line, and whether the type shows a lock. */
 export function stateFields(text = '') {
-  const source = maskRust(STATE, text);
-  const start = source.search(/\bstruct AppState\s*\{/);
+  const { code, from } = canonical(maskRust(STATE, text), true);
+  const start = code.search(/\bstruct AppState\{/);
   if (start < 0) return [];
-  const body = source.slice(start, closing(source, source.indexOf('{', start)));
-  return [...body.matchAll(/^[ \t]*(?:pub(?:\([^)]*\))? )?(\w+)\s*:([^]*?)(?:,[ \t]*$|\n\})/gm)]
-    .map((match) => ({ name: match[1], line: lineAt(source, start + match.index), lock: /\b(?:Mutex|RwLock)</.test(match[2]), atomic: /^\s*(?:[\w:]+::)?Atomic\w+\s*$/.test(match[2]) }));
+  const body = code.slice(start, closing(code, code.indexOf('{', start)) - 1);
+  const names = [...body.matchAll(/(?<=[{,\]])(?:pub(?:\([^)]*\))? ?)?(\w+):(?!:)/g)];
+  return names.map((match, index) => {
+    const type = body.slice(match.index + match[0].length, names[index + 1]?.index).replace(/,(?:#\[[^\]]*\])*$/, '');
+    return { name: match[1], line: lineAt(text, from[start + match.index]), lock: /\b(?:Mutex|RwLock)</.test(type), atomic: /^(?:[\w:]+::)?Atomic\w+$/.test(type) };
+  });
 }
 export const stateLocks = (text) => stateFields(text).filter(({ lock }) => lock).map(({ name }) => name);
 
@@ -38,23 +41,23 @@ export function lockPairs(files, locks) {
   const guardTypes = new Set(rustFiles(files).flatMap(({ code }) => [...code.matchAll(/\b(?:struct (\w+)[^;{(]*[{(][^;}]*?|type (\w+)[^;=]*=[^;]*)Guard</g)].map((match) => match[1] ?? match[2])));
   const guards = new Set(functions.filter(({ returns }) => GUARD_TYPE.test(returns) || [...returns.matchAll(/\w+/g)].some(([type]) => guardTypes.has(type))));
   const returnsGuard = (fn) => guards.has(fn);
-  const direct = new RegExp(`\\.\\s*(${field})\\s*\\.\\s*(${LOCK_CALLS})\\s*\\(\\s*\\)`, 'g');
-  const reference = new RegExp(`&\\s*(?:mut\\s+)?[\\w.:<>()\\s]*?\\.\\s*(${field})\\b(?!\\s*[.(\\w])`, 'g');
-  const passed = new RegExp(`^&\\s*(?:mut\\s+)?[\\w.:<>()\\s]*\\.\\s*(${field})$`);
+  const direct = new RegExp(`\\.(${field})\\.(${LOCK_CALLS})\\(\\)`, 'g');
+  const reference = new RegExp(`&(?:mut )?[\\w.:<>()]*?\\.(${field})\\b(?! ?[.(\\w])`, 'g');
+  const passed = new RegExp(`^&(?:mut )?[\\w.:<>()]*\\.(${field})$`);
 
   const facts = new Map(functions.map((fn) => {
     const { code } = fn.file;
-    const parameters = fn.parameters.map((parameter) => (/&[^,]*\b(?:Mutex|RwLock)</.test(parameter) ? parameter.match(/^(?:mut\s+)?(\w+)\s*:/)?.[1] : undefined));
+    const parameters = fn.parameters.map((parameter) => (/&[^,]*\b(?:Mutex|RwLock)</.test(parameter) ? parameter.match(/^(\w+):/)?.[1] : undefined));
     const body = code.slice(fn.body, fn.end);
-    const aliases = new Map([...body.matchAll(new RegExp(`\\blet\\s+(\\w+)\\s*(?::[^=;]+)?=\\s*&\\s*[\\w.:<>()\\s]*?\\.\\s*(${field})\\s*;`, 'g'))].map((match) => [match[1], match[2]]));
+    const aliases = new Map([...body.matchAll(new RegExp(`\\blet (\\w+)(?::[^=;]+)?=&[\\w.:<>()]*?\\.(${field});`, 'g'))].map((match) => [match[1], match[2]]));
     // A closure or a future handed to another task, or kept for a later event, does not run under these guards.
     const calls = callsOf(fn);
-    const detached = [...body.matchAll(/\b(?:spawn|on_\w+)\s*\(/g)].flatMap((match) => {
+    const detached = [...body.matchAll(/\b(?:spawn|on_\w+)\(/g)].flatMap((match) => {
       let at = fn.body + match.index + match[0].length;
       return splitArguments(code.slice(at, closing(code, at - 1) - 1)).flatMap((argument) => {
         const [from, to] = [at, (at += argument.length + 1)];
-        const future = calls.some((call) => call.end === from + argument.trimEnd().length && call.targets.some((target) => target.async));
-        return /^\s*(?:async\b|move\b|\|)/.test(argument) || future ? [[from - 1, to]] : [];
+        const future = calls.some((call) => call.end === from + argument.length && call.targets.some((target) => target.async));
+        return /^(?:async\b|move\b|\|)/.test(argument) || future ? [[from - 1, to]] : [];
       });
     });
     return [fn, { parameters, aliases, detached, calls, given: new Map(), taken: new Set(), returned: new Set() }];
@@ -63,7 +66,7 @@ export function lockPairs(files, locks) {
   // What an argument hands over: a lock by name, or this function's own mutex parameter.
   const handed = (fact, argument) => {
     const name = argument.match(passed)?.[1];
-    const local = argument.replace(/^&\s*/, '');
+    const local = argument.replace(/^&/, '');
     return name ?? fact.aliases.get(local) ?? (fact.parameters.includes(local) ? `parameter ${local}` : undefined);
   };
   const receiverLocks = (fn, fact) => {
@@ -73,7 +76,7 @@ export function lockPairs(files, locks) {
       found.push({ start: fn.body + match.index, end: fn.body + match.index + match[0].length, locks: [match[1]], waits: !match[2].startsWith('try'), guard: true });
     }
     for (const local of [...fact.parameters.filter(Boolean), ...fact.aliases.keys()]) {
-      for (const match of code.slice(fn.body, fn.end).matchAll(new RegExp(`(?<![.\\w])${local}\\s*\\.\\s*(${LOCK_CALLS})\\s*\\(\\s*\\)`, 'g'))) {
+      for (const match of code.slice(fn.body, fn.end).matchAll(new RegExp(`(?<![.\\w])${local}\\.(${LOCK_CALLS})\\(\\)`, 'g'))) {
         found.push({ start: fn.body + match.index, end: fn.body + match.index + match[0].length, locks: [fact.aliases.get(local) ?? `parameter ${local}`], waits: !match[1].startsWith('try'), guard: true });
       }
     }
@@ -133,7 +136,7 @@ export function lockPairs(files, locks) {
     }
     // A closure or an async block kept under a name may run wherever the name stands.
     const { code } = fn.file;
-    for (const match of code.slice(fn.body, fn.end).matchAll(/\blet\s+(?:mut\s+)?(\w+)[^=;]*=\s*(?=(?:async|move)\b|\|)/g)) {
+    for (const match of code.slice(fn.body, fn.end).matchAll(/\blet (\w+)[^=;]*=(?=(?:async|move)\b|\|)/g)) {
       const at = fn.body + match.index + match[0].length;
       let end = at;
       while (end < fn.end && code[end] !== ';') end = /[([{]/.test(code[end]) ? closing(code, end) : end + 1;
@@ -168,14 +171,14 @@ export function lockPairs(files, locks) {
     for (const match of code.slice(fn.body, fn.end).matchAll(reference)) {
       const at = fn.body + match.index;
       const asArgument = fact.calls.some((call) => call.open < at && at < call.end && call.arguments.some((argument) => handed(fact, argument) === match[1]));
-      const asAlias = [...fact.aliases.values()].includes(match[1]) && /\blet\s+\w+[^;]*=\s*$/.test(code.slice(fn.body, at));
+      const asAlias = [...fact.aliases.values()].includes(match[1]) && /\blet \w+[^;]*=$/.test(code.slice(fn.body, at));
       if (!asArgument && !asAlias) unresolved.push({ key: match[1], text: `${fn.name} hands on &${match[1]} in a way this scan cannot follow`, file: fn.file, at });
     }
     // An async function takes its locks where its future is awaited, so that must be where it is called.
     for (const call of fact.calls) {
       if (!call.targets.some((target) => target.async && waiting.has(target))) continue;
-      const given = /\b(?:spawn|block_on)\s*\((?:[^()]*,)?[\s\w:.]*$/.test(code.slice(fn.body, call.start)) && /^\s*[,)]/.test(code.slice(call.end));
-      if (given || /^\s*\.\s*await\b/.test(code.slice(call.end))) continue;
+      const given = /\b(?:spawn|block_on)\((?:[^()]*,)?[\w:.]*$/.test(code.slice(fn.body, call.start)) && /[,)]/.test(code[call.end]);
+      if (given || /^\.await\b/.test(code.slice(call.end, call.end + 8))) continue;
       unresolved.push({ key: call.name, text: `${fn.name} keeps the future of ${call.name}(), which takes a lock wherever it is awaited. Await it where it is made`, file: fn.file, at: call.start });
     }
   }
@@ -183,17 +186,16 @@ export function lockPairs(files, locks) {
 }
 
 /** Whether code reads through a name only, so that nothing it makes can hold what the name stands for. */
-const onlyReads = (name, code) => !new RegExp(`(?<![*&.\\w]\\s*)\\b${name}\\b(?!\\s*[.[])`).test(code);
+const onlyReads = (name, code) => !new RegExp(`(?<![*&.\\w])\\b${name}\\b(?![.[])`).test(code);
 
 /** How long the guard an event yields lives: 'bound' to a name, a 'temporary', or 'until' an offset. */
 function lifetime(code, statement, event) {
   let at = event.end;
   let result = true;
   for (;;) {
-    at += code.slice(at).search(/\S|$/);
     const rest = code.slice(at, at + 200);
     if (rest[0] === '?') { at += 1; result = false; continue; }
-    if (/^\.\s*await\b/.test(rest)) { at += rest.match(/^\.\s*await/)[0].length; continue; }
+    if (/^\.await\b/.test(rest)) { at += '.await'.length; continue; }
     const step = rest.match(KEEPS_RESULT) ?? rest.match(YIELDS_GUARD);
     if (!step) break;
     if (YIELDS_GUARD.test(rest)) result = false;
@@ -203,26 +205,26 @@ function lifetime(code, statement, event) {
   const consumed = result && rest.match(CONSUMES_RESULT);
   if (consumed) {
     const until = closing(code, at + consumed[0].length - 1);
-    const [, name, inner] = code.slice(at, until).match(/\|\s*(?:mut\s+)?(\w+)[^|]*\|([^]*)$/) ?? [];
-    return (name && onlyReads(name, inner)) || /^\.\s*is_/.test(rest) ? { until } : { bound: '(moved)', depth: 1 };
+    const [, name, inner] = code.slice(at, until).match(/\|(\w+)[^|]*\|([^]*)$/) ?? [];
+    return (name && onlyReads(name, inner)) || /^\.is_/.test(rest) ? { until } : { bound: '(moved)', depth: 1 };
   }
   const before = code.slice(statement, event.start);
-  const target = before.match(/^\s*(?:let\s+(?:mut\s+)?(?:(?:Ok|Some)\s*\(\s*(?:mut\s+)?)?(\w+)\s*\)?\s*(?::[^=]+)?|(\w+)\s*)=(?!=)\s*(match\s+)?(?!\*)[\w.:<>\s&]*(?:\(\s*\)[\w.:<>\s]*)*$/);
+  const target = before.match(/^(?:let (?:(?:Ok|Some)\()?(\w+)\)?(?::[^=]+)?|(\w+))=(?!=)(match\b ?)?(?!\*)[\w.:<> &]*(?:\(\)[\w.:<> ]*)*$/);
   const name = target?.[1] ?? target?.[2];
   if (name === '_') return {};
   if (!name) {
     // A guard that is only read through ends with its statement. One that goes into a call, a pattern, a
     // struct or a result lives nobody knows how long, so it counts as held to the end.
-    const lead = before.replace(/[\w.:<>\s]*(?:\(\s*\)[\w.:<>\s]*)*$/, '');
-    const read = /^[.[{]/.test(rest) || /^[&*]/.test(lead.slice(-1)) || (!lead.trim() && rest[0] === ';');
-    const extended = /^\s*let\b[^=]*=\s*&/.test(lead);
+    const lead = before.replace(/[\w.:<> ]*(?:\(\)[\w.:<> ]*)*$/, '');
+    const read = /^[.[{]/.test(rest) || /^[&*]/.test(lead.slice(-1)) || (!lead && rest[0] === ';');
+    const extended = /^let\b[^=]*=&/.test(lead);
     return read && !extended ? {} : { bound: '(moved)', depth: 1 };
   }
   // `let part = &lock().part;` keeps the guard as long as the name.
-  if (!target[3]) return /^(;|else\b)/.test(rest) || /=\s*&/.test(before) ? { bound: name } : {};
+  if (!target[3]) return /^(;|else\b)/.test(rest) || /=&/.test(before) ? { bound: name } : {};
   // `let guard = match lock() { Ok(guard) => guard, ... };` hands the guard on.
   const arms = rest[0] === '{' ? code.slice(at, closing(code, at)) : '';
-  const [, given, inner] = arms.match(/\b(?:Ok|Some)\s*\(\s*(?:mut\s+)?(\w+)\s*\)\s*=>([^]*)/) ?? [];
+  const [, given, inner] = arms.match(/\b(?:Ok|Some)\((\w+)\)=>([^]*)/) ?? [];
   return given && !onlyReads(given, inner) ? { boundLater: name } : {};
 }
 
@@ -242,12 +244,14 @@ function walk(code, start, end, events, report) {
     held = held.filter((guard) => !guard.until || at < guard.until);
     if (event) {
       if (event.waits) for (const taken of event.takes ?? event.locks) for (const guard of held.filter((some) => !some.dropped)) for (const lock of guard.locks) report(lock, taken, event);
-      if (event.guard) held.push({ locks: event.locks, depth: blocks.length, ...lifetime(code, top().statement, event) });
+      if (event.guard) held.push({ locks: event.locks, depth: blocks.length, from: event.end, ...lifetime(code, top().statement, event) });
     } else if (dropped) {
       // Only a statement of its own is sure to run for the rest of its block. After that block the guard
-      // counts as held again, unless it was the block that took the lock.
-      const alone = !top().parens && !code.slice(top().statement, at).trim();
-      if (alone) for (const guard of held) if (guard.bound === dropped) guard.dropped ??= blocks.length;
+      // counts as held again, unless it was the block that took the lock. Once the name is bound again, by a
+      // `let`, a loop, a pattern or a closure, the drop may be of something else.
+      const alone = !top().parens && top().statement === at;
+      const again = new RegExp(`\\b(?:let|for)\\b[^=;{]*\\b${dropped}\\b|\\|[^|;{}]*\\b${dropped}\\b[^|;{}]*\\||\\b${dropped}\\b[^;{}]*=>`);
+      if (alone) for (const guard of held) if (guard.bound === dropped && !again.test(code.slice(guard.from, at))) guard.dropped ??= blocks.length;
     } else if (mark === '(' || mark === '[') top().parens += 1;
     else if (mark === ')' || mark === ']') top().parens -= 1;
     else if (mark === '{') {
@@ -262,8 +266,8 @@ function walk(code, start, end, events, report) {
       for (const guard of held) if (guard.dropped === blocks.length) delete guard.dropped;
       blocks.pop();
       const head = code.slice(top().statement, at);
-      const next = code.slice(at + 1, at + 80).trimStart();
-      const compound = /^\s*(?:'\w+\s*:\s*)?(?:if|match|for|while|loop|unsafe|\{)/.test(head);
+      const next = code.slice(at + 1, at + 6);
+      const compound = /^(?:'\w+:)?(?:if|match|for|while|loop|unsafe|\{)/.test(head);
       if (!top().parens && !/^(?:else\b|[.?])/.test(next) && (top().match || compound)) endStatement(at + 1);
     } else if (mark === ';' && !top().parens) endStatement(at + 1);
     else if ((mark === ',' || mark === '=>') && top().match && !top().parens) endStatement(at + mark.length);
