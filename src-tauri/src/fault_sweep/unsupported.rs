@@ -12,6 +12,36 @@ fn by_link(case: fn(&[Known]), more: &[Known]) {
     without(&["publish"], || case(more));
 }
 
+/// The new file is there, and its hidden first name could not be removed.
+fn first_name_in(folder: &str) -> [Known; 1] {
+    [Known {
+        fault: format!("error: it said that it worked, but {folder}/.<id>.tmp is there"),
+        why: "#302: as the other temporary files, which no start looks for",
+    }]
+}
+
+#[test]
+fn create_note() {
+    by_link(cases::create_note_with, &first_name_in("Areas"));
+}
+
+#[test]
+fn duplicate_note() {
+    by_link(cases::duplicate_note_with, &first_name_in("Areas"));
+}
+
+#[test]
+fn save_attachment() {
+    let first_name = first_name_in(".helixnotes/attachments");
+    by_link(cases::save_attachment_with, &first_name);
+}
+
+#[test]
+fn save_image() {
+    let first_name = first_name_in(".helixnotes/attachments");
+    by_link(cases::save_image_with, &first_name);
+}
+
 #[test]
 fn resolve_sync_conflict_with_the_copy() {
     let archived = ".helixnotes/trash/<id>_One.md is new";

@@ -1291,9 +1291,42 @@ mod tests {
         names
     }
 
+    /// What a filesystem of the backup folder may not support.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    const MISSING: [&[&str]; 1] = [&["publish"]];
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_backup_needs_no_rename_that_never_replaces() {
+        use crate::fault_sweep::libc_hooks::{watch, without, Fault};
+        for missing in MISSING {
+            let folder = std::env::temp_dir().join(format!("backup-by-{}", Uuid::new_v4()));
+            let (vault, backups) = (folder.join("vault"), folder.join("backups"));
+            fs::create_dir_all(&vault).unwrap();
+            fs::write(vault.join("One.md"), "one").unwrap();
+            let root = std::slice::from_ref(&folder);
+            let made = without(missing, || {
+                watch(root, Fault::None, false, || {
+                    create_backup(vault.to_str().unwrap(), &backups, true)
+                })
+            });
+            made.result.unwrap();
+            assert_eq!(list_backups(&backups).unwrap().len(), 1);
+            fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn an_interrupted_backup_is_not_listed() {
+        interrupt_a_backup();
+        for missing in MISSING {
+            crate::fault_sweep::libc_hooks::without(missing, interrupt_a_backup);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn interrupt_a_backup() {
         crate::fault_sweep::interrupt(
             |folder| {
                 fs::create_dir_all(folder.join("vault/Areas")).unwrap();
