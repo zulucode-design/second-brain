@@ -1,0 +1,10 @@
+Fault 1391, before f2b9e20: the fallback client panics when no certificates or provider exist.
+--- src-tauri/src/ai.rs
+use reqwest::Client;
+
+fn client() -> Client {
+    Client::builder()
+        .connect_timeout(crate::ai_health::REQUEST_CONNECT_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}

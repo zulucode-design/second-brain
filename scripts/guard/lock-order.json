@@ -1,0 +1,21 @@
+{
+  "about": "The order in which AppState's locks are taken. A lock may be taken while a lock above it is held, never while one below it is. Add a new lock here in the commit that adds it to state.rs.",
+  "order": [
+    "vault_transition",
+    "note_mutation",
+    "notion_deletions",
+    "config",
+    "search_index",
+    "semantic_index",
+    "watcher",
+    "catch_up",
+    "deferred_checks",
+    "notion_progress",
+    "repair_status",
+    "app_handle",
+    "shutdown",
+    "ai_health",
+    "hotkey_status",
+    "pending_open_file"
+  ]
+}

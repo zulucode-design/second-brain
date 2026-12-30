@@ -1,0 +1,13 @@
+Fault 848, before c5de999: a pause nobody confirmed was taken for a stopped writer.
+--- src-tauri/src/sync_sidecar.rs
+fn resume(api: &SyncthingApi, folder_id: &str, peer_id: &str) -> Result<(), String> {
+    if let Err(error) = api.set_device_paused(peer_id, false, STOPPABLE_REQUEST_TIMEOUT) {
+        let _ = api.pause_folder(folder_id, STOPPABLE_REQUEST_TIMEOUT);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn stop(mut child: Child) {
+    child.kill().ok();
+}

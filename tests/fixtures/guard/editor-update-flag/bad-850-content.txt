@@ -1,0 +1,8 @@
+Fault 850, before 5862869: a flag nobody cleared swallowed the next edit.
+--- src/lib/components/Editor.svelte
+<script lang="ts">
+	function swap(content: string) {
+		ignoreNextUpdate = true;
+		editor.commands.setContent(markdownToHtml(content));
+	}
+</script>

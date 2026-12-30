@@ -1,0 +1,9 @@
+Fault 446, before 3a8fa3a: a crash left a half-written record and the vault would not open.
+--- src-tauri/src/vault/relocation.rs
+fn write_origin_marker(transaction_dir: &Path, relative: &Path) -> Result<(), String> {
+    let path = transaction_dir.join(ORIGIN_MARKER);
+    let mut file = File::create(&path)
+        .map_err(|error| format!("Could not record the rewrite source location: {error}"))?;
+    file.write_all(relative.to_str().unwrap_or_default().as_bytes())
+        .map_err(|error| format!("Could not record the rewrite source location: {error}"))
+}

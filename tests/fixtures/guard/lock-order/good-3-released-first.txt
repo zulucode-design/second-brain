@@ -1,0 +1,43 @@
+Guards that end before the next lock: dropped, in a block, used up by a closure, or in an `if` condition.
+--- src-tauri/src/state.rs
+pub struct AppState {
+    pub config: Mutex<AppConfig>,
+    /// The background pass reading the open vault's new notes, once it has started one.
+    pub catch_up: Mutex<Option<crate::search::catch_up::CatchUp>>,
+    pub semantic_index: Mutex<Option<Arc<SemanticIndex>>>,
+    pub importing: AtomicBool,
+    pub note_mutation: Mutex<()>,
+    pub vault_transition: tokio::sync::Mutex<()>,
+}
+--- src-tauri/src/similar_notes.rs
+fn dropped(state: &AppState) -> Option<String> {
+    let slot = state.semantic_index.lock().ok()?;
+    if slot.is_none() {
+        drop(slot);
+        return None;
+    }
+    drop(slot);
+    state.config.lock().ok()?.active_vault.clone()
+}
+
+fn block(state: &AppState) -> Option<String> {
+    let open = {
+        let slot = state.semantic_index.lock().ok()?;
+        slot.is_some()
+    };
+    open.then(|| state.config.lock().ok()?.active_vault.clone()).flatten()
+}
+
+fn used_up(state: &AppState) -> Option<String> {
+    if let Some(_index) = state.semantic_index.lock().ok().and_then(|slot| slot.clone()) {
+        return state.config.lock().ok()?.active_vault.clone();
+    }
+    None
+}
+
+fn condition(state: &AppState) -> Option<String> {
+    if state.semantic_index.lock().ok()?.is_none() {
+        return state.config.lock().ok()?.active_vault.clone();
+    }
+    None
+}

@@ -1,0 +1,18 @@
+A ban, a rule, a sample and the place of a lock are gone.
+--- base:clippy.toml
+disallowed-methods = [
+    { path = "std::fs::write", reason = "use durable::replace" },
+    { path = "std::fs::copy", reason = "use durable::replace" },
+]
+--- clippy.toml
+disallowed-methods = [
+    { path = "std::fs::write", reason = "use durable::replace" },
+]
+--- base:scripts/guard/rules/lock-order.mjs
+export default {};
+--- base:tests/fixtures/guard/raw-write/bad-446-marker.txt
+sample
+--- base:scripts/guard/lock-order.json
+{ "order": ["note_mutation", "config", "semantic_index"] }
+--- scripts/guard/lock-order.json
+{ "order": ["config", "note_mutation", "semantic_index"] }

@@ -1,0 +1,17 @@
+Fault 1094 with the state under another name, as tests and hotkey code have it.
+--- src-tauri/src/state.rs
+pub struct AppState {
+    pub config: Mutex<AppConfig>,
+    /// The background pass reading the open vault's new notes, once it has started one.
+    pub catch_up: Mutex<Option<crate::search::catch_up::CatchUp>>,
+    pub semantic_index: Mutex<Option<Arc<SemanticIndex>>>,
+    pub importing: AtomicBool,
+    pub note_mutation: Mutex<()>,
+    pub vault_transition: tokio::sync::Mutex<()>,
+}
+--- src-tauri/src/similar_notes.rs
+pub(crate) fn rerun(shared: &AppState) -> Option<String> {
+    let slot = shared.semantic_index.lock().ok()?;
+    let vault = shared.config.lock().ok()?.active_vault.clone()?;
+    slot.as_ref().map(|_index| vault)
+}

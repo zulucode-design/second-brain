@@ -1,0 +1,18 @@
+Fault 160, before 7e17d2c: the prefix check let `..` and links through.
+--- src-tauri/src/commands.rs
+#[tauri::command]
+pub fn file_unfiled_note(
+    state: State<'_, AppState>,
+    note_path: String,
+    category: String,
+) -> Result<String, String> {
+    let vault_path = active_vault_path(&state)?;
+    operations::file_unfiled_note(&vault_path, &note_path, &category)
+}
+--- src-tauri/src/vault/operations.rs
+pub fn file_unfiled_note(vault_path: &str, note_path: &str, category: &str) -> Result<String, String> {
+    if !note_path.starts_with(vault_path) {
+        return Err("That note is not in the holding area".to_string());
+    }
+    relocation::relocate(Path::new(note_path), category)
+}

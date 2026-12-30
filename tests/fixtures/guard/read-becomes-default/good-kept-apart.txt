@@ -1,0 +1,9 @@
+Only a missing file is an empty one.
+--- src-tauri/src/commands.rs
+fn load_config(path: &Path) -> Result<AppConfig, String> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => serde_json::from_str(&contents).map_err(|e| e.to_string()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(AppConfig::default()),
+        Err(error) => Err(error.to_string()),
+    }
+}

@@ -1,0 +1,8 @@
+Fault 501, before PR 93: the backup skipped what it could not read and called itself whole.
+--- src-tauri/src/backup.rs
+fn add_vault(vault: &Path, zip: &mut ZipWriter<File>) -> Result<(), String> {
+    for entry in WalkDir::new(vault).into_iter().filter_map(|e| e.ok()) {
+        add(entry.path(), zip)?;
+    }
+    Ok(())
+}

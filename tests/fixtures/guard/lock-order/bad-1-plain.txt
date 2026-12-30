@@ -1,0 +1,25 @@
+Fault 1094, before 0554c50: a rerun took the index slot and then the config; a notebook rename takes them the other way round.
+--- src-tauri/src/state.rs
+pub struct AppState {
+    pub config: Mutex<AppConfig>,
+    /// The background pass reading the open vault's new notes, once it has started one.
+    pub catch_up: Mutex<Option<crate::search::catch_up::CatchUp>>,
+    pub semantic_index: Mutex<Option<Arc<SemanticIndex>>>,
+    pub importing: AtomicBool,
+    pub note_mutation: Mutex<()>,
+    pub vault_transition: tokio::sync::Mutex<()>,
+}
+--- src-tauri/src/similar_notes.rs
+pub(crate) fn rerun_deferred_checks(state: &AppState) {
+    // Read together, in the order opening a vault takes them, so they never straddle a switch.
+    let open = || {
+        let slot = state.semantic_index.lock().ok()?;
+        let config = state.config.lock().ok()?;
+        let index = slot.clone()?;
+        let vault = config.active_vault.clone()?;
+        Some((index, vault))
+    };
+    let Some((index, vault)) = open() else {
+        return;
+    };
+}

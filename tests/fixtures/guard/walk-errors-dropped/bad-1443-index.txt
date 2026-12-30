@@ -1,0 +1,15 @@
+Fault 1443, before 95471da: a rebuild without a whole subtree was published as complete.
+--- src-tauri/src/search/mod.rs
+fn rebuild(vault_path: &str, vault_root: &Path) {
+    for entry in WalkDir::new(vault_path)
+        .into_iter()
+        .filter_entry(|e| !is_ignored_by_index(e.path(), vault_root))
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+    {
+        index(entry.path());
+    }
+    for entry in fs::read_dir(vault_root).into_iter().flatten().flatten() {
+        index(&entry.path());
+    }
+}

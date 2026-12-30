@@ -1,0 +1,94 @@
+// Blocks the mistakes this project has already made, where a script can see them.
+//
+//   pnpm guard                      check HEAD and the working tree against the merge base with origin/main
+//   pnpm guard --base <ref>         compare with another commit
+//   pnpm guard --head <ref>         check that commit, without the working tree
+//   pnpm guard --rules-from <ref>   use the rules of that commit instead, so a branch cannot weaken them
+//   pnpm guard --exceptions         list the guard-allow comments this change adds
+//   pnpm guard --guide [paths...]   print the known mistakes that matter for those files (default: the changed ones)
+//   --json                          print one JSON object, for scripts
+//
+// Exit code: 0 when nothing is new, 1 when something is, 2 when the check could not run.
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, relative } from 'node:path';
+import { parseArgs } from 'node:util';
+import { SAMPLES, loadRules, newExceptions, newHits, samples } from './guard/check.mjs';
+import { checkForms, guide } from './guard/forms.mjs';
+import { commit, git, readTrees } from './guard/tree.mjs';
+
+function runRulesOf(ref, options) {
+  const names = git(['ls-tree', '-r', '-z', '--full-tree', '--name-only', commit(ref), 'scripts/guard.mjs', 'scripts/guard/', `${SAMPLES}/`]).toString().split('\0').filter(Boolean);
+  if (!names.includes('scripts/guard.mjs')) {
+    console.log(`guard: ${ref} has no rules yet, so there is nothing to run`);
+    return 0;
+  }
+  const folder = mkdtempSync(join(tmpdir(), 'second-brain-guard-'));
+  try {
+    for (const name of names) {
+      mkdirSync(dirname(join(folder, name)), { recursive: true });
+      writeFileSync(join(folder, name), git(['show', `${ref}:${name}`]));
+    }
+    const pass = [...['base', 'head'].flatMap((name) => (options[name] ? [`--${name}`, options[name]] : [])), ...(options.json ? ['--json'] : [])];
+    return spawnSync(process.execPath, [join(folder, 'scripts/guard.mjs'), ...pass], { stdio: 'inherit' }).status ?? 2;
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+}
+
+async function run() {
+  const { values: options, positionals } = parseArgs({
+    allowPositionals: true,
+    options: { base: { type: 'string' }, head: { type: 'string' }, 'rules-from': { type: 'string' }, exceptions: { type: 'boolean' }, guide: { type: 'boolean' }, json: { type: 'boolean' } },
+  });
+  if (options['rules-from']) return runRulesOf(options['rules-from'], options);
+  if (positionals.length && !options.guide) throw new Error(`unexpected argument: ${positionals[0]}`);
+  const head = options.head && commit(options.head);
+  const base = options.base ? commit(options.base) : git(['merge-base', 'origin/main', head ?? 'HEAD']).toString().trim();
+  const { files, base: before, changed } = readTrees(base, head);
+
+  if (options.guide) {
+    const root = git(['rev-parse', '--show-toplevel']).toString().trim();
+    const paths = positionals.map((path) => relative(root, path).replaceAll('\\', '/'));
+    console.log(guide(files, paths.length ? paths : changed));
+    return 0;
+  }
+  const exceptions = newExceptions(files, before);
+  if (options.exceptions) {
+    console.log(options.json ? JSON.stringify(exceptions) : exceptions.map(({ path, line, rule, reason }) => `${path}:${line}  ${rule}: ${reason}`).join('\n') || 'No new exceptions.');
+    return 0;
+  }
+
+  if (![...files.keys()].some((path) => path.startsWith('src'))) throw new Error('no source file was read');
+  const rules = await loadRules();
+  const bare = rules.filter(({ id }) => ['bad', 'good'].some((kind) => !samples(id).some(({ name }) => name.startsWith(kind))));
+  if (!rules.length || bare.length) throw new Error(`rules without a bad and a good sample: ${bare.map(({ id }) => id).join(', ') || 'no rules found'}`);
+
+  const found = rules.map((rule) => ({ rule, hits: newHits(rule, files, before) })).filter(({ hits }) => hits.length);
+  const problems = found.filter(({ rule }) => !rule.warning);
+  const forms = checkForms(files, before);
+  const failed = problems.length > 0 || forms.length > 0;
+  if (options.json) {
+    const list = (groups) => groups.flatMap(({ rule, hits }) => hits.map((hit) => ({ ...hit, forms: rule.forms, say: rule.say })));
+    console.log(JSON.stringify({ ok: !failed, base, head: head ?? commit('HEAD'), problems: list(problems), warnings: list(found.filter(({ rule }) => rule.warning)), forms, exceptions }));
+    return failed ? 1 : 0;
+  }
+  for (const { rule, hits } of found) {
+    console.log(`\n${rule.warning ? 'warning' : 'NEW'}  ${rule.id}  (${rule.forms.join(', ')})`);
+    for (const { path, line, text } of hits) console.log(`  ${path}:${line}  ${text.length > 160 ? `${text.slice(0, 157)}...` : text}`);
+    console.log(`  ${rule.say}`);
+  }
+  if (forms.length) console.log(`\nThe list of known mistakes:\n${forms.map((problem) => `  ${problem}`).join('\n')}`);
+  console.log(failed
+    ? '\nguard: failed. Where a hit is right as it stands, say so on the line above it: `// guard-allow <rule>: <reason>`. Reviewers see every one.'
+    : `guard: nothing new against ${base.slice(0, 9)} (${rules.length} rules, ${files.size} files)`);
+  return failed ? 1 : 0;
+}
+
+try {
+  process.exitCode = await run();
+} catch (error) {
+  console.error(`guard: could not check: ${error.message}`);
+  process.exitCode = 2;
+}

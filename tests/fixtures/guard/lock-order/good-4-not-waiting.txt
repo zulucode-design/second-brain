@@ -1,0 +1,31 @@
+try_lock gives up instead of waiting, and another thread holds nothing of this one.
+--- src-tauri/src/state.rs
+pub struct AppState {
+    pub config: Mutex<AppConfig>,
+    /// The background pass reading the open vault's new notes, once it has started one.
+    pub catch_up: Mutex<Option<crate::search::catch_up::CatchUp>>,
+    pub semantic_index: Mutex<Option<Arc<SemanticIndex>>>,
+    pub importing: AtomicBool,
+    pub note_mutation: Mutex<()>,
+    pub vault_transition: tokio::sync::Mutex<()>,
+}
+--- src-tauri/src/similar_notes.rs
+fn busy(state: &AppState) -> bool {
+    let _slot = state.semantic_index.lock();
+    state.config.try_lock().is_err()
+}
+
+fn later(app: AppHandle, state: &AppState) {
+    let slot = state.semantic_index.lock();
+    std::thread::spawn(move || {
+        let config = app.state::<AppState>().config.lock();
+        report(config);
+    });
+    show(slot);
+}
+
+fn title(state: &AppState) -> Option<String> {
+    let slot = state.semantic_index.lock().ok()?;
+    // state.config.lock() is in this comment, "state.config.lock()" in that string only.
+    slot.as_ref().map(|_index| "state.config.lock()".to_string())
+}

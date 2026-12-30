@@ -1,0 +1,25 @@
+import { callFinder, lineAt, rustFunctions } from '../source.mjs';
+
+const CONFINES = /^(?:ensure_\w*(?:path|dir|entry|destination|note|notebook|content|vault)\w*|safe_relative_path|validate\w*_path\w*|validated_\w+|vault_note_path|safe_child_name)$/;
+const PATH_PARAMETER = /^(?!\w+_ids?\b)(\w*(?:path|dir|folder|file|parent|relative|notebook|source|destination)\w*)\s*:\s*(?:Option<|Vec<)?\s*(?:String|PathBuf)\b/;
+
+export default {
+  reads: /^src-tauri\/src\/.*\.rs$/,
+  forms: ['security/path-not-confined'],
+  say: 'Pass the path through a helper that proves it stays in the vault before you use it, such as ensure_note_path or safe_relative_path in vault/operations.rs.',
+  scan(files) {
+    const functions = rustFunctions(files);
+    const callsOf = callFinder(functions);
+    const calls = new Map(functions.map((fn) => [fn, callsOf(fn)]));
+    const confined = new Set(functions.filter((fn) => calls.get(fn).some(({ name }) => CONFINES.test(name))));
+    for (let size = -1; size !== confined.size; ) {
+      size = confined.size;
+      for (const fn of functions) if (calls.get(fn).some(({ targets }) => targets.some((target) => confined.has(target)))) confined.add(fn);
+    }
+    return functions.flatMap((fn) => {
+      const named = fn.parameters.map((parameter) => parameter.match(PATH_PARAMETER)?.[1]).filter(Boolean);
+      if (!/#\[tauri::command\b/.test(fn.attributes) || !named.length || confined.has(fn)) return [];
+      return [{ path: fn.file.path, line: lineAt(fn.file.text, fn.start), key: fn.name, text: `the command ${fn.name} takes ${named.join(', ')} and never confines it` }];
+    });
+  },
+};
