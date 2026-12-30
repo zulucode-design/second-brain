@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
 use regex::Regex;
@@ -682,6 +682,19 @@ fn move_attachments(vault: &Path, failed: &mut Vec<String>) -> HashMap<String, S
     moved
 }
 
+/// The path that a link with `.` or `..` in it leads to.
+fn without_dots(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => drop(plain.pop()),
+            Component::CurDir => {}
+            part => plain.push(part),
+        }
+    }
+    plain
+}
+
 /// Point every reference at its attachment's new home, reporting through `failed` for the
 /// same reason `move_attachments` does.
 fn rewrite_attachment_refs(
@@ -729,7 +742,7 @@ fn rewrite_attachment_refs(
                     return format!("{}({})", prefix, href);
                 }
 
-                let abs_from_note = note_dir.join(&decoded_href);
+                let abs_from_note = without_dots(&note_dir.join(&decoded_href));
                 let rel_from_note = abs_from_note
                     .strip_prefix(vault)
                     .ok()
@@ -1208,6 +1221,39 @@ mod tests {
         );
         assert!(converted.contains("[Projects/spec](spec.md)"));
         assert!(converted.contains("[launch-plan#Risks](launch-plan.md#Risks)"));
+    }
+
+    #[test]
+    fn a_picture_in_another_folder_keeps_the_links_to_it() {
+        let vault = std::env::temp_dir().join(format!("import-links-{}", Uuid::new_v4()));
+        for folder in ["Areas/Kit", "Pictures", "Areas/Pictures"] {
+            std::fs::create_dir_all(vault.join(folder)).unwrap();
+        }
+        for picture in ["Pictures/one.png", "Areas/Pictures/two.png", "three.png"] {
+            std::fs::write(vault.join(picture), picture).unwrap();
+        }
+        let note = vault.join("Areas/Kit/Note.md");
+        std::fs::write(
+            &note,
+            "![[one.png]] ![](../Pictures/two.png) ![](../three.png)",
+        )
+        .unwrap();
+
+        assert_eq!(
+            import(vault.to_str().unwrap()).unwrap().attachments_moved,
+            3
+        );
+
+        let text = std::fs::read_to_string(&note).unwrap();
+        for link in [
+            "![](../../.helixnotes/attachments/Pictures/one.png)",
+            "![](../../.helixnotes/attachments/Areas/Pictures/two.png)",
+            // It never led anywhere: there is no `Areas/three.png`.
+            "![](../three.png)",
+        ] {
+            assert!(text.contains(link), "{link} is not in {text}");
+        }
+        std::fs::remove_dir_all(vault).unwrap();
     }
 
     #[test]
