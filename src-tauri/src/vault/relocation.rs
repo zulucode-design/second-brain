@@ -878,8 +878,8 @@ fn validate_preferred_name(name: &OsStr) -> Result<(), String> {
 }
 
 /// Whether this transaction directory carries the manifest that authorizes replaying it.
-pub(crate) fn is_manifest_transaction(transaction_dir: &Path) -> bool {
-    transaction_dir.join(DIRECTORY_MANIFEST).is_file()
+pub(crate) fn is_manifest_transaction(transaction_dir: &Path) -> Result<bool, String> {
+    is_there(&transaction_dir.join(DIRECTORY_MANIFEST))
 }
 
 /// Whether a rename failed because the two folders are on different filesystems: a mounted one or
