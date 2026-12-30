@@ -44,14 +44,18 @@ export function closing(code, open) {
   return code.length;
 }
 
+// What ends at a `;` or a block. Anything else, such as a field, ends at a comma or with what holds it.
+const RUST_ITEM = /^(?:\s|#\[[^\]]*\])*(?:pub|use|mod|fn|impl|struct|enum|trait|type|const|static|unsafe|async|extern|let|thread_local|macro_rules)\b/;
+
 /** The parts of masked Rust that only test builds compile, as [start, end] offsets. */
-function testRanges(code) {
+export function testRanges(code) {
   const ranges = [];
   const attribute = /#\[(?:cfg\((?:all\()?test\b|(?:tokio::)?test\b)/g;
   for (let match; (match = attribute.exec(code)); ) {
     let at = closing(code, match.index + 1);
-    while (at < code.length && !/[;{]/.test(code[at])) at = /[([]/.test(code[at]) ? closing(code, at) : at + 1;
-    const end = code[at] === '{' ? closing(code, at) : at + 1;
+    const stop = RUST_ITEM.test(code.slice(at, at + 400)) && !/^\s*pub(?:\([^)]*\))?\s+\w+\s*:/.test(code.slice(at, at + 400)) ? /[;{}]/ : /[;{},]/;
+    while (at < code.length && !stop.test(code[at])) at = /[([]/.test(code[at]) ? closing(code, at) : at + 1;
+    const end = code[at] === '{' ? closing(code, at) : code[at] === '}' ? at : at + 1;
     ranges.push([match.index, end]);
     attribute.lastIndex = end;
   }
@@ -59,7 +63,7 @@ function testRanges(code) {
 }
 
 const RUST_ROOT = 'src-tauri/src/';
-const isTestFile = (path) => /tests?\.rs$/.test(path);
+export const isTestFile = (path) => /tests?\.rs$/.test(path);
 const parsed = new Map();
 
 /** One Rust file: `code` is what ships and `tests` what only test builds compile, both masked. */
