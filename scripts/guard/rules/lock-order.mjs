@@ -1,3 +1,5 @@
+// Catches two locks of AppState taken against scripts/guard/lock-order.json, also through callees, and a lock that
+// the list does not name. What it does not see stands in ../locks.mjs.
 import { readFileSync } from 'node:fs';
 import { STATE, lockPairs, stateFields, stateLocks } from '../locks.mjs';
 import { lineAt } from '../source.mjs';

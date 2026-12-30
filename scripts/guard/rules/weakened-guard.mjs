@@ -1,11 +1,14 @@
+// Catches a lint switched off in Rust or in Cargo.toml, a guard rule, sample or clippy ban that is gone, and a
+// changed lock order.
+// Does not see a rule or a sample that was only edited, or a flag on a command line, such as `-A` in a script or
+// in CI.
 import { bannedPaths, lineAt, rustFiles, squeeze } from '../source.mjs';
 import { STATE, stateLocks } from '../locks.mjs';
 import { ORDER } from './lock-order.mjs';
 
-// The lints the project relies on, and the groups that hold them. A flag on a command line, such as
-// `-A` in a script or in CI, is for review.
+// The lints the project relies on, and the groups that hold them.
 const LINTS = String.raw`(?:disallowed_\w+|await_holding_\w+|all|style|suspicious)`;
-const BANNED = new RegExp(String.raw`#!?\[(?:cfg_attr\([^\]]*?)?\b(?:allow|expect)\([^\]]*\b(?:clippy::${LINTS}|warnings)\b[^\]]*\]`, 'g');
+const BANNED = new RegExp(String.raw`#!?\[(?:cfg_attr\s*\([^\]]*?)?\b(?:allow|expect)\s*\([^\]]*\b(?:clippy::${LINTS}|warnings)\b[^\]]*\]`, 'g');
 const SWITCHED_OFF = new RegExp(String.raw`^[ \t]*(?:${LINTS}|warnings)\s*=\s*(?:\{[^}\n]*\blevel\s*=\s*)?"allow"`, 'gm');
 const order = (files) => JSON.parse(files.get(ORDER) ?? '{"order":[]}').order;
 

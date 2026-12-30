@@ -1,9 +1,11 @@
+// Catches a wait of a fixed length in a test: any `sleep(…)` in Rust, and in tests/*.mjs `setTimeout` that only
+// resolves, `await setTimeout`, `sleep`, `delay` and `wait`.
+// Does not see a wait whose length stands in a name, one in any loop or on a thread of its own, or a helper of
+// another name. Honest tests of slow peers and kills do the first two.
 import { closing, lineAt, mask, rustFiles, squeeze } from '../source.mjs';
 
-// It knows these ways to wait. A test that waits through a helper of another name passes, and so does a
-// wait whose length stands in a name, or one in any loop: honest tests of slow peers and kills do both.
-const RUST = /\b(?:thread|time)::sleep\(/g;
-const SCRIPT = /\bsetTimeout\(\s*\w+\s*,|\bsetTimeout\(\s*\(\)\s*=>\s*\w+\(\)\s*,|\b(?:sleep|delay)\(\s*[\d_]/g;
+const RUST = /(?<![\w.:]|\bfn )(?:\w+\s*::\s*)*sleep\s*\(/g;
+const SCRIPT = /\bsetTimeout\s*\(\s*(?:\w+|\(\)\s*=>\s*\w+\(\))\s*,|\bawait\s+setTimeout\s*\(|\b(?:sleep|delay|wait)\s*\(\s*\d/g;
 
 /** Whether a loop or another thread encloses the offset: a poll, or a slow peer the test plays. */
 function harmless(code, at) {

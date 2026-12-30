@@ -1,3 +1,6 @@
+// Catches a window that a Tauri config or Rust code names and that one system does not declare, shows at launch
+// or gives no capability to hide or close.
+// Does not see a label held in a variable or put together, or one that only JavaScript names.
 import { lineAt, rustFiles } from '../source.mjs';
 
 const SYSTEMS = ['linux', 'windows', 'macos'];
@@ -17,8 +20,7 @@ export default {
     for (const system of SYSTEMS) for (const { label = 'main' } of windowsOf(files.get(`src-tauri/tauri.${system}.conf.json`)) ?? []) labels.add(label);
     const matches = (pattern) => rustFiles(files).flatMap(({ text, code }) => [...text.matchAll(pattern)].filter(({ index }) => code[index].trim()));
     const constants = matches(/\bconst\s+(\w+)\s*:\s*&(?:'static\s+)?str\s*=\s*"([\w-]+)"/g);
-    // A label held in a variable is not seen.
-    for (const [, label, constant] of matches(/\b(?:get_webview_window\(|WebviewWindowBuilder(?:::<[^>]*>)?::new\([^,;]*,)\s*(?:"([\w-]+)"|(?:\w+::)*([A-Z]\w*))/g)) {
+    for (const [, label, constant] of matches(/\b(?:get_webview_window\s*\(|WebviewWindowBuilder(?:::<[^>]*>)?::new\s*\([^,;]*,)\s*(?:"([\w-]+)"|(?:\w+::)*([A-Z]\w*))/g)) {
       if (label) labels.add(label);
       for (const [, name, value] of constants) if (name === constant) labels.add(value);
     }

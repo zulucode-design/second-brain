@@ -269,7 +269,8 @@ export const squeeze = (text) => text.replace(/\s+/g, ' ').trim();
 export function statementHits(path, text, code, pattern) {
   const hits = [];
   for (const match of code.matchAll(/[^;{}]+[;{}]?/g)) {
-    if (!pattern.test(match[0])) continue;
+    // Neither a line break nor a space inside a call changes what it is.
+    if (!pattern.test(squeeze(match[0]).replace(/ ?(::|\.) ?| (?=\()/g, '$1'))) continue;
     const start = match.index + match[0].search(/\S/);
     const shown = squeeze(text.slice(start, match.index + match[0].length));
     hits.push({ path, line: lineAt(text, start), at: start, key: shown, text: shown, core: '' });

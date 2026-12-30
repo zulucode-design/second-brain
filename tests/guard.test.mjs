@@ -126,6 +126,29 @@ test('a guard counts as held where the scan cannot tell', () => {
   assert.ok(found('lock-order', { ...STATE, [A]: `use crate::b as other;\nfn open(state: &AppState) {\n    ${slot}\n    other::count(state, each);\n}\n`, [B]: typed }, STATE).length > 0);
 });
 
+// The ordinary ways to write each mistake, and honest code that looks like it.
+const SHAPES = {
+  'assign-awaited': ['scripts/a.mjs', ['failure = failure ?? await stop();', 'failure = failure || (await stop());', 'failure ??=\n  await stop();'], ['failure = other ?? await stop();', 'const next = await stop(); failure ??= next;']],
+  'confined-paths': [A, ['mut path: String', 'paths: Vec<String>', 'path : Option<std::path::PathBuf>', 'paths: Option<Vec<String>>'].map((parameter) => `#[tauri::command]\nfn read(${parameter}) {\n    open();\n}`), ['#[tauri::command]\nfn read(theme: String, folder_id: String) {\n    open();\n}']],
+  'dropped-error': [A, ['_ = fs::write(path, data);', 'let _: Result<(), _> = fs :: rename(a, b);', 'let _ = file.write_all(data);', 'file.sync_all().ok();'], ['let _ = sender.send(1);', 'fs::write(path, data)?;', 'let _ = fs::write(path, data)?;']],
+  'editor-update-flag': ['src/a.ts', ['e.commands.setContent (html);', 'e.commands\n  .setContent(html);', 'e.commands.setContent(html, { errorOnInvalidContent: emitUpdate });', 'e.commands.setContent(html, { emitUpdate: undefined });', 'e.commands.setContent(html, { parseOptions: { emitUpdate: false } });', 'e.commands.setContent(html, undefined);', 'e.setEditable(true);', 'e.setEditable(true, undefined);', 'e.setEditable (true, );'],
+    ['e.commands.setContent(html, { emitUpdate: false });', 'e.commands.setContent (html, { parseOptions, emitUpdate: false });', 'e.commands.setContent(html, { emitUpdate });', 'e.setEditable(on(1, 2), false);']],
+  'fixed-sleep': ['src-tauri/src/a.rs', ['sleep(Duration::from_millis(50));', 'std::thread::sleep (Duration::from_millis(50));', 'tokio :: time :: sleep(Duration::from_millis(50)).await;'].map((line) => `#[cfg(test)]\nmod tests {\n    fn waits() { ${line} }\n}`), ['#[cfg(test)]\nmod tests {\n    fn sleep(ms: u64) { wait(ms); }\n}']],
+  'http-client': [A, ['let c = Client :: new();', 'let c = reqwest::blocking::Client::builder ();', 'let c = reqwest::ClientBuilder::new();', 'let r = reqwest::get (url).await?;'], ['let c = HttpClient::new();', 'let c = local_client_builder()?;']],
+  'raw-write': [A, ['std::fs::write (path, data)?;', 'fs\n    ::copy(a, b)?;', 'let f = File::create(path)?;', 'OpenOptions::new().write(true).truncate(true).open(path)?;'], ['let f = File::create_new(path)?;', 'fs::read(path)?;']],
+  'read-becomes-default': [A, ['let c = fs::read_to_string(path).unwrap_or_else(|_| String::new());', 'let c = serde_json::from_str (&text).ok();'], ['let c = fs::read_to_string(path).unwrap_or_else(|error| report(error));']],
+  'weakened-guard': [A, ['#[allow (clippy::disallowed_methods)]\nfn save() {}', '#[cfg_attr (test, expect(clippy::all))]\nfn save() {}'], ['#[allow(dead_code)]\nfn save() {}']],
+  'walk-errors-dropped': [A, ['let all = read_dir (path)?.flatten();', 'let Ok(all) = fs::read_dir(path) else { return Vec::new(); };', 'let Ok(entry) = entry else { continue };', 'let kind = match entry.file_type() { Ok(kind) => kind, Err(_) => continue };', 'if let Ok(entry) = entry { use_it(entry); }'],
+    ['let Ok(all) = fs::read_dir(path) else { return Err(failed()); };', 'let Ok(entry) = entry else { complete = false; continue; };', 'let Ok(note) = read_entry(path) else { continue };', 'if let Ok(note) = read_entry(path) { use_it(note); }']],
+};
+for (const [rule, [path, bad, good]] of Object.entries(SHAPES)) {
+  test(`${rule} knows the ordinary ways to write its mistake`, () => {
+    const hits = (body) => found(rule, { [path]: `${body}\n` }, {}).length;
+    for (const body of bad) assert.equal(hits(body), 1, body);
+    for (const body of good) assert.equal(hits(body), 0, body);
+  });
+}
+
 test('a comment in AppState hides no lock', () => {
   const state = { 'src-tauri/src/state.rs': STATE['src-tauri/src/state.rs'].replace('    pub semantic', '    /// Not held with `}` around it.\n    // pub old: Mutex<O>,\n    pub semantic') };
   assert.equal(found('lock-order', { ...state, [A]: inverted('open') }, state).length, 1);

@@ -1,4 +1,5 @@
-// It knows reqwest's own names. A client under an alias passes.
+// Catches reqwest's `Client` and `ClientBuilder` made outside tls.rs, and `reqwest::get`.
+// Does not see a client under an alias, or another library.
 import { rustStatements } from '../source.mjs';
 
 export default {
