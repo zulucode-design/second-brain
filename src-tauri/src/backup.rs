@@ -3007,6 +3007,9 @@ mod tests {
     #[test]
     fn a_whole_vault_opens_even_when_cleanup_cannot_finish() {
         use std::os::unix::fs::PermissionsExt;
+        if skipped_as_root() {
+            return;
+        }
         let (root, vault, backups, backup) = restore_fixture("cleanup-blocked");
         let before = tree(&vault);
         kill_restore_at(&vault, &backups, &backup, RestoreStep::Stage, 2);
@@ -3059,6 +3062,22 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// Root writes into a read-only folder anyway, so a test cannot block cleanup there.
+    #[cfg(unix)]
+    fn skipped_as_root() -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let root = fs::metadata("/proc/self").is_ok_and(|me| me.uid() == 0);
+        if root {
+            // Not `eprintln!`, which the test harness swallows for a passing test.
+            let _ = writeln!(
+                std::io::stderr(),
+                "skipped {}: root ignores folder permissions",
+                std::thread::current().name().unwrap_or("a test")
+            );
+        }
+        root
+    }
+
     /// Recover once with the stage undeletable, so cleanup has to wait for a later open.
     #[cfg(unix)]
     fn recover_with_cleanup_blocked(root: &Path, vault: &Path) -> Vec<RecoveredRestore> {
@@ -3079,6 +3098,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn edits_made_after_a_kept_restore_survive_the_delayed_cleanup() {
+        if skipped_as_root() {
+            return;
+        }
         let (root, vault, backups, backup) = restore_fixture("late-cleanup-kept");
         kill_restore_at(&vault, &backups, &backup, RestoreStep::Journal, 3);
         assert_eq!(
@@ -3107,6 +3129,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn edits_made_after_an_undone_restore_survive_the_delayed_cleanup() {
+        if skipped_as_root() {
+            return;
+        }
         let (root, vault, backups, backup) = restore_fixture("late-cleanup-undone");
         kill_restore_at(&vault, &backups, &backup, RestoreStep::Publish, 2);
         assert_eq!(
