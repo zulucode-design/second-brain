@@ -294,9 +294,9 @@ who revokes or rotates it, and any deletion or history rewrite waits for his app
    next brief asks Kiro to sweep all of it. The loop then goes on without waiting for Nicolas, unless
    the diagnosis needs a decision section 1 reserves for him.
 4. Sol merges `origin/main` once. Conflicts go to Claude.
-5. Sol's full verification on that head: `pnpm verify` on Windows, and the machine and package checks the
-   brief names on both machines. The Linux `pnpm verify` runs in step 7, and the pull request body gives
-   its result. Before step 8, Sol matches the tests the change adds against the tests that actually ran.
+5. Sol's full verification on that head, on both machines: `pnpm verify` and the machine and package
+   checks the brief names. The record `pnpm verify` writes here stays valid for a later commit that changes
+   only `docs/` or Markdown. Sol matches the tests the change adds against the tests that actually ran.
    A new Rust test marked `#[ignore]` runs by name through `pnpm test:rust`, which passes its
    arguments on to `cargo test`; otherwise Sol records the acceptance it covers as unverified.
    Failures go to Claude, who routes their fixes as in step 3.
