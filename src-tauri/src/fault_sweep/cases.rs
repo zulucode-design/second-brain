@@ -344,6 +344,42 @@ fn save_image() {
 }
 
 #[test]
+fn delete_notebook() {
+    sweep(
+        "delete_notebook",
+        |_| {},
+        |vault| commands::delete_notebook(vault.state(), vault.at("Projects/Kit")),
+        &[HALF_DONE, LITTER, IN_TRASH],
+    );
+}
+
+const TRASHED_KIT: &str = ".helixnotes/trash/20260101000000000_Kit";
+
+/// Move the kit to the trash, under a name that the operation can be given without looking.
+fn trash_the_kit(vault: &Vault) {
+    commands::delete_notebook(vault.state(), vault.at("Projects/Kit")).unwrap();
+    for entry in std::fs::read_dir(vault.at(".helixnotes/trash")).unwrap() {
+        let path = entry.unwrap().path().to_string_lossy().into_owned();
+        if let Some((_, rest)) = path.split_once("_Kit") {
+            std::fs::rename(&path, vault.at(TRASHED_KIT) + rest).unwrap();
+        }
+    }
+}
+
+#[test]
+fn restore_notebook() {
+    sweep(
+        "restore_notebook",
+        trash_the_kit,
+        |vault| commands::restore_notebook(vault.state(), vault.at(TRASHED_KIT)).map(|_| ()),
+        &[HALF_DONE, LITTER, Known {
+            fault: "error: it said that it worked, but .helixnotes/trash/<id>_Kit.meta is there",
+            why: "no issue yet: the notebook is back, and a record without a notebook is not shown",
+        }],
+    );
+}
+
+#[test]
 fn set_notebook_icon() {
     sweep(
         "set_notebook_icon",

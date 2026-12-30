@@ -1333,17 +1333,21 @@ pub fn delete_notebook(vault_path: &str, notebook_path: &str) -> Result<(), Stri
     let trash_name = format!("{}_{}", timestamp, dirname);
     let dest = trash_dir.join(&trash_name);
 
-    // Save original relative path in a sidecar .meta file for restore
-    let relative = src
-        .strip_prefix(vault_path)
-        .unwrap_or(src)
-        .to_string_lossy()
-        .to_string();
+    // Restore reads where the notebook was from here. The notebook path is a real one, so it is not
+    // below a vault that was opened through a symlink.
+    let vault = canonicalize_path(Path::new(vault_path), "vault path")?;
+    let relative = crate::vault::path::to_portable_string(
+        src.strip_prefix(&vault)
+            .map_err(|error| error.to_string())?,
+    );
     let meta_path = trash_dir.join(format!("{}.meta", trash_name));
-    let _ = fs::write(&meta_path, &relative);
+    crate::durable::create(&meta_path, relative.as_bytes())
+        .map_err(|error| format!("Could not record where the notebook was: {error}"))?;
 
-    fs::rename(src, dest).map_err(|e| e.to_string())?;
-    Ok(())
+    crate::durable::rename_new(src, &dest).map_err(|error| {
+        let _ = fs::remove_file(&meta_path);
+        error.to_string()
+    })
 }
 
 /// Return every Markdown note below a validated notebook path.
@@ -2852,7 +2856,7 @@ pub fn restore_notebook(vault_path: &str, trash_path: &str) -> Result<String, St
     let meta_path = src
         .with_extension("")
         .with_file_name(format!("{}.meta", dirname));
-    let relative = if let Ok(original) = fs::read_to_string(&meta_path) {
+    let relative = if let Some(original) = read_if_present(&meta_path)? {
         original
     } else {
         // Fallback for notebooks trashed before .meta files existed:
@@ -2874,7 +2878,10 @@ pub fn restore_notebook(vault_path: &str, trash_path: &str) -> Result<String, St
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
-    fs::rename(src, &dest).map_err(|e| e.to_string())?;
+    crate::durable::rename_new(src, &dest).map_err(|error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => format!("There is already something at {relative}"),
+        _ => error.to_string(),
+    })?;
     // Clean up .meta file
     let _ = fs::remove_file(&meta_path);
     Ok(dest.to_string_lossy().to_string())
@@ -3829,6 +3836,52 @@ mod tests {
             assert!(path.ends_with(".png"), "{path}");
             assert_eq!(fs::read_to_string(vault.join(path)).unwrap(), text);
         }
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn a_restored_notebook_never_takes_the_place_of_another() {
+        let vault = scaffolded_vault("restore-taken");
+        let vault_str = vault.to_string_lossy().to_string();
+        let kit = vault.join("Projects/Kit");
+        fs::create_dir(&kit).unwrap();
+        super::delete_notebook(&vault_str, &kit.to_string_lossy()).unwrap();
+        let trashed = fs::read_dir(vault.join(".helixnotes/trash"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap();
+        fs::create_dir(&kit).unwrap();
+
+        let error = restore_notebook(&vault_str, &trashed.to_string_lossy()).unwrap_err();
+
+        assert!(error.contains("Projects/Kit"), "{error}");
+        assert!(trashed.is_dir());
+        fs::remove_dir(&kit).unwrap();
+        restore_notebook(&vault_str, &trashed.to_string_lossy()).unwrap();
+        assert!(kit.is_dir());
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_notebook_deleted_in_a_vault_behind_a_symlink_can_be_restored() {
+        let vault = scaffolded_vault("symlinked-restore");
+        let link = vault.with_extension("link");
+        std::os::unix::fs::symlink(&vault, &link).unwrap();
+        let link_str = link.to_str().unwrap();
+        fs::create_dir(vault.join("Projects/Kit")).unwrap();
+        super::delete_notebook(link_str, link.join("Projects/Kit").to_str().unwrap()).unwrap();
+        let trashed = fs::read_dir(vault.join(".helixnotes/trash"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap();
+
+        restore_notebook(link_str, trashed.to_str().unwrap()).unwrap();
+
+        assert!(vault.join("Projects/Kit").is_dir());
+        fs::remove_file(link).unwrap();
         fs::remove_dir_all(vault).unwrap();
     }
 
