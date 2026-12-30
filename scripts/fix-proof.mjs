@@ -215,12 +215,7 @@ function dropImports(checkout, files, missing) {
 // With `narrow` they take the tests that need what is missing out of the checkout, and run the others.
 const runners = {
   node: {
-    select: (changes, prover) => {
-      // What tests share, such as a sample, does not say which test reads it.
-      const shared = changes.some(({ path }) => path.startsWith('tests/') && !isNodeTest(path));
-      const paths = shared ? git(['ls-tree', '--full-tree', '--name-only', '-z', prover, 'tests/']).toString().split('\0') : changes.filter(({ now }) => now !== null).map(({ path }) => path);
-      return paths.filter(isNodeTest);
-    },
+    select: (changes) => changes.filter(({ path, now }) => isNodeTest(path) && now !== null).map(({ path }) => path),
     async run(checkout, files, env, narrow) {
       let result = await runFiles(checkout, files, env);
       let hidden;
@@ -265,6 +260,19 @@ const runners = {
     },
   },
 };
+
+/**
+ * What tests share, such as a sample, does not say which test reads it, so then they all run. That takes long,
+ * so the tests the commit changed come first.
+ */
+const kinds = [
+  runners.node,
+  {
+    ...runners.node,
+    select: (changes, prover) => (changes.some(({ path }) => path.startsWith('tests/') && !isNodeTest(path)) ? git(['ls-tree', '--full-tree', '--name-only', '-z', prover, 'tests/']).toString().split('\0').filter(isNodeTest) : []),
+  },
+  runners.rust,
+];
 
 const firstError = (output) => firstLine(output.match(/^error(?:\[E\d+\])?: .*$/m)?.[0] ?? output);
 
@@ -331,7 +339,7 @@ async function prove(checkout, sha, prover, env) {
   const changes = readChanges(prover);
   const fix = readChanges(sha);
   const misses = [];
-  for (const [language, { select, run: runTests }] of Object.entries(runners)) {
+  for (const { select, run: runTests } of kinds) {
     const tests = select(changes, prover);
     if (!tests.length) continue;
     checkout.fill(prover);
@@ -357,7 +365,7 @@ async function prove(checkout, sha, prover, env) {
       const obstacle = takeOut(checkout, shippedChanges(checkout.folder, fix, keepNew), prover);
       if (obstacle) return no('covered', `the fix cannot be taken out, because ${obstacle}`);
       const result = judge(await runTests(checkout, tests, env, narrow), passed, keepNew);
-      if (result.proven) return { ...result, language };
+      if (result.proven) return result;
       // What still stands in the way with the new items in place says more than their absence.
       miss = keepNew || !miss ? result : miss;
       if (!['compile', 'import'].includes(result.kind)) break;
