@@ -2,7 +2,7 @@
 // It follows named callees, helpers that return a guard and mutexes passed by reference. It works out
 // how long a guard lives from Rust's rules for `let`, temporaries, `match` and `if let`.
 
-import { callFinder, closing, rustFiles, rustFunctions } from './source.mjs';
+import { callFinder, closing, maskRust, rustFiles, rustFunctions } from './source.mjs';
 
 export const STATE = 'src-tauri/src/state.rs';
 const LOCK_CALLS = 'lock|try_lock|blocking_lock|read|write|try_read|try_write';
@@ -14,7 +14,8 @@ const ENDS_GUARD = /=>|[()[\]{};,]|\bdrop\s*\(\s*(\w+)\s*\)|(?<![.\w])(\w+)(?=\s
 const GUARD_TYPE = /\b\w*Guard\b|\b\w*Lease\b/;
 
 /** The names of AppState's locks. */
-export function stateLocks(source = '') {
+export function stateLocks(text = '') {
+  const source = maskRust(text);
   const start = source.search(/\bstruct AppState\s*\{/);
   if (start < 0) return [];
   const body = source.slice(start, closing(source, source.indexOf('{', start)));

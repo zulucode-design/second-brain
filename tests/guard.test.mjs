@@ -91,6 +91,11 @@ test('a lock pair is known by its function, so other edits and moves leave it ol
   assert.deepEqual(locks({ [A]: inverted('open').replace('}\n', '    drop(config);\n    let again = state.config.lock();\n}\n') }, { [A]: inverted('open') }), [`${A}:5`], 'a second time in one function');
 });
 
+test('a comment in AppState hides no lock', () => {
+  const state = { 'src-tauri/src/state.rs': STATE['src-tauri/src/state.rs'].replace('    pub semantic', '    /// Not held with `}` around it.\n    // pub old: Mutex<O>,\n    pub semantic') };
+  assert.equal(found('lock-order', { ...state, [A]: inverted('open') }, state).length, 1);
+});
+
 test('a command is known by its file too', () => {
   const command = (name) => `#[tauri::command]\nfn ${name}(path: String) {\n    open(path)\n}\n`;
   assert.deepEqual(found('confined-paths', { [B]: command('read') }, { [A]: command('read') }), []);
@@ -268,7 +273,7 @@ test('--form prints one form whole', () => {
 const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
 function makeRepository(t) {
   const root = mkdtempSync(join(tmpdir(), 'second-brain-guard-test-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   const run = (command, args, options = {}) => spawnSync(command, args, { cwd: root, encoding: 'utf8', env: environment, ...options });
   const git = (...args) => {
     const result = run('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args]);
