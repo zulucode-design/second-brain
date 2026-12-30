@@ -6,9 +6,10 @@ export default {
   say: 'Use loadContent() from src/lib/utils/editor-updates.ts, or say whether it counts as an edit: `setContent(html, { emitUpdate: false })`, `setEditable(value, false)`. The default reports an edit nobody made.',
   scan: (files) => [...files].filter(([path]) => path.startsWith('src/') && isScript(path)).flatMap(([path, text]) => {
     const code = mask(path, text);
-    return [...code.matchAll(/\.(setContent|setEditable)\(/g)].flatMap((match) => {
+    return [...code.matchAll(/\.(setContent|setEditable)(?:\?\.)?\(/g)].flatMap((match) => {
       const end = closing(code, match.index + match[0].length - 1);
-      if (splitArguments(code.slice(match.index + match[0].length, end - 1)).filter((part) => part.trim()).length > 1) return [];
+      const said = splitArguments(code.slice(match.index + match[0].length, end - 1)).slice(1).join();
+      if (match[1] === 'setContent' ? /\bemitUpdate\b/.test(said) : said.trim()) return [];
       const shown = squeeze(text.slice(match.index + 1, end));
       return [{ path, line: lineAt(text, match.index), at: match.index, key: shown, core: match[1], text: shown }];
     });

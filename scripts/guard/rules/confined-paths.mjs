@@ -1,8 +1,8 @@
 import { callFinder, lineAt, rustFunctions } from '../source.mjs';
 
 // Two lists of names that must stay lists: most text parameters of commands hold no path, and what a
-// helper proves cannot be read from its code. A path under another name, or a helper that only sounds
-// strict, is for review.
+// helper proves cannot be read from its code. A path under another name or inside a struct, or a helper
+// that only sounds strict, is for review.
 const CONFINES = /^(?:ensure_\w*(?:path|dir|entry|destination|note|notebook|content|vault)\w*|safe_relative_path|validate\w*_path\w*|validated_\w+|vault_note_path|safe_child_name)$/;
 const PATH_PARAMETER = /^(?!\w+_ids?\b)(\w*(?:path|dir|folder|file|parent|relative|notebook|source|destination)\w*)\s*:\s*(?:Option<|Vec<)?\s*(?:String|PathBuf)\b/;
 

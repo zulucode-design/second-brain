@@ -1,6 +1,7 @@
 import { closing, lineAt, mask, rustFiles, squeeze } from '../source.mjs';
 
-// It knows these ways to wait. A test that waits through a helper of another name passes.
+// It knows these ways to wait. A test that waits through a helper of another name passes, and so does a
+// wait whose length stands in a name, or one in any loop: honest tests of slow peers and kills do both.
 const RUST = /\b(?:thread|time)::sleep\(/g;
 const SCRIPT = /\bsetTimeout\(\s*\w+\s*,|\bsetTimeout\(\s*\(\)\s*=>\s*\w+\(\)\s*,|\b(?:sleep|delay)\(\s*[\d_]/g;
 
