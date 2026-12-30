@@ -1121,10 +1121,17 @@ fn create_ownership_marker(root: &Path, name: &str, token: &str) -> Result<(), S
         .create_new(true)
         .open(&path)
         .map_err(|error| format!("Could not reserve directory ownership marker: {error}"))?;
-    marker
+    if let Err(error) = marker
         .write_all(token.as_bytes())
         .and_then(|_| marker.sync_all())
-        .map_err(|error| format!("Could not persist directory ownership marker: {error}"))?;
+    {
+        // Cut short, it no longer names its move, so nothing else would take it for the app's.
+        drop(marker);
+        let _ = fs::remove_file(&path);
+        return Err(format!(
+            "Could not persist directory ownership marker: {error}"
+        ));
+    }
     sync_directory(root)
         .map_err(|error| format!("Could not sync directory ownership marker: {error}"))
 }

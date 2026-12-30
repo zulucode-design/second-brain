@@ -247,10 +247,6 @@ fn move_notebook() {
                 "no issue yet: the marker outlives the record that names it by one step",
             ),
             vec![Known {
-                fault: "error: after the next start it said that it failed, but Projects/Kit/.helixnotes-directory-move-<id> is there".into(),
-                why: "to be fixed: a marker that was cut short is taken for somebody else's",
-            }],
-            vec![Known {
                 fault: "error: after the next start it said that it worked, but Areas/Kit/.helixnotes-directory-move-<id> is there".into(),
                 why: "no issue yet: the marker of a finished move that cannot be removed is logged \
                       and then forgotten",
