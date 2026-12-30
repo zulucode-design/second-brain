@@ -87,22 +87,42 @@ test('the script mask agrees with Svelte on every component here', () => {
 });
 
 test('the script mask agrees with TypeScript on made-up text, wherever that is valid', () => {
-  const pieces = ['if (a) ', 'while (a) ', 'for (;;) ', 'else ', 'do ', 'return ', 'a.if(b) ', '(a) ', '[a] ', '{ ', '} ', '{} ', '({}) ', '= {} ', 'a ', '1 ', '1. ', 'a++ ', '-- ', 'a! ', '!', 'x = ', '; ', ', ', '(', ')', '=> ', 'typeof ', '? ', ': ',
+  const pieces = ['function () {} ', 'class {} ', 'const b = function () {} ', '= class A {} ', 'of ', 'break', 'continue', 'as B ', 'as C<D> ', 'let c: D[]', 'type E = F', 'async ', 'this ', '\n/x/g.test(a)', '\n/ 3 / ', 'if (a) ', 'while (a) ', 'for (;;) ', 'else ', 'do ', 'return ', 'a.if(b) ', '(a) ', '[a] ', '{ ', '} ', '{} ', '({}) ', '= {} ', 'a ', '1 ', '1. ', 'a++ ', '-- ', 'a! ', '!', 'x = ', '; ', ', ', '(', ')', '=> ', 'typeof ', '? ', ': ',
     '/ 2 ', "/'/ ", '/[/"]/g ', '/`/.test(b) ', '/a\\/(/ ', '// \'\n', '/* ` */ ', "'/' ", '"it\'s" ', '`/` ', '`${', '}` ', '`a${/}/}` ', "'\\'' ", '\n', '() => {} ', 'function f() {} ', 'const a = ', 'a.return ', 'await ', 'case 1: '];
   let seed = 7;
   const next = (size) => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor((seed / 2147483648) * size); };
   let valid = 0;
+  let refused = 0;
   for (let round = 0; round < 40000; round += 1) {
     const text = Array.from({ length: 2 + next(6) }, () => pieces[next(pieces.length)]).join('');
     const wanted = parsed(text);
     if (wanted === null) continue;
     valid += 1;
-    agree(JSON.stringify(text), text, same(maskScript('a.ts', text)), wanted);
+    let mask;
+    try {
+      mask = maskScript('a.ts', text);
+    } catch (error) {
+      // To refuse is allowed only where a slash follows what does not settle its meaning.
+      assert.match(error.message, /cannot tell a regex from a division/, JSON.stringify(text));
+      assert.match(text, /(?:[}>!]|\+\+|--|\n|\b(?:of|break|continue|yield|await)\b)[^]*\//, JSON.stringify(text));
+      refused += 1;
+      continue;
+    }
+    agree(JSON.stringify(text), text, same(mask), wanted);
   }
-  assert.ok(valid > 2000, `${valid} valid texts`);
+  assert.ok(valid - refused > 1500, `${valid} valid texts, ${refused} refused`);
 });
 
 test('a script the mask cannot read is an error, not a guess', () => {
+  for (const before of ['const n = function () {}', 'const n = class {}', '{}', 'n++', 'n--', 'const n = m as A<B>', 'n!', 'let n: A\n', 'break\n', 'n = of']) {
+    assert.throws(() => maskScript('src/a.ts', `${before} / 2; b(); const c = /x/;`), /src\/a\.ts:\d+ cannot be read: cannot tell a regex from a division here; put brackets round it/, before);
+  }
+  // No second slash on the line, so only a division fits.
+  assert.equal(maskScript('src/a.ts', 'n++ / 2;\nb();'), 'n++ / 2;\nb();');
+  const division = 'class A { #in = 6; half() { return this.#in / 2 / this.delete / 3; } }';
+  assert.equal(maskScript('src/a.ts', division), division);
+  // JavaScript ends a line at these too, and with it a comment.
+  for (const mark of ['\r', '\u2028', '\u2029']) assert.throws(() => maskScript('src/a.ts', `// a${mark}b();`), /src\/a\.ts:1 cannot be read: a line end other than a line feed/);
   for (const text of ["a = 'x\nb();", 'a = "x', 'a = `x', 'a = `${b`;', 'f(', 'f(]', 'a }', '{', '/* x', 'a = /x\nb();', 'if (a) /x']) {
     assert.throws(() => maskScript('src/a.ts', text), /src\/a\.ts:\d+ cannot be read/, text);
   }

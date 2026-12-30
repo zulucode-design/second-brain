@@ -62,10 +62,14 @@ export function maskRust(path, text) {
   return read.done();
 }
 
-// After one of these words comes a value, so a slash starts a regular expression and a brace an object.
-const BEFORE_VALUE = new Set(['return', 'typeof', 'case', 'in', 'of', 'delete', 'void', 'throw', 'new', 'await', 'yield', 'instanceof', 'default']);
-const BEFORE_STATEMENT = new Set(['else', 'do']);
+// What a slash means is taken only from the one token before it, and only where that token settles it.
+// After these a value is due, so a slash starts a regular expression.
+const BEFORE_VALUE = new Set(['return', 'typeof', 'case', 'in', 'delete', 'void', 'throw', 'new', 'instanceof', 'default', 'else', 'do']);
+const OPERATOR = /[=([{,;:!&|?+\-*%~^</]/;
 const HAS_CONDITION = new Set(['if', 'while', 'for', 'with']);
+// After any other word it divides, but these can also be a name, stand before a type or end a statement.
+const UNSETTLED = new Set(['await', 'yield', 'of', 'break', 'continue', 'debugger', 'as', 'satisfies', 'is', 'keyof', 'infer', 'asserts', 'readonly', 'unique',
+  'catch', 'class', 'const', 'enum', 'export', 'extends', 'finally', 'for', 'function', 'if', 'import', 'switch', 'try', 'var', 'while', 'with']);
 const REGEX = /\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\[\n])+\//y;
 const QUOTED = /'(?:\\[^]|[^'\\\n])*'|"(?:\\[^]|[^"\\\n])*"/y;
 const NUMBER = /\d[\w.]*/y;
@@ -78,6 +82,8 @@ const MARKUP = /<!--[^]*?(?:-->|$(?![^]))|<style\b[^]*?(?:<\/style>|$(?![^]))|<s
 export function maskScript(path, text) {
   const read = reader(path, text);
   const { keep, hide, match, fail } = read;
+  const odd = text.search(/[\r\u2028\u2029]/);
+  if (odd >= 0) fail('a line end other than a line feed; write it as an escape', odd);
 
   const template = () => {
     const start = read.at;
@@ -103,19 +109,27 @@ export function maskScript(path, text) {
     const start = read.at;
     const open = [];
     let word = '';
-    // Whether a value has just ended, so that a slash divides it, and the mark before a brace.
+    // Whether the last token ended a value: true, false, or undefined where that token does not tell.
     let value = false;
     let mark = '';
+    let line = false;
     while (read.at < text.length) {
       const { at } = read;
       const char = text[at];
       let found;
-      if (/\s/.test(char)) { keep(at + 1); continue; }
-      if ((found = match(/\/\/[^\n]*|\/\*[^]*?\*\//y))) { hide(at + found.length); continue; }
+      if (/\s/.test(char)) { line ||= char === '\n'; keep(at + 1); continue; }
+      if ((found = match(/\/\/[^\n]*|\/\*[^]*?\*\//y))) { line ||= found.includes('\n'); hide(at + found.length); continue; }
       if (text.startsWith('/*', at)) fail('a comment does not end');
       if (end && !open.length && text.startsWith(end, at)) return;
       if (end === '</script' && text.startsWith(end, at)) break;
-      const member = mark === '.' && !value;
+      const member = mark === '.' || mark === '#';
+      // A type or a statement without a semicolon may end with its line, and then the slash starts anew.
+      if (line && value) value = undefined;
+      line = false;
+      if (char === '/' && value === undefined) {
+        if (match(REGEX)) fail('cannot tell a regex from a division here; put brackets round it');
+        value = true;
+      }
       const last = word;
       word = '';
       if (char === "'" || char === '"' || (char === '/' && !value)) {
@@ -133,27 +147,23 @@ export function maskScript(path, text) {
       } else if ((found = match(WORD))) {
         keep(at + found.length);
         word = member ? '' : found;
-        value = !BEFORE_VALUE.has(word) && !BEFORE_STATEMENT.has(word);
+        value = BEFORE_VALUE.has(word) ? false : UNSETTLED.has(word) ? undefined : true;
         // `for await (` has a condition as `for (` has.
         if (last === 'for' && word === 'await') word = 'for';
       } else {
-        if (char === '(' || char === '[') open.push({ at, char, value: !HAS_CONDITION.has(last) });
-        else if (char === '{') {
-          // An object stands where a value is due. Any other brace opens a block.
-          const object = !value && (BEFORE_VALUE.has(last) || (mark === ':' ? open.at(-1)?.object : /^[(,=[!&|?+\-*%~^<]$/.test(mark)));
-          open.push({ at, char, object, value: object });
-        }
+        if ('([{'.includes(char)) open.push({ at, char, condition: HAS_CONDITION.has(last) });
         if (PAIRS[char]) {
           const opened = open.pop();
           if (opened?.char !== PAIRS[char]) fail(`${char} closes nothing`);
-          value = Boolean(opened.value);
-        } else if ((found = match(/\+\+|--|=>/y))) {
-          // After a value `++` belongs to it, and before one it changes nothing.
-          if (found === '=>') value = false;
+          // A brace may end a block or a value.
+          value = char === '}' ? undefined : !opened.condition;
+        } else if ((found = match(/\+\+|--|=>|\.\.\./y))) {
+          value = /[+-]/.test(found) ? undefined : false;
           mark = found;
-          keep(at + 2);
+          keep(at + found.length);
           continue;
-        } else if (!(char === '!' && value && text[at + 1] !== '=')) value = false;
+        } else if (char === '!' && value !== false && text[at + 1] !== '=') value = undefined;
+        else value = OPERATOR.test(char) ? false : undefined;
         keep(at + 1);
       }
       mark = char;
