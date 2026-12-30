@@ -19,10 +19,6 @@ const ORIGIN_MARKER: &str = "origin";
 /// the user does to the note afterwards. A rollback moves it back first.
 pub(crate) const STAGED_REPLACEMENT: &str = "replacement.md";
 
-/// The finished copy `relocate_file` stages before giving it its name. Not a Markdown name, so the
-/// claimed source beside it can never have it.
-const STAGED_COPY: &str = "copy";
-
 /// Subdirectory holding the note `rewrite_file` claimed from the vault.
 ///
 /// Its own filename is the one thing in a rewrite transaction we do not control — a note
@@ -258,7 +254,10 @@ pub fn relocate_directory(
     if let Err(error) = fs::rename(&source, &destination) {
         let _ = cleanup_directory_manifest(&transaction_dir);
         let _ = remove_ownership_marker(&source, &ownership_marker, &ownership_token);
-        return Err(format!("Could not move notebook directory: {error}"));
+        return Err(format!(
+            "Could not move notebook directory: {}",
+            crate::durable::explain_rename(&error)
+        ));
     }
     let transaction = DirectoryRelocation {
         vault,
@@ -584,7 +583,20 @@ where
             error,
         );
     }
-    if let Err(error) = fs::rename(&source, &recovery_source) {
+    let claimed = fs::rename(&source, &recovery_source);
+    if is_elsewhere(&claimed) {
+        // Neither the claim nor the publication can be one step, so the note is replaced where it
+        // is, as when it is saved.
+        let _ = fs::remove_dir_all(&transaction_dir);
+        ensure_unchanged(&source, &source_identity, &source_hash).map_err(|error| {
+            format!("The note changed during rewrite, or could not be checked: it {error}")
+        })?;
+        // Windows replaces no file that is open.
+        drop((source_file, source_identity));
+        return crate::durable::replace(&source, &output, crate::durable::Mode::Shared)
+            .map_err(|error| format!("Could not install rewritten note: {error}"));
+    }
+    if let Err(error) = claimed {
         return cleanup_before_claim_error(
             &replacement,
             &replacement_identity,
@@ -700,17 +712,13 @@ where
     // Written in full before it gets its name: a note under its own name is never half written,
     // whatever stops the app.
     let transaction_dir = create_staging_dir(&vault)?;
-    let staged = transaction_dir.join(STAGED_COPY);
-    let staged_identity = crate::durable::create_private(&staged).and_then(|mut file| {
-        file.write_all(&output)?;
-        file.set_permissions(source_metadata.permissions())?;
-        file.sync_all()?;
-        Handle::from_file(file)
-    });
-    let published = staged_identity
+    let published = write_beside(&destination_dir, &output, source_metadata.permissions())
         .map_err(|error| format!("Could not publish relocated note: {error}"))
-        .and_then(|identity| {
-            let destination = move_to_free_name(&staged, &destination_dir, preferred_name)?;
+        .and_then(|(staged, identity)| {
+            let destination = move_to_free_name(&staged, &destination_dir, preferred_name)
+                .inspect_err(|_| {
+                    let _ = fs::remove_file(&staged);
+                })?;
             Ok((destination, identity))
         });
     let (destination, destination_identity) = match published {
@@ -738,12 +746,18 @@ where
         );
     }
 
-    let recovery_source = transaction_dir.join(
+    let mut recovery_source = transaction_dir.join(
         source
             .file_name()
             .unwrap_or_else(|| OsStr::new("recovery.md")),
     );
-    if let Err(error) = fs::rename(&source, &recovery_source) {
+    let mut claimed = fs::rename(&source, &recovery_source);
+    if is_elsewhere(&claimed) {
+        // The note is safe at its new place, so nothing has to find this one after a crash.
+        recovery_source = source.with_file_name(crate::durable::temporary_name());
+        claimed = fs::rename(&source, &recovery_source);
+    }
+    if let Err(error) = claimed {
         return cleanup_before_claim_error(
             &destination,
             &destination_identity,
@@ -868,8 +882,37 @@ pub(crate) fn is_manifest_transaction(transaction_dir: &Path) -> bool {
     transaction_dir.join(DIRECTORY_MANIFEST).is_file()
 }
 
+/// Whether a rename failed because the two folders are on different filesystems: a mounted one or
+/// another drive can be anywhere in a vault, and also hold only the app's own folder.
+fn is_elsewhere(renamed: &io::Result<()>) -> bool {
+    matches!(renamed, Err(error) if error.kind() == io::ErrorKind::CrossesDevices)
+}
+
+/// Write a whole file under a temporary name into the folder where it is to get its own, because
+/// no other folder is sure to be on the same filesystem.
+fn write_beside(
+    destination_dir: &Path,
+    bytes: &[u8],
+    permissions: fs::Permissions,
+) -> io::Result<(PathBuf, Handle)> {
+    let path = destination_dir.join(crate::durable::temporary_name());
+    let written = crate::durable::create_private(&path).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.set_permissions(permissions)?;
+        file.sync_all()?;
+        Handle::from_file(file)
+    });
+    match written {
+        Ok(identity) => Ok((path, identity)),
+        Err(error) => {
+            let _ = fs::remove_file(&path);
+            Err(error)
+        }
+    }
+}
+
 /// Move a whole file into a directory under its preferred name, or the first numbered one that is
-/// free.
+/// free. From another filesystem it is copied, and only removed there once the copy has its name.
 pub(crate) fn move_to_free_name(
     source: &Path,
     destination_dir: &Path,
@@ -894,6 +937,25 @@ pub(crate) fn move_to_free_name(
         match crate::durable::publish_new(source, &destination) {
             Ok(()) => return Ok(destination),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error)
+                if error.kind() == io::ErrorKind::CrossesDevices
+                    && source.parent() != Some(destination_dir) =>
+            {
+                let copy = fs::metadata(source)
+                    .and_then(|metadata| {
+                        write_beside(destination_dir, &fs::read(source)?, metadata.permissions())
+                    })
+                    .map_err(|error| format!("Could not copy a note to its folder: {error}"))?
+                    .0;
+                let destination = move_to_free_name(&copy, destination_dir, preferred_name)
+                    .inspect_err(|_| {
+                        let _ = fs::remove_file(&copy);
+                    })?;
+                sync_directory(destination_dir)
+                    .map_err(|error| format!("Could not sync relocation destination: {error}"))?;
+                remove_redundant_file(source)?;
+                return Ok(destination);
+            }
             Err(error) => return Err(format!("Could not reserve relocation destination: {error}")),
         }
     }
@@ -903,7 +965,8 @@ pub(crate) fn move_to_free_name(
 /// Staging area for note bytes on their way into the vault. Stays *inside* the vault
 /// because publishing a rewritten note is `fs::rename(staged, note)`, which requires both
 /// paths on one filesystem; a machine-local staging area would fail with `EXDEV` for any
-/// vault on a separate partition or mount.
+/// vault on a separate partition or mount. A folder inside the vault can be one as well, and a
+/// note there is claimed or replaced without this area.
 ///
 /// Leaving these bytes in a synced folder is safe because nothing replays them: recovery
 /// acts only on a `directory-move.json` manifest, and those are machine-local. Whatever a

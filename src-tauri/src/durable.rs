@@ -102,6 +102,16 @@ pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
+/// Why a folder could not be renamed, in words. Unlike a file it is never copied instead.
+pub fn explain_rename(error: &std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::CrossesDevices => {
+            "a notebook cannot be moved to another drive or mounted folder".to_string()
+        }
+        _ => error.to_string(),
+    }
+}
+
 /// A name for a file that is not finished yet. Sync ignores hidden `.tmp` files. Not made from the
 /// name of the finished file, which may be as long as the filesystem allows, or not be UTF-8.
 pub fn temporary_name() -> String {

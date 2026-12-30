@@ -19,6 +19,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 const EIO: c_int = 5;
+const EXDEV: c_int = 18;
 const ENOSPC: c_int = 28;
 const AT_FDCWD: c_int = -100;
 
@@ -54,6 +55,7 @@ struct Watch {
 
 thread_local! {
     static WITHOUT: Cell<&'static [&'static str]> = const { Cell::new(&[]) };
+    static APART: Cell<Option<&'static str>> = const { Cell::new(None) };
     static WATCHING: Cell<bool> = const { Cell::new(false) };
     static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
 }
@@ -101,6 +103,21 @@ pub fn without<T>(steps: &'static [&'static str], operation: impl FnOnce() -> T)
     let result = operation();
     WITHOUT.set(&[]);
     result
+}
+
+/// Run `operation` as if this folder, named from the watched root it is in, were on a filesystem of
+/// its own: nothing can be renamed or linked from it to the rest, or into it.
+pub fn apart<T>(folder: &'static str, operation: impl FnOnce() -> T) -> T {
+    /// For the next test on this thread, when `operation` panics too.
+    struct End;
+    impl Drop for End {
+        fn drop(&mut self) {
+            APART.set(None);
+        }
+    }
+    let _end = End;
+    APART.set(Some(folder));
+    operation()
 }
 
 /// The permissions of a file, or none for a symlink that leads nowhere.
@@ -162,6 +179,8 @@ enum Turn {
     /// Call libc. `true` when the call is a step, which [`done`] must follow.
     Go(bool),
     Fail,
+    /// Fail because the two paths are on different filesystems.
+    Apart,
     /// Write half of the bytes, then fail.
     Half,
 }
@@ -190,12 +209,23 @@ fn turn(what: &str, paths: &[Option<PathBuf>]) -> Turn {
         if WITHOUT.get().contains(&what) {
             return Turn::Fail;
         }
+        let is_apart = |path: &PathBuf| {
+            APART.get().is_some_and(|folder| {
+                let mut roots = watch.roots.iter();
+                roots.any(|root| path.starts_with(root.join(folder)))
+            })
+        };
+        let apart = ["rename", "publish", "link"].contains(&what)
+            && named
+                .windows(2)
+                .any(|two| is_apart(two[0]) != is_apart(two[1]));
         let half = what == "write";
         match watch.fault {
             Fault::Error(at) if at == watch.steps.len() && half => Turn::Half,
             Fault::Error(at) if at == watch.steps.len() => Turn::Fail,
             Fault::Kill(at) if at == watch.steps.len() && half => Turn::Half,
             Fault::Kill(at) if at <= watch.steps.len() => Turn::Fail,
+            _ if apart => Turn::Apart,
             _ => Turn::Go(true),
         }
     });
@@ -296,6 +326,10 @@ macro_rules! hook {
             }
             match turn($what, &[$($path),*]) {
                 Turn::Go(step) => go(step),
+                Turn::Apart => {
+                    set_errno(EXDEV);
+                    $fail
+                }
                 Turn::Fail | Turn::Half => {
                     set_errno(EIO);
                     $fail
@@ -354,7 +388,7 @@ unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: usize) -> is
             set_errno(ENOSPC);
             -1
         }
-        Turn::Fail => {
+        Turn::Fail | Turn::Apart => {
             set_errno(EIO);
             -1
         }
@@ -379,7 +413,7 @@ unsafe extern "C" fn fsync(fd: c_int) -> c_int {
             done(true);
             0
         }
-        Turn::Fail | Turn::Half => {
+        Turn::Fail | Turn::Half | Turn::Apart => {
             set_errno(EIO);
             -1
         }
@@ -504,6 +538,31 @@ mod tests {
         run.result.unwrap();
         assert_eq!(run.steps, [""; 0]);
         assert_eq!(run.unseen.len(), 1, "{:?}", run.unseen);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_folder_apart_takes_and_gives_no_file_by_name() {
+        let folder = scratch();
+        let run = watch(std::slice::from_ref(&folder), Fault::None, false, || {
+            apart("full", || {
+                let (one, two, three) = (folder.join("one"), folder.join("two"), "full/three");
+                let crossing = [
+                    fs::rename(&one, folder.join("full/one")),
+                    fs::rename(folder.join(three), folder.join("three")),
+                    fs::hard_link(&one, folder.join("full/one")),
+                    crate::durable::publish_new(&one, &folder.join("full/one")),
+                ];
+                for result in crossing {
+                    let kind = result.unwrap_err().kind();
+                    assert_eq!(kind, std::io::ErrorKind::CrossesDevices);
+                }
+                fs::rename(folder.join(three), folder.join("full/four")).unwrap();
+                fs::rename(&one, &two).unwrap();
+            });
+        });
+        assert!(!run.steps.is_empty());
+        fs::rename(folder.join("two"), folder.join("full/two")).unwrap();
         fs::remove_dir_all(folder).unwrap();
     }
 

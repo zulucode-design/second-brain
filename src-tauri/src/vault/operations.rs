@@ -1360,8 +1360,10 @@ pub fn delete_notebook(vault_path: &str, notebook_path: &str) -> Result<(), Stri
     let meta_path = trash_dir.join(format!("{}.meta", trash_name));
     let _ = fs::write(&meta_path, &relative);
 
-    fs::rename(src, dest).map_err(|e| e.to_string())?;
-    Ok(())
+    fs::rename(src, dest).map_err(|error| {
+        let _ = fs::remove_file(&meta_path);
+        crate::durable::explain_rename(&error)
+    })
 }
 
 /// Return every Markdown note below a validated notebook path.
@@ -2871,7 +2873,7 @@ pub fn restore_notebook(vault_path: &str, trash_path: &str) -> Result<String, St
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
-    fs::rename(src, &dest).map_err(|e| e.to_string())?;
+    fs::rename(src, &dest).map_err(|error| crate::durable::explain_rename(&error))?;
     // Clean up .meta file
     let _ = fs::remove_file(&meta_path);
     Ok(dest.to_string_lossy().to_string())

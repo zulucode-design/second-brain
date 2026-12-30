@@ -677,6 +677,45 @@ fn check_meanwhile(vault: &Vault, meanwhile: Meanwhile, expected: &Expected) -> 
 /// that it failed.
 type Settled = BTreeMap<(bool, bool, Tree), Vec<String>>;
 
+/// Run an `operation` that cannot be done, once as it is and then with each of its steps failing or
+/// being the last. It has to say `why`, and to leave the vault as it was. An app that dies may
+/// leave files behind, but every note as it was. Returns what is different after a step failed and
+/// the next start, for a caller that knows the reason.
+pub fn refused(
+    name: &str,
+    prepare: impl Fn(&Vault),
+    operation: impl Fn(&Vault) -> Result<(), String>,
+    why: &str,
+) -> BTreeSet<String> {
+    let app = Rc::new(tauri::test::mock_app());
+    app.manage(AppState::new(AppConfig::default()));
+    let run = |fault| {
+        let vault = Vault::new(name, &app);
+        prepare(&vault);
+        let before = vault.tree();
+        let run = watch(&vault.roots(), fault, false, || operation(&vault));
+        let said = run.result.expect_err("it cannot be done");
+        (vault, before, run.steps, said)
+    };
+    let (vault, before, steps, said) = run(Fault::None);
+    assert!(said.contains(why), "{said}");
+    assert_eq!(difference(&vault.tree(), &before), "");
+    let mut left = BTreeSet::new();
+    for (step, at) in steps.iter().zip(1..) {
+        for fault in [Fault::Error(at), Fault::Kill(at)] {
+            let (vault, before, _, said) = run(fault);
+            assert_eq!(vault.start(), [""; 0], "{at} {step}: {said}");
+            let now = vault.tree();
+            assert_eq!(visible(&now), visible(&before), "{at} {step}: {said}");
+            if matches!(fault, Fault::Error(_)) {
+                left.insert(difference(&now, &before));
+            }
+        }
+    }
+    left.remove("");
+    left
+}
+
 /// Sweep `operation`, after `prepare` has set the vault up for it, and hold what it finds against
 /// `known`. Each note has to keep its permissions and its whole old text, or have a whole one of
 /// `new_texts`, and nothing in `known` can excuse it. Set `SWEEP_PRINT` to see every case.
