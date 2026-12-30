@@ -41,6 +41,8 @@ const NOTE_MOVE: &str = "note-move-";
 /// Only on this machine, as the manifests are. On another one the old file may be about to go.
 #[derive(Serialize, Deserialize)]
 struct NoteMove {
+    /// The folder of the vault that it is about.
+    vault: OsString,
     source: OsString,
     destination: OsString,
     /// The hidden name that the finished copy has until it is published.
@@ -60,6 +62,9 @@ pub struct DirectoryRewrite {
 
 #[derive(Serialize, Deserialize)]
 struct DirectoryMoveManifest {
+    /// The folder of the vault that it is about, which earlier versions did not write.
+    #[serde(default)]
+    vault: Option<OsString>,
     source: PathBuf,
     destination: PathBuf,
     ownership_marker: String,
@@ -254,6 +259,7 @@ pub fn relocate_directory(
         return Err(error);
     }
     let manifest = DirectoryMoveManifest {
+        vault: Some(vault.as_os_str().into()),
         source: source
             .strip_prefix(&vault)
             .map_err(|error| error.to_string())?
@@ -433,6 +439,10 @@ fn recover_notebook_move(
             ));
         }
     }
+    let remove_record = |manifest: &DirectoryMoveManifest| match &manifest.vault {
+        Some(recorded) if is_of_another_copy(vault, recorded)? => Ok(()),
+        _ => cleanup_directory_manifest(transaction_dir),
+    };
     let mut affected_paths = vec![manifest_path.to_string_lossy().to_string()];
     let result = (|| {
         let bytes = fs::read(&manifest_path)
@@ -476,7 +486,7 @@ fn recover_notebook_move(
             (false, true) => (destination, true),
             // The move was finished or taken back, or the user has renamed or deleted the
             // notebook since. A folder that has its name now is another one.
-            (false, false) => return cleanup_directory_manifest(transaction_dir),
+            (false, false) => return remove_record(&manifest),
             (true, true) => {
                 return Err(
                     "source and destination state is ambiguous; both were preserved".to_string(),
@@ -523,7 +533,7 @@ fn recover_notebook_move(
             })?;
         }
         // In the order of `forget_record`.
-        cleanup_directory_manifest(transaction_dir)?;
+        remove_record(&manifest)?;
         if let Err(error) =
             remove_ownership_marker(&root, &manifest.ownership_marker, &manifest.ownership_token)
         {
@@ -811,6 +821,7 @@ where
                 write_note_move(
                     &record,
                     &NoteMove {
+                        vault: vault.as_os_str().into(),
                         source: relative(&source),
                         destination: relative(destination),
                         staged: relative(&staged),
@@ -1170,15 +1181,17 @@ fn write_note_move(path: &Path, record: &NoteMove) -> io::Result<()> {
 /// the move left it, or is in a folder that is a link now, is the user's: then both stay.
 fn recover_note_move(vault: &Path, record_path: &Path) -> Result<(), String> {
     let bytes = fs::read(record_path).map_err(|error| format!("could not read it: {error}"))?;
-    let remove_record =
+    let remove_file =
         || fs::remove_file(record_path).map_err(|error| format!("could not remove it: {error}"));
     let record: NoteMove = match serde_json::from_slice(&bytes) {
         Ok(record) => record,
         // Another version of the app wrote it.
         Err(error) if error.is_data() => return Err(format!("could not understand it: {error}")),
         // It is whole before the note gets its name, so one that is cut short stands for nothing.
-        Err(_) => return remove_record(),
+        Err(_) => return remove_file(),
     };
+    let is_shared = is_of_another_copy(vault, &record.vault)?;
+    let remove_record = || if is_shared { Ok(()) } else { remove_file() };
     let source = recorded_file(vault, Path::new(&record.source))?;
     let destination = recorded_file(vault, Path::new(&record.destination))?;
     let staged = recorded_file(vault, Path::new(&record.staged))?;
@@ -1194,6 +1207,9 @@ fn recover_note_move(vault: &Path, record_path: &Path) -> Result<(), String> {
             None => false,
         };
         if !published {
+            if is_shared {
+                return Ok(());
+            }
             // First, because once the staged file is gone, the next start would take whatever has
             // the name of the copy for it.
             remove_record()?;
@@ -1205,8 +1221,8 @@ fn recover_note_move(vault: &Path, record_path: &Path) -> Result<(), String> {
             return Ok(());
         }
     }
-    for claimed in record.claimed {
-        let Some(claimed) = recorded_file(vault, Path::new(&claimed))? else {
+    for claimed in &record.claimed {
+        let Some(claimed) = recorded_file(vault, Path::new(claimed))? else {
             continue;
         };
         if is_as_written(&claimed, &record.source_hash)? {
@@ -1238,6 +1254,23 @@ fn recover_note_move(vault: &Path, record_path: &Path) -> Result<(), String> {
         }
     }
     remove_record()
+}
+
+/// Whether a record is about another copy of this vault that is still there. A copied folder has the
+/// identity of the first one, and so the same place for its records. What is done here for a record
+/// has to be done there too, so it stays.
+fn is_of_another_copy(vault: &Path, recorded: &OsStr) -> Result<bool, String> {
+    let recorded = Path::new(recorded);
+    let identity = |vault: &Path| fs::read(vault.join(".helixnotes").join("vault_id"));
+    let is_copy = same_file::is_same_file(vault, recorded).and_then(|same| {
+        // Not when another vault has taken the place of one that was renamed.
+        Ok(!same && identity(vault)? == identity(recorded)?)
+    });
+    match is_copy {
+        Err(error) if is_absent(&error) => Ok(false),
+        is_copy => is_copy
+            .map_err(|error| format!("could not look at the vault that it is about: {error}")),
+    }
 }
 
 /// What is at a path that the app recorded in the vault.
@@ -2111,6 +2144,55 @@ pub(crate) mod tests {
         }
     }
 
+    /// The folder of a vault is copied after the app died in a move, and the copy is opened first.
+    #[test]
+    fn a_copy_of_the_vault_does_not_take_the_records_of_the_first_one() {
+        let root = vault("copied");
+        let (old, new) = died_in_a_note_move(&root);
+        // It died in another one before the copy got its name, which the user's own note has.
+        let (path, mut record) = note_record(&root);
+        let mine = root.join("Areas/Set/Mine.md");
+        fs::write(&mine, "new").unwrap();
+        let staged = Path::new("Areas/Set").join(crate::durable::temporary_name());
+        fs::write(root.join(&staged), "new").unwrap();
+        record.staged = staged.into();
+        record.destination = "Areas/Set/Mine.md".into();
+        write_note_move(&path.with_file_name(format!("{NOTE_MOVE}2")), &record).unwrap();
+        drop(died_after_a_notebook_move(&root));
+        let two = root.join("Areas/Kit/Two.md");
+        fs::write(&two, "project").unwrap();
+        let copy = root.with_extension("copy");
+        for entry in walkdir::WalkDir::new(&root) {
+            let entry = entry.unwrap();
+            let target = copy.join(entry.path().strip_prefix(&root).unwrap());
+            if entry.file_type().is_dir() {
+                fs::create_dir(target).unwrap();
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+
+        for (vault, left) in [(&copy, 3), (&copy, 3), (&root, 0)] {
+            assert!(recover_interrupted(vault).1.is_empty());
+            let here = |path: &Path| vault.join(path.strip_prefix(&root).unwrap());
+            assert_eq!(fs::read_to_string(here(&old)).unwrap(), "old");
+            assert!(!here(&new).exists() && here(&mine).exists());
+            assert_eq!(fs::read_to_string(here(&two)).unwrap(), "area");
+            assert_eq!(move_records(&root), left);
+        }
+        fs::remove_dir_all(copy).unwrap();
+
+        // A vault that was only renamed is the one that its records are about.
+        let (old, new) = died_in_a_note_move(&root);
+        let renamed = root.with_extension("renamed");
+        fs::rename(&root, &renamed).unwrap();
+        assert!(recover_interrupted(&renamed).1.is_empty());
+        let here = |path: &Path| renamed.join(path.strip_prefix(&root).unwrap());
+        assert!(here(&old).exists() && !here(&new).exists());
+        assert_eq!(move_records(&renamed), 0);
+        fs::remove_dir_all(renamed).unwrap();
+    }
+
     /// The app died while it copied a record here from the vault.
     #[test]
     fn an_unfinished_copy_of_a_record_is_not_taken_for_one() {
@@ -2134,9 +2216,12 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink(to, from).unwrap();
         #[cfg(windows)]
         {
-            let mut command = std::process::Command::new("cmd");
-            let made = command.args(["/c", "mklink", "/J"]).arg(from).arg(to);
-            assert!(made.output().unwrap().status.success());
+            // It takes a slash in a path for the start of an option.
+            let plain = |path: &Path| path.to_str().unwrap().replace('/', "\\");
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J", &plain(from), &plain(to)])
+                .output();
+            assert!(made.unwrap().status.success());
         }
     }
 
@@ -2144,12 +2229,12 @@ pub(crate) mod tests {
         std::env::temp_dir().join(format!("outside-{label}-{}", uuid::Uuid::new_v4()))
     }
 
-    /// `Projects/Set/Plan.md` with the text "old", moved to `Areas/Kit` with the text "new" by an
+    /// `Projects/Set/Plan.md` with the text "old", moved to `Areas/Set` with the text "new" by an
     /// app that died while both were there.
     fn died_in_a_note_move(root: &Path) -> (PathBuf, PathBuf) {
-        let (set, kit) = (root.join("Projects/Set"), root.join("Areas/Kit"));
-        fs::create_dir(&set).unwrap();
-        fs::create_dir(&kit).unwrap();
+        let (set, kit) = (root.join("Projects/Set"), root.join("Areas/Set"));
+        fs::create_dir_all(&set).unwrap();
+        fs::create_dir_all(&kit).unwrap();
         fs::write(set.join("Plan.md"), "old").unwrap();
         let died = std::panic::catch_unwind(|| {
             relocate_file_with_hook(
@@ -2176,7 +2261,7 @@ pub(crate) mod tests {
     /// Both hashes match through a link, but the file behind it is not in the vault.
     #[test]
     fn a_note_move_is_not_taken_back_through_a_link() {
-        for folder in ["Areas/Kit", "Areas", "Projects/Set", "Projects"] {
+        for folder in ["Areas/Set", "Areas", "Projects/Set", "Projects"] {
             for leads_out in [true, false] {
                 let root = vault("linked-note-move");
                 let (old, new) = died_in_a_note_move(&root);
@@ -2232,7 +2317,7 @@ pub(crate) mod tests {
                     let records = crate::machine_local::relocation_dir(&root).unwrap();
                     let (old, new) = died_in_a_note_move(&root);
                     let staged = root
-                        .join("Areas/Kit")
+                        .join("Areas/Set")
                         .join(crate::durable::temporary_name());
                     if !published {
                         fs::write(&staged, "new").unwrap();
@@ -2281,7 +2366,7 @@ pub(crate) mod tests {
                 |root| drop(died_in_a_note_move(root)),
                 |root| {
                     is(root, "Projects/Set/Plan.md", "old")
-                        && matches!(root.join("Areas/Kit/Plan.md").try_exists(), Ok(false))
+                        && matches!(root.join("Areas/Set/Plan.md").try_exists(), Ok(false))
                 },
             ),
             (
@@ -2293,7 +2378,7 @@ pub(crate) mod tests {
                 },
                 |root| {
                     is(root, "Projects/Set/Plan.md", "mine")
-                        && matches!(root.join("Areas/Kit/Plan.md").try_exists(), Ok(false))
+                        && matches!(root.join("Areas/Set/Plan.md").try_exists(), Ok(false))
                 },
             ),
             ("a notebook move", died_before_the_last_note, |root| {
