@@ -16,6 +16,12 @@ function claims(files) {
   }));
 }
 
+/** Whether the form, or the one it was merged into at the end, still stands in the guide. */
+function stands(form, byId) {
+  for (let steps = byId.size; steps && form?.merged_into !== undefined; steps -= 1) form = byId.get(form.merged_into);
+  return form !== undefined && form.merged_into === undefined;
+}
+
 /** What is wrong with the list, as sentences. */
 export function checkForms(files, base) {
   const problems = [];
@@ -61,10 +67,11 @@ export function checkForms(files, base) {
     } catch {
       complain('signs is not a regular expression');
     }
-    if (form.merged_into) {
-      if (!byId.has(form.merged_into)) complain(`merged into ${form.merged_into}, which does not exist`);
+    if (form.merged_into !== undefined) {
+      if (!stands(form, byId)) complain(`merged into ${form.merged_into}, which leads to no form that still stands, so its rule would be lost`);
       continue;
     }
+    if (!form.rule || !form.globs?.length) complain('it needs a rule and the files it is for, or no guide shows it');
     const { state, by = [], left } = form.block ?? {};
     if (!['full', 'part', 'none'].includes(state)) complain('block.state must be full, part or none');
     for (const entry of by) {
@@ -89,7 +96,7 @@ export function describe(files, id) {
   const form = JSON.parse(files.get(FORMS)).forms.find((entry) => entry.id === id);
   if (!form) throw new Error(`no form is called ${id}`);
   const { state, by = [], left } = form.block ?? {};
-  if (form.merged_into) return `${ruleOf(form)}\nIt is part of ${form.merged_into}.`;
+  if (form.merged_into !== undefined) return `${ruleOf(form)}\nIt is part of ${form.merged_into}.`;
   return `${ruleOf(form)}\n${{ full: 'Blocked by', part: 'Blocked in part by', none: 'Not blocked; see' }[state]} ${by.join(', ')}.${left ? ` ${left}` : ''}`;
 }
 
@@ -103,7 +110,7 @@ export function guide(files, paths, limit = 900) {
   // Signs are looked for in a file that exists. A new file gets every form its path calls for.
   const matches = ({ globs = [], signs }) => wanted.some((path) => globs.some((pattern) => glob(pattern).test(path))
     && (!signs || !files.has(path) || new RegExp(signs).test(files.get(path))));
-  const forms = JSON.parse(files.get(FORMS)).forms.filter((form) => !form.merged_into && matches(form)).sort((a, b) => b.p1 - a.p1 || b.count - a.count);
+  const forms = JSON.parse(files.get(FORMS)).forms.filter((form) => form.merged_into === undefined && matches(form)).sort((a, b) => b.p1 - a.p1 || b.count - a.count);
   const lines = [`Past mistakes that fit these files, worst first (${forms.length}). Rules for all code: ${CHECKLIST}.`];
   let left = limit - words(lines[0]);
   let shown = 0;

@@ -252,7 +252,15 @@ test('the list may grow, and nothing in it may be lost', () => {
   assert.match(problems([{ ...two[0], count: 4 }, two[1]], two).join(), /count fell from 5 to 4/);
   assert.match(problems([{ ...two[0], p1: 0 }, two[1]], two).join(), /p1 fell/);
   assert.deepEqual(problems([two[0], { ...two[1], merged_into: 'race/a' }], two), []);
-  assert.match(problems([two[0], { ...two[1], merged_into: 'race/z' }], two).join(), /does not exist/);
+  // Every chain of merged forms ends at one that stands, or a rule would leave the guide.
+  const chain = (...targets) => problems(targets.map((merged_into, index) => form(`race/${'abcd'[index]}`, merged_into === undefined ? {} : { merged_into })));
+  assert.deepEqual(chain('race/b', 'race/c', undefined, 'race/a'), []);
+  for (const targets of [['race/a'], ['race/b', 'race/a'], ['race/b', 'race/c', 'race/a'], ['race/z'], ['race/b', 'race/z'], ['race/b', ''], ['race/b', null], [null]]) {
+    assert.equal(chain(...targets).length, targets.length, targets.join());
+    assert.match(chain(...targets).join(), /leads to no form that still stands/, targets.join());
+    assert.equal(chain(...targets, undefined).length, targets.length, 'a form that stands elsewhere does not help');
+  }
+  assert.match(problems([form('race/a', { globs: [] })]).join(), /no guide shows it/);
   assert.match(problems([two[1], two[1]]).join(), /listed twice/);
   assert.match(checkForms(tree({}), listed(two)).join(), /missing/);
 });
