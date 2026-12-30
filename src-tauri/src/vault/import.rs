@@ -657,6 +657,9 @@ fn move_attachments(
 
     let attachment_files = files.iter().filter(|path| {
         path.extension().and_then(|x| x.to_str()) != Some("md")
+            && !path
+                .file_name()
+                .is_some_and(crate::durable::is_temporary_name)
             && !has_excluded_component(
                 path,
                 vault,
@@ -1376,6 +1379,9 @@ mod tests {
         std::fs::write(&internal, "internal").unwrap();
         std::fs::write(&tool_state, "tool").unwrap();
         std::fs::write(&attachment, "image").unwrap();
+        // The app may have died while it wrote a note, or still need this to put one back.
+        let unfinished = vault.join("images").join(crate::durable::temporary_name());
+        std::fs::write(&unfinished, "part of a note").unwrap();
 
         let mut failed = Vec::new();
         let files = list_files(&vault, &mut failed).unwrap();
@@ -1389,6 +1395,7 @@ mod tests {
 
         assert!(internal.is_file(), "app state must remain in place");
         assert!(tool_state.is_file(), "tool state must remain in place");
+        assert!(unfinished.is_file(), "an unfinished file must remain");
         assert!(
             moved_attachment.is_file(),
             "regular attachments should move"
