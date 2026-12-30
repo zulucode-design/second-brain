@@ -281,7 +281,7 @@ pub fn refile_note(vault_path: &str, path: &Path) -> Result<(), String> {
     }
 }
 
-fn ensure_holding_area(root: &Path) -> Result<std::path::PathBuf, String> {
+pub(crate) fn ensure_holding_area(root: &Path) -> Result<std::path::PathBuf, String> {
     let root = crate::vault::path::canonicalize(root, "vault path")?;
     let app_data = root.join(".helixnotes");
     let metadata = std::fs::symlink_metadata(&app_data)

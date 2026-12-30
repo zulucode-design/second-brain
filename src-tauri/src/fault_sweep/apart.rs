@@ -13,18 +13,11 @@ const APP: &str = ".helixnotes";
 const TRASH: &str = ".helixnotes/trash";
 const REFUSED: &str = "a notebook cannot be moved to another drive or mounted folder";
 
-/// What a note that is moved away from here can leave: its new copy as with every command, and its
-/// old one, which is not in the staging area, so that no start removes it.
-fn left_in(folder: &str) -> Vec<Known> {
-    let mut known = litter(&[folder]);
-    known.push(old_copy(folder));
-    known
-}
-
+/// The old file of a note that is moved away from here, which is not in the staging area.
 fn old_copy(folder: &str) -> Known {
     Known {
         fault: format!("error: it said that it worked, but {folder}/.<id>.tmp is there"),
-        why: "#302: as the other temporary files, which no start looks for",
+        why: "the note is at its new place, and the next start removes this by the record of the move",
     }
 }
 
@@ -47,7 +40,9 @@ fn move_note_to_another_filesystem() {
 
 #[test]
 fn move_note_from_another_filesystem() {
-    apart("Projects", || cases::move_note_with(&left_in("Projects")));
+    apart("Projects", || {
+        cases::move_note_with(&[old_copy("Projects")])
+    });
 }
 
 #[test]
@@ -57,7 +52,9 @@ fn delete_note_to_another_filesystem() {
 
 #[test]
 fn delete_note_from_another_filesystem() {
-    apart("Projects", || cases::delete_note_with(&left_in("Projects")));
+    apart("Projects", || {
+        cases::delete_note_with(&[old_copy("Projects")])
+    });
 }
 
 #[test]
@@ -67,7 +64,7 @@ fn restore_note_to_another_filesystem() {
 
 #[test]
 fn restore_note_from_another_filesystem() {
-    apart(TRASH, || cases::restore_note_with(&left_in(TRASH)));
+    apart(TRASH, || cases::restore_note_with(&[old_copy(TRASH)]));
 }
 
 #[test]
