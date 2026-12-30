@@ -80,6 +80,9 @@ const CHANGES = {
     const parameter = head >= 0 && text(1) === ':' && /^[(,]$/.test(text(-1)) && endOf(tokens, head + 3, (at) => at === i) === i;
     if (name && (bound || parameter)) token.text = `mut ${token.text}`;
   }),
+  'type arguments on a call': (tokens, rust) => rust && tokens.forEach((token, i) => {
+    if (token.text === '(' && /^\w+$/.test(tokens[i - 1]?.text) && /^(?:::|\.)$/.test(tokens[i - 2]?.text)) token.gap += '::<_, Vec<fn() -> u8>>';
+  }),
   'a method called through ?.': (tokens, rust) => !rust && tokens.forEach((token, i) => {
     if (token.text !== '.' || tokens[i + 2]?.text !== '(' || /^\d/.test(tokens[i - 1].text)) return;
     token.text = '?.';

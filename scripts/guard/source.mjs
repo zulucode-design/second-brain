@@ -214,8 +214,8 @@ const canonicals = new Map();
 
 /**
  * Masked code in the one form that rules match on. Left out is what changes no meaning: space other than one
- * between two words, a comma before a closing bracket, brackets around a single value, `mut` on a binding, and
- * the question mark of `?.`.
+ * between two words, a comma before a closing bracket, brackets around a single value, `mut` on a binding, the
+ * type arguments of a call (`::<T>`), and the question mark of `?.`.
  */
 export function canonical(masked, isRust) {
   const known = `${isRust}${masked}`;
@@ -223,7 +223,15 @@ export function canonical(masked, isRust) {
   const tokens = [...masked.matchAll(TOKEN)].map(({ 0: text, index }) => ({ text, at: index, gone: false }));
   const text = (index) => tokens[index]?.text ?? '';
   const open = [];
+  if (isRust) tokens.forEach((_, i) => {
+    if (text(i) + text(i + 1) + text(i + 2) !== '::<') return;
+    let [end, depth] = [i + 2, 0];
+    // The arrow of a function type closes nothing.
+    do depth += text(end) === '<' ? 1 : text(end) === '>' && text(end - 1) !== '-' ? -1 : 0; while (depth && (end += 1) < tokens.length);
+    if (!depth) for (let at = i; at <= end; at += 1) tokens[at].gone = true;
+  });
   tokens.forEach((token, i) => {
+    if (token.gone) return;
     if (token.text === ',') {
       if (/^[)\]}]$/.test(text(i + 1))) token.gone = true;
       else if (open.length) open.at(-1).list = true;
@@ -411,7 +419,7 @@ function imports(file) {
 }
 
 const callsOf = new WeakMap();
-const CALL = /(\.)?(?:\b(\w+)(?:::<[^()]*?>)?::)?\b([a-z_]\w*)(?:::<[^()]*?>)?\(/g;
+const CALL = /(\.)?(?:\b(\w+)::)?\b([a-z_]\w*)\(/g;
 const NOT_CALLS = new Set(['if', 'while', 'match', 'for', 'return', 'in', 'fn', 'move', 'loop', 'let', 'else', 'mut', 'ref', 'as']);
 
 /** Finds what a call runs. Functions that share a name are told apart by type, module and file. */

@@ -21,7 +21,7 @@ export default {
     // Each match, with the text that stands in quotes right after it.
     const matches = (pattern) => rustFiles(files).flatMap(({ text, code, from }) => [...code.matchAll(pattern)].map((match) => [match[1], text.slice(from[match.index + match[0].length]).match(/^"([\w-]+)"/)?.[1]]));
     const constants = matches(/\b(?:const|static) (\w+):&(?:'static )?str=/g);
-    for (const [constant, label] of matches(/\b(?:get_webview_window\(|WebviewWindowBuilder(?:::<[^>]*>)?::new\([^,;]*,)(?:(?:\w+::)*([A-Z]\w*))?/g)) {
+    for (const [constant, label] of matches(/\b(?:get_webview_window\(|WebviewWindowBuilder::new\([^,;]*,)(?:(?:\w+::)*([A-Z]\w*))?/g)) {
       if (label) labels.add(label);
       for (const [name, value] of constants) if (value && name === constant) labels.add(value);
     }
