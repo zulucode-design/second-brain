@@ -1234,6 +1234,30 @@ mod tests {
         std::fs::remove_dir_all(vault).unwrap();
     }
 
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn an_attachment_is_imported_from_a_folder_on_another_filesystem() {
+        use crate::fault_sweep::libc_hooks::{apart, watch, Fault};
+        let vault = std::env::temp_dir().join(format!("import-apart-{}", uuid::Uuid::new_v4()));
+        let picture = vault.join("Mounted/picture.png");
+        std::fs::create_dir_all(picture.parent().unwrap()).unwrap();
+        std::fs::write(&picture, "the imported one").unwrap();
+
+        let mut failed = Vec::new();
+        let roots = std::slice::from_ref(&vault);
+        let moved = watch(roots, Fault::None, false, || {
+            apart("Mounted", || move_attachments(&vault, &mut failed))
+        })
+        .result;
+
+        assert_eq!(failed, [""; 0]);
+        assert_eq!(moved.len(), 1);
+        assert!(!picture.exists());
+        let there = vault.join(".helixnotes/attachments/Mounted/picture.png");
+        assert_eq!(std::fs::read_to_string(there).unwrap(), "the imported one");
+        std::fs::remove_dir_all(vault).unwrap();
+    }
+
     #[test]
     fn attachment_import_never_moves_internal_or_tool_state() {
         let vault = std::env::temp_dir().join(format!("attachment-scope-{}", Uuid::new_v4()));

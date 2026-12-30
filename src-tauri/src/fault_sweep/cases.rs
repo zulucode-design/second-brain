@@ -493,7 +493,7 @@ fn save_note_in_conflict() {
 }
 
 #[test]
-fn create_note() {
+pub fn create_note() {
     sweep(
         "create_note",
         |_| {},
@@ -512,7 +512,7 @@ fn create_note() {
 }
 
 #[test]
-fn duplicate_note() {
+pub fn duplicate_note() {
     let after = sweep(
         "duplicate_note",
         |_| {},
@@ -542,7 +542,7 @@ fn create_version() {
 }
 
 #[test]
-fn save_attachment() {
+pub fn save_attachment() {
     sweep(
         "save_attachment",
         |_| {},
@@ -556,7 +556,7 @@ fn save_attachment() {
 }
 
 #[test]
-fn save_image() {
+pub fn save_image() {
     sweep(
         "save_image",
         |_| {},
@@ -586,10 +586,10 @@ fn delete_notebook() {
     );
 }
 
-const TRASHED_KIT: &str = ".helixnotes/trash/20260101000000000_Kit";
+pub const TRASHED_KIT: &str = ".helixnotes/trash/20260101000000000_Kit";
 
 /// Move the kit to the trash, under a name that the operation can be given without looking.
-fn trash_the_kit(vault: &Vault) {
+pub fn trash_the_kit(vault: &Vault) {
     commands::delete_notebook(vault.state(), vault.at("Projects/Kit")).unwrap();
     for entry in std::fs::read_dir(vault.at(".helixnotes/trash")).unwrap() {
         let path = entry.unwrap().path().to_string_lossy().into_owned();
@@ -675,13 +675,13 @@ fn reorder_quick_access() {
 const CONFLICT: &str = "Areas/One.sync-conflict-20260101-000000-ABCDEFG.md";
 
 /// Syncthing has kept the text that lost beside the note.
-fn make_a_conflict(vault: &Vault) {
+pub fn make_a_conflict(vault: &Vault) {
     let text = std::fs::read_to_string(vault.at("Areas/One.md")).unwrap();
     vault.write(CONFLICT, &text.replace("Links", "Linked"));
     set_mode(vault.at(CONFLICT).as_ref(), 0o600);
 }
 
-fn choose(vault: &Vault, choice: &str) -> Result<(), String> {
+pub fn choose(vault: &Vault, choice: &str) -> Result<(), String> {
     let conflict = vault.at(CONFLICT);
     crate::sync_conflicts::resolve_sync_conflict(vault.state(), conflict, choice.into())
 }
@@ -710,16 +710,18 @@ fn resolve_sync_conflict_with_the_original() {
 
 const ORPHAN: &str = "orphan.png";
 
+pub fn write_an_orphan(vault: &Vault) {
+    vault.write(&format!(".helixnotes/attachments/{ORPHAN}"), "a picture");
+}
+
+pub fn trash_the_orphan(vault: &Vault) -> Result<(), String> {
+    match commands::trash_orphaned_attachments(vault.state(), vec![ORPHAN.into()])? {
+        1 => Ok(()),
+        count => Err(format!("{count} moved")),
+    }
+}
+
 #[test]
 fn trash_orphaned_attachments() {
-    sweep(
-        "trash_orphans",
-        |vault| vault.write(&format!(".helixnotes/attachments/{ORPHAN}"), "a picture"),
-        |vault| match commands::trash_orphaned_attachments(vault.state(), vec![ORPHAN.into()])? {
-            1 => Ok(()),
-            count => Err(format!("{count} moved")),
-        },
-        &[],
-        &[],
-    );
+    sweep("trash_orphans", write_an_orphan, trash_the_orphan, &[], &[]);
 }
