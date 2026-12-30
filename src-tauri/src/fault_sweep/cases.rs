@@ -532,6 +532,33 @@ pub fn create_note_with(more: &[Known]) {
     );
 }
 
+/// What comes from the network is given to it here.
+#[test]
+fn create_web_clipping() {
+    create_web_clipping_with(&[]);
+}
+
+/// `more` is what else it leaves behind on another kind of filesystem.
+pub fn create_web_clipping_with(more: &[Known]) {
+    sweep(
+        "create_web_clipping",
+        |_| {},
+        |vault| {
+            let vault = vault.root.to_str().unwrap();
+            let url = "https://example.com/one";
+            operations::create_web_clipping(vault, "Areas", "One", "The page.", url).map(|_| ())
+        },
+        &[(
+            "One 1",
+            &[(
+                "",
+                "---\nid: \"<id>\"\ntitle: \"One\"\ntags: []\npinned: false\ncreated: <time>\nmodified: <time>\ncategory: Areas\nsource_url: \"https://example.com/one\"\n---\nThe page.",
+            )],
+        )],
+        &[litter(&["Areas"]), more.to_vec()].concat(),
+    );
+}
+
 #[test]
 pub fn duplicate_note() {
     duplicate_note_with(&[]);
@@ -708,7 +735,7 @@ fn reorder_quick_access() {
     );
 }
 
-const CONFLICT: &str = "Areas/One.sync-conflict-20260101-000000-ABCDEFG.md";
+pub const CONFLICT: &str = "Areas/One.sync-conflict-20260101-000000-ABCDEFG.md";
 
 /// Syncthing has kept the text that lost beside the note.
 pub fn make_a_conflict(vault: &Vault) {

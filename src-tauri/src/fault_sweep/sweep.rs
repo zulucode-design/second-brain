@@ -192,7 +192,7 @@ impl Vault {
         std::fs::write(path, text).unwrap();
     }
 
-    fn roots(&self) -> [PathBuf; 2] {
+    pub fn roots(&self) -> [PathBuf; 2] {
         [self.root.clone(), self.machine.clone()]
     }
 
@@ -240,7 +240,7 @@ impl Vault {
 
     /// What `open_vault_path` does to the files of a vault before the indexes see them, in its
     /// order. Returns what it would tell the user.
-    fn start(&self) -> Vec<String> {
+    pub fn start(&self) -> Vec<String> {
         let path = self.root.to_str().unwrap();
         watch(&self.roots(), Fault::None, false, || {
             crate::backup::recover_interrupted_restore(&self.root)?;

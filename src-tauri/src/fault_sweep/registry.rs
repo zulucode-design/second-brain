@@ -15,11 +15,13 @@ const WHOLE_VAULT: &str =
 /// Commands that change files in the vault and are not swept yet, with the reason.
 const PENDING: &[(&str, &str)] = &[
     ("append_to_similar_note", NOT_WRITTEN),
-    ("clip_web_page", NETWORK),
     ("create_notebook", NOT_WRITTEN),
     ("empty_trash", NOT_WRITTEN),
     ("file_unfiled_note", NOT_WRITTEN),
-    ("import_obsidian", OWN_THREAD),
+    (
+        "import_obsidian",
+        "it works on a thread of its own. The tests of `vault::import` interrupt what it does there",
+    ),
     ("notion_publish_now", NETWORK),
     ("notion_setup", NETWORK),
     ("open_vault", WHOLE_VAULT),
@@ -122,8 +124,10 @@ const NOT_IN_THE_VAULT: &[&str] = &[
     "write_bytes_to",
 ];
 
-/// Swept one level below the command, which also starts a thread for the history.
+/// Swept one level below the command. Saving also starts a thread for the history, and a clipping
+/// first gets the page from the network.
 const SWEPT_BELOW: &[(&str, &str)] = &[
+    ("clip_web_page", "operations::create_web_clipping("),
     ("save_note", "operations::save_note_if_revision("),
     (
         "save_note_or_preserve",

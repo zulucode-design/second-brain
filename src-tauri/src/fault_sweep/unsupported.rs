@@ -3,9 +3,9 @@
 
 #![cfg(test)]
 
-use super::cases::{self, also_in_trash, half_done};
-use super::libc_hooks::without;
-use super::sweep::Known;
+use super::cases::{self, also_in_trash, half_done, CONFLICT};
+use super::libc_hooks::{watch, without, Fault};
+use super::sweep::{vaults, Known};
 
 /// `by_link` is what else the case leaves behind where a file has both its names for a moment.
 fn on_each(case: fn(&[Known]), by_link: &[Known]) {
@@ -24,6 +24,11 @@ fn first_name_in(folder: &str) -> [Known; 1] {
 #[test]
 fn create_note() {
     on_each(cases::create_note_with, &first_name_in("Areas"));
+}
+
+#[test]
+fn create_web_clipping() {
+    on_each(cases::create_web_clipping_with, &first_name_in("Areas"));
 }
 
 #[test]
@@ -59,6 +64,41 @@ fn resolve_sync_conflict_with_the_copy() {
         cases::resolve_sync_conflict_with_the_copy_with,
         &both.concat(),
     );
+}
+
+/// Whichever version the user then chooses: both have the chosen text.
+#[test]
+fn a_conflict_copy_that_a_crash_left_beside_the_note_goes_when_the_user_chooses_again() {
+    let vaults = vaults("choose_again");
+    let chosen = |fault| {
+        let vault = vaults();
+        cases::make_a_conflict(&vault);
+        let text = std::fs::read_to_string(vault.at(CONFLICT)).unwrap();
+        let steps = without(&["publish"], || {
+            watch(&vault.roots(), fault, false, || {
+                cases::choose(&vault, "conflict")
+            })
+        })
+        .steps;
+        (vault, text, steps.len())
+    };
+    let mut both = 0;
+    for at in 1..=chosen(Fault::None).2 {
+        for choice in ["conflict", "original"] {
+            let (vault, text, _) = chosen(Fault::Kill(at));
+            assert_eq!(vault.start(), [""; 0]);
+            let note = || std::fs::read_to_string(vault.at("Areas/One.md"));
+            let copy = std::path::PathBuf::from(vault.at(CONFLICT));
+            if note().is_ok_and(|note| note == text) && copy.exists() {
+                both += 1;
+                without(&["publish"], || cases::choose(&vault, choice)).unwrap();
+                assert!(!copy.exists(), "{choice}");
+                assert_eq!(note().unwrap(), text, "{choice}");
+                assert_eq!(vault.start(), [""; 0]);
+            }
+        }
+    }
+    assert!(both >= 2, "the sweep above knows this state");
 }
 
 #[test]
