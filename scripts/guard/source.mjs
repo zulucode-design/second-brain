@@ -279,6 +279,40 @@ export function canonical(masked, isRust, path = '') {
   return canonicals.get(known);
 }
 
+/** What one `use` brings in: each name as this file writes it, with its whole path. */
+function imported(tree, path = []) {
+  return splitArguments(tree).flatMap((part) => {
+    const [, before, inner, name, local] = part.match(/^((?:\w*::)*)(?:\{([^]*)\}|(\w+)(?: as (\w+))?)$/) ?? [];
+    if (before === undefined) return [];
+    const whole = [...path, ...before.split('::').filter(Boolean)];
+    if (inner !== undefined) return imported(inner, whole);
+    if (name !== 'self') whole.push(name);
+    return [{ local: local ?? whole.at(-1), path: whole.join('::') }];
+  });
+}
+
+/** Canonical Rust in which a call through an imported name shows its whole path, as `std::fs::write(` for `write(`. */
+function withPaths({ code, from }, whole) {
+  const uses = Map.groupBy([...whole.code.matchAll(/(?<=^|[;{}\])]|\bpub )use\b ?([^;]*);/g)].flatMap(({ 1: tree, index }) => imported(tree).map((one) => ({ ...one, at: whole.from[index] }))), ({ local }) => local);
+  let out = '';
+  const back = [];
+  let done = 0;
+  const copy = (end) => { out += code.slice(done, end); while (done < end) back.push(from[done++]); };
+  for (const { 0: word, index } of code.matchAll(/(?<![\w.:$]|\bfn )\w+(?=::|\()/g)) {
+    const meant = uses.get(word);
+    if (!meant) continue;
+    // Two scopes may each have a name of this kind. The one before the call and nearest to it counts.
+    const { path } = meant.findLast(({ at }) => at < from[index]) ?? meant[0];
+    copy(index);
+    out += path;
+    for (let i = 1; i <= path.length; i += 1) back.push(from[index + (i === path.length ? word.length : 1) - 1]);
+    done += word.length;
+  }
+  copy(code.length);
+  back.push(from.at(-1));
+  return { code: out, from: back };
+}
+
 /** What clippy.toml bans. A path in a comment is not banned. */
 export const bannedPaths = (files) => [...files].filter(([path]) => /(?:^|\/)\.?clippy\.toml$/.test(path))
   .flatMap(([, text]) => [...text.replace(/("[^"\n]*")|#[^\n]*/g, '$1').matchAll(/"((?:\w+::)+\w+)"/g)].map((match) => match[1]));
@@ -329,7 +363,7 @@ export function rust(path, text) {
       tests += blank(all.slice(from, start)) + all.slice(start, end);
       from = end;
     }
-    const part = (masked) => ({ path, text, ...canonical(masked, true) });
+    const part = (masked) => ({ path, text, ...withPaths(canonical(masked, true), whole) });
     parsed.set(text, { path, all, shipped: part(code + all.slice(from)), tests: part(tests + blank(all.slice(from))) });
   }
   return parsed.get(text);
@@ -423,51 +457,32 @@ export function rustFunctions(files) {
   return functions;
 }
 
-const importsOf = new WeakMap();
-
-/** What the file's `use` lines bring in: the local name, the name where it comes from, and the modules on the way. */
-function imports(file) {
-  if (!importsOf.has(file)) {
-    importsOf.set(file, [...file.code.matchAll(/(?<=^|[;{}\])]|\bpub )use\b([^;]*);/g)].flatMap(([, use]) => {
-      const modules = [...use.matchAll(/\b\w+(?=::)/g)].map(([module]) => module);
-      return [...use.matchAll(/\b(\w+)\b(?!::)(?: as (\w+))?/g)].map(([, name, local]) => ({ local: local ?? name, name, modules }));
-    }));
-  }
-  return importsOf.get(file);
-}
-
 const callsOf = new WeakMap();
 const CALL = /(\.)?(?:\b(\w+)::)?\b([a-z_]\w*)\(/g;
 const NOT_CALLS = new Set(['if', 'while', 'match', 'for', 'return', 'in', 'fn', 'move', 'loop', 'let', 'else', 'mut', 'ref', 'as']);
 
-/** Finds what a call runs. Functions that share a name are told apart by type, module and file. */
+/**
+ * Finds what a call may run: every function that its last name can mean, for a rule to judge by the worst. Only
+ * a name without a path that this file defines, a method of `self` and a module that has the function are sure.
+ */
 export function callFinder(functions) {
   const named = Map.groupBy(functions, ({ name }) => name);
-  const inModule = (path, module) => path.endsWith(`/${module}.rs`) || path.endsWith(`/${module}/mod.rs`);
+  const inModule = (module) => ({ file }) => file.path.endsWith(`/${module.replace(/^\w+_lib$/, 'lib')}.rs`) || file.path.endsWith(`/${module}/mod.rs`) || file.code.includes(`mod ${module}{`);
+  const orAll = (some, all) => (some.length ? some : all);
   const targets = (caller, method, qualifier, called) => {
-    const uses = method || qualifier ? [] : imports(caller.file).filter(({ local }) => local === called);
-    qualifier = imports(caller.file).find(({ local }) => local === qualifier)?.name ?? qualifier;
-    const name = uses[0]?.name ?? called;
-    const all = named.get(name) ?? [];
-    // Two files may each have a type of this name. The caller's own file comes first.
-    const near = (some) => {
-      const here = some.filter(({ file }) => file === caller.file);
-      return here.length ? here : some;
-    };
+    const here = ({ file }) => file === caller.file;
+    const all = named.get(called) ?? [];
     if (method) {
       const own = /\bself$/.test(method) ? all.filter(({ type }) => type && type === caller.type) : [];
-      return own.length ? near(own) : all.filter((target) => target.method);
+      return orAll(orAll(own.filter(here), own), all.filter((target) => target.method));
     }
-    if (qualifier === 'Self') return near(all.filter(({ type }) => type === caller.type));
-    if (qualifier && /^[A-Z]/.test(qualifier)) return near(all.filter(({ type }) => type === qualifier));
+    if (/^[A-Z]/.test(qualifier)) return all.filter(({ type }) => type === (qualifier === 'Self' ? caller.type : qualifier));
     const free = all.filter(({ type }) => !type);
-    if (qualifier && !['super', 'crate', 'self'].includes(qualifier)) {
-      const there = free.filter(({ file }) => inModule(file.path, qualifier));
-      // A module written inside its file has no file of its own.
-      return there.length ? there : free.filter(({ file }) => file === caller.file);
-    }
-    const imported = free.filter(({ file }) => uses.some(({ modules }) => modules.some((module) => inModule(file.path, module))));
-    return imported.length ? imported : near(free);
+    if (!qualifier) return orAll(free.filter(here), free);
+    const there = free.filter(inModule(qualifier));
+    // A module that no file here has, such as `fs`, may mean code that this scan does not read.
+    if (!there.length && !['super', 'crate', 'self'].includes(qualifier)) free.elsewhere = true;
+    return orAll(there, free);
   };
   return (caller) => {
     if (callsOf.has(caller)) return callsOf.get(caller);

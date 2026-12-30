@@ -3,8 +3,8 @@
 // how long a guard lives from Rust's rules for `let`, temporaries, `match` and `if let`.
 // It follows no branch and no value: where it cannot tell, a guard counts as held and a future as a hit.
 //
-// It does not see a lock that a trait object, a macro or a function handed on by name takes, one inside
-// another type, one taken by a thread that this one waits for or by a method LOCK_CALLS does not name, or
+// It does not see a lock that a trait object, a macro, a `Drop` or a function handed on by name takes, one inside
+// another type or taken out of the state by a pattern, one taken by a thread that this one waits for or by a method LOCK_CALLS does not name, or
 // a named guard moved out of its block.
 
 import { callFinder, canonical, closing, lineAt, maskRust, rustFiles, rustFunctions, splitArguments } from './source.mjs';
@@ -60,7 +60,10 @@ export function lockPairs(files, locks) {
         return /^(?:async\b|move\b|\|)/.test(argument) || future ? [[from - 1, to]] : [];
       });
     });
-    return [fn, { parameters, aliases, detached, calls, given: new Map(), taken: new Set(), returned: new Set() }];
+    // A parameter that the function calls: what the closure given for it takes, is taken there.
+    const names = fn.parameters.map((parameter) => parameter.match(/^(\w+):/)?.[1]);
+    const callbacks = names.map((name) => (name && new RegExp(`(?<![.:\\w])${name}\\(`).test(body) ? name : undefined));
+    return [fn, { parameters, callbacks, aliases, detached, calls, given: new Map(), taken: new Set(), returned: new Set() }];
   }));
 
   // What an argument hands over: a lock by name, or this function's own mutex parameter.
@@ -111,6 +114,16 @@ export function lockPairs(files, locks) {
             if (!other.given.has(parameter)) other.given.set(parameter, new Set());
             add(other.given.get(parameter), name.startsWith('parameter ') ? fact.given.get(name.slice(10)) ?? [] : [name]);
           });
+          let from = call.open + 1;
+          call.arguments.forEach((argument, index) => {
+            const [start, end] = [from, (from += argument.length + 1)];
+            const callback = other.callbacks[index + shift];
+            if (!callback || !/^(?:move ?)?\|/.test(argument)) return;
+            if (!other.given.has(callback)) other.given.set(callback, new Set());
+            const inside = ({ start: at }) => start <= at && at < end;
+            add(other.given.get(callback), [...fact.own.filter((one) => one.waits && inside(one)).flatMap(({ locks: names }) => names), ...fact.calls.filter(inside).flatMap(({ targets }) => targets.flatMap((one) => [...facts.get(one).taken]))]
+              .flatMap((name) => (name.startsWith('parameter ') ? [...fact.given.get(name.slice(10)) ?? []] : [name])));
+          });
           if (inDetached(fact, call.start)) continue;
           add(fact.taken, other.taken);
           if (guard) add(fact.returned, other.returned);
@@ -126,8 +139,10 @@ export function lockPairs(files, locks) {
   const pairs = [];
   for (const [fn, fact] of facts) {
     const known = (name) => (name.startsWith('parameter ') ? [...(fact.given.get(name.slice(10)) ?? [])] : [name]);
+    const { code } = fn.file;
     const events = [...fact.own];
     for (const call of fact.calls) {
+      if (fact.callbacks.includes(call.name) && !/[.:]/.test(code[call.start - 1] + code[call.start])) events.push({ start: call.start, end: call.end, takes: [`parameter ${call.name}`], waits: true, via: call.name });
       const given = call.arguments.map((argument) => handed(fact, argument)).filter(Boolean);
       const taken = [...new Set([...given, ...call.targets.flatMap((target) => [...facts.get(target).taken])])];
       const guard = call.targets.length ? call.targets.some(returnsGuard) : given.length > 0;
@@ -135,7 +150,6 @@ export function lockPairs(files, locks) {
       if (taken.length || held.length) events.push({ start: call.start, end: call.end, locks: held, takes: taken, waits: true, guard: held.length > 0, via: call.name });
     }
     // A closure or an async block kept under a name may run wherever the name stands.
-    const { code } = fn.file;
     for (const match of code.slice(fn.body, fn.end).matchAll(/\blet (\w+)[^=;]*=(?=(?:async|move)\b|\|)/g)) {
       const at = fn.body + match.index + match[0].length;
       let end = at;
@@ -228,6 +242,19 @@ function lifetime(code, statement, event) {
   return given && !onlyReads(given, inner) ? { boundLater: name } : {};
 }
 
+/** Code without what stands inside its brackets. */
+const outside = (code) => {
+  const flat = code.replace(/\([^()[\]{}]+\)|\[[^()[\]{}]+\]|\{[^()[\]{}]+\}/g, (part) => part[0] + part.at(-1)).replace(/(?<=[([{])(?:\(\)|\[\]|\{\})+(?=[)\]}])/g, '');
+  return flat === code ? code : outside(flat);
+};
+
+/** Whether the brace after this text opens the body of an `if` or `while` whose condition drops its temporaries. */
+function endsCondition(head) {
+  const condition = outside(head).match(/\b(?:if|while)\b((?:(?!\b(?:if|while)\b)[^])*)$/)?.[1];
+  // `if let` keeps them. After an operator or `unsafe` the brace opens a value inside the condition.
+  return Boolean(condition) && !/\b(?:let|match)\b|(?:[=!&|<>+\-*/%,(]|\b(?:unsafe|async|move|else|loop|return))$/.test(condition);
+}
+
 /** Runs through one body in order, keeping the guards alive at each point. */
 function walk(code, start, end, events, report) {
   let held = [];
@@ -256,19 +283,20 @@ function walk(code, start, end, events, report) {
     else if (mark === ')' || mark === ']') top().parens -= 1;
     else if (mark === '{') {
       const head = code.slice(top().statement, at);
-      // An `if` or `while` condition drops its temporaries before the block; `if let` does not.
-      if (/\b(?:if|while)\b(?![^]*\b(?:let|match)\b)/.test(head)) {
+      if (!top().parens && endsCondition(head)) {
         held = held.filter((guard) => guard.depth < blocks.length || guard.bound || guard.boundLater);
       }
-      blocks.push({ statement: at + 1, parens: 0, match: /\bmatch\b[^{}]*$/.test(head) });
+      blocks.push({ statement: at + 1, parens: 0, match: /\bmatch\b[^{}]*$/.test(head), runsLater: /(?:\|(?:->[^{}|]*)?|\basync(?: move)?)$/.test(head) });
     } else if (mark === '}') {
+      const next = code.slice(at + 1, at + 6);
+      // What the last expression of a block makes lives as long as the statement around the block.
+      if (!top().runsLater && !next.startsWith('else')) for (const guard of held) if (guard.depth === blocks.length && !guard.bound && !guard.boundLater) guard.depth -= 1;
       held = held.filter((guard) => guard.depth < blocks.length);
       for (const guard of held) if (guard.dropped === blocks.length) delete guard.dropped;
       blocks.pop();
       const head = code.slice(top().statement, at);
-      const next = code.slice(at + 1, at + 6);
       const compound = /^(?:'\w+:)?(?:if|match|for|while|loop|unsafe|\{)/.test(head);
-      if (!top().parens && !/^(?:else\b|[.?])/.test(next) && (top().match || compound)) endStatement(at + 1);
+      if (!top().parens && !/^(?:else\b|as\b|[.?{=<>+/%]|&&|\|\|)/.test(next) && (top().match || compound)) endStatement(at + 1);
     } else if (mark === ';' && !top().parens) endStatement(at + 1);
     else if ((mark === ',' || mark === '=>') && top().match && !top().parens) endStatement(at + mark.length);
   }

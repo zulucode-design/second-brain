@@ -1,13 +1,13 @@
 // Catches a command with a text or path parameter named like a path, when neither it nor a function it calls
 // runs a helper that confines.
-// Does not see a path under another name or inside a struct, a command that confines one path and not the
-// other, or a helper that only sounds strict.
+// Does not see a path under another name, such as `name`, `note` or `vault`, or inside a struct, a command that
+// confines one path and not the other or does not heed the answer, or a helper that only sounds strict.
 import { callFinder, lineAt, rustFunctions } from '../source.mjs';
 
 // Two lists of names that must stay lists: most text parameters of commands hold no path, and what a
 // helper proves cannot be read from its code.
 const CONFINES = /^(?:ensure_\w*(?:path|dir|entry|destination|note|notebook|content|vault)\w*|safe_relative_path|validate\w*_path\w*|validated_\w+|vault_note_path|safe_child_name)$/;
-const PATH_PARAMETER = /^(?!\w+_ids?\b)(\w*(?:path|dir|folder|file|parent|relative|notebook|source|destination)\w*):(?:Option<|Vec<|\w+::)*(?:String\b|PathBuf\b|&(?:'\w+ )?(?:str|Path)\b)/;
+const PATH_PARAMETER = /^(?!\w+_ids?\b)(\w*(?:path|dir|folder|file|parent|relative|notebook|source|destination)\w*|(?:\w+_)?(?:from|to|target|dest|src|location|root)):(?:Option<|Vec<|\w+::)*(?:String\b|PathBuf\b|&(?:'\w+ )?(?:str|Path)\b)/;
 
 export default {
   reads: /\.rs$/,
@@ -21,7 +21,7 @@ export default {
     for (let size = -1; size !== confined.size; ) {
       size = confined.size;
       // Where a call could run one of several functions, all of them must confine.
-      for (const fn of functions) if (calls.get(fn).some(({ targets }) => targets.length && targets.every((target) => confined.has(target)))) confined.add(fn);
+      for (const fn of functions) if (calls.get(fn).some(({ targets }) => targets.length && !targets.elsewhere && targets.every((target) => confined.has(target)))) confined.add(fn);
     }
     return functions.flatMap((fn) => {
       const named = fn.parameters.map((parameter) => parameter.match(PATH_PARAMETER)?.[1]).filter(Boolean);
