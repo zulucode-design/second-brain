@@ -1469,15 +1469,23 @@ fn sweep_staging(vault: &Path, settled: bool) -> (usize, Vec<RecoveryFailure>) {
 /// Remove what is left of a settled transaction, in an order in which no part of it can look like
 /// one that still has to be put back.
 fn discard_transaction(transaction_dir: &Path) -> Result<(), String> {
+    let gone = |removed: io::Result<()>| {
+        removed.or_else(|error| {
+            if is_absent(&error) {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })
+    };
     let marked = mark_settled(transaction_dir);
-    let gone = |removed: io::Result<()>| removed.map_or_else(|error| is_absent(&error), |()| true);
-    if gone(fs::remove_file(transaction_dir.join(STAGED_REPLACEMENT)))
-        && gone(fs::remove_dir_all(transaction_dir.join(CLAIMED_DIR)))
-    {
+    let withdrawn = gone(fs::remove_file(transaction_dir.join(STAGED_REPLACEMENT)));
+    if withdrawn.is_ok() && gone(fs::remove_dir_all(transaction_dir.join(CLAIMED_DIR))).is_ok() {
         let _ = fs::remove_dir_all(transaction_dir);
     }
-    if marked.is_err() && is_there(transaction_dir)? {
-        return marked;
+    let settled = marked.and(withdrawn.map_err(|error| error.to_string()));
+    if settled.is_err() && is_there(transaction_dir)? {
+        return settled;
     }
     Ok(())
 }
@@ -1563,8 +1571,52 @@ fn restore_staged_note(
             return Ok(false);
         }
     }
+    if has_moved(vault_root, &staged, earlier_version)? {
+        return Ok(false);
+    }
     put_back(vault_root, &staged, &relative)?;
     Ok(true)
+}
+
+/// Whether the note is somewhere else in the vault or in its trash, by its ID. When the last start
+/// could not remove a copy that was stale, the user can have moved or deleted the note since, so an
+/// empty place proves nothing. Only an earlier version's copy may differ from the note: that one can
+/// be older, and any other is the only copy of its text.
+fn has_moved(vault: &Path, staged: &Path, may_differ: bool) -> Result<bool, String> {
+    let id_of = |path: &Path| {
+        let bytes = fs::read(path)
+            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+        let text = String::from_utf8_lossy(&bytes);
+        Ok::<_, String>(super::frontmatter::parse_note(&text, "").0.id)
+    };
+    let id = id_of(staged)?;
+    if id.is_empty() {
+        return Ok(false);
+    }
+    let app = vault.join(".helixnotes");
+    let trash = app.join("trash");
+    let holds_notes = |entry: &walkdir::DirEntry| {
+        let path = entry.path();
+        entry.depth() == 0
+            || path == app
+            || path.starts_with(&trash)
+            || !path.starts_with(&app) && !super::operations::is_hidden(path)
+    };
+    for entry in walkdir::WalkDir::new(vault)
+        .into_iter()
+        .filter_entry(holds_notes)
+    {
+        let entry = entry.map_err(|error| format!("could not look for the note: {error}"))?;
+        let is_note =
+            entry.file_type().is_file() && entry.path().extension() == Some("md".as_ref());
+        if is_note
+            && id_of(entry.path())? == id
+            && (may_differ || same_bytes(entry.path(), staged)?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Put a note back where it was, beside whatever has taken its place since, or into the holding
@@ -2797,6 +2849,66 @@ pub(crate) mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The clean-up of a stale copy cannot write at all, and the user moves or deletes
+    /// the note before it can.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_could_not_be_removed_brings_no_second_note() {
+        use std::os::unix::fs::PermissionsExt;
+        let text = |id: &str| format!("---\nid: {id}\ntitle: Plan\n---\n\ntext");
+        for (nested, origin, goes_to) in [
+            (false, "Projects/Plan.md", "Areas/Other name.md"),
+            (true, "Projects/Plan.md", "Areas/Other name.md"),
+            (true, "Projects/Plan.md", ".helixnotes/trash/Plan.md"),
+            // This version's, of a note that was put back.
+            (true, "Projects/Plan.md\n", "Areas/Other name.md"),
+        ] {
+            let root = vault("earlier-locked");
+            let note = root.join("Projects/Plan.md");
+            fs::write(&note, text("one")).unwrap();
+            // A note that has nothing to do with it.
+            fs::write(root.join("Areas/Two.md"), text("two")).unwrap();
+            let staged = if nested {
+                staged_transaction_nested(&root, origin, "Plan.md", &text("one"))
+            } else {
+                staged_transaction(&root, "Projects/Plan.md", "Plan.md", &text("one"))
+            };
+            if origin.ends_with('\n') {
+                fs::write(staged.join(STAGED_REPLACEMENT), "new").unwrap();
+            }
+            let allow = |mode| {
+                let mode = fs::Permissions::from_mode(mode);
+                if nested {
+                    fs::set_permissions(staged.join(CLAIMED_DIR), mode.clone()).unwrap();
+                }
+                fs::set_permissions(&staged, mode).unwrap();
+            };
+            allow(0o500);
+            if fs::write(staged.join("probe"), "").is_ok() {
+                eprintln!("skipped: this user can write in a read-only folder");
+                return;
+            }
+            let (restored, failures) = super::sweep_staging(&root, true);
+            assert_eq!(restored, 0);
+            assert_eq!(failures.len(), 1, "{failures:?}");
+
+            let moved = root.join(goes_to);
+            fs::create_dir_all(moved.parent().unwrap()).unwrap();
+            fs::rename(&note, &moved).unwrap();
+            allow(0o700);
+            let (restored, failures) = super::sweep_staging(&root, true);
+            assert!(restored == 0 && failures.is_empty(), "{failures:?}");
+            assert!(!note.exists() && !staged.exists() && moved.exists());
+
+            // Without the note anywhere, the copy is the only one.
+            fs::remove_file(moved).unwrap();
+            staged_transaction(&root, "Projects/Plan.md", "Plan.md", &text("one"));
+            assert_eq!(sweep_staging(&root), 1);
+            assert!(note.exists());
+            fs::remove_dir_all(root).unwrap();
         }
     }
 
