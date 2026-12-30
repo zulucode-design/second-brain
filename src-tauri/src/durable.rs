@@ -29,6 +29,7 @@ pub enum Mode {
 
 pub fn replace(path: &Path, data: &[u8], mode: Mode) -> Result<(), String> {
     let mut options = std::fs::OpenOptions::new();
+    #[expect(clippy::disallowed_methods, reason = "this is the temporary file")]
     options.create_new(true).write(true);
     #[cfg(unix)]
     if mode == Mode::Private {
@@ -63,6 +64,7 @@ pub fn replace(path: &Path, data: &[u8], mode: Mode) -> Result<(), String> {
 }
 
 /// Create a file that nobody ever sees a part of. Fails with `AlreadyExists` if there is one.
+#[expect(clippy::disallowed_methods, reason = "this is the temporary file")]
 pub fn create(path: &Path, data: &[u8]) -> std::io::Result<()> {
     stage(path, Name::Free, |temporary| {
         let mut file = std::fs::OpenOptions::new()
@@ -117,6 +119,7 @@ fn stage(
 }
 
 fn copy_synced(source: &Path, copy: &Path) -> std::io::Result<()> {
+    #[expect(clippy::disallowed_methods, reason = "this is the temporary file")]
     std::fs::copy(source, copy)?;
     // Windows flushes only a file that is open for writing, which a read-only one cannot be.
     #[cfg(windows)]
@@ -174,6 +177,10 @@ pub fn sync_folder_of(_path: &Path) -> std::io::Result<()> {
 ///
 /// The caller syncs the destination's directory.
 #[cfg(not(windows))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the name is claimed first, and the claim is this function's own"
+)]
 pub fn publish_new(source: &Path, destination: &Path) -> std::io::Result<()> {
     match std::fs::hard_link(source, destination) {
         Ok(()) => {
@@ -259,6 +266,10 @@ pub fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
 // shortcut: an empty folder that appears between the two steps is replaced, use the system's own
 // exclusive rename if that proves to matter. A file or a folder with something in it is safe.
 #[cfg(not(windows))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the name was free one step before"
+)]
 fn rename_if_free(source: &Path, destination: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(destination) {
         Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
@@ -270,6 +281,10 @@ fn rename_if_free(source: &Path, destination: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "taking the place of the old file is the purpose"
+)]
 fn atomic_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
     std::fs::rename(source, destination)
 }

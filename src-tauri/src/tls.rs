@@ -28,11 +28,13 @@ pub fn install_crypto_provider() {
 
 /// A client that checks certificates against the operating system's list. See [`build_failure`] for
 /// when there is none.
+#[expect(clippy::disallowed_methods, reason = "this is the helper")]
 pub fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
 }
 
 /// [`client_builder`] for the blocking client.
+#[expect(clippy::disallowed_methods, reason = "this is the helper")]
 pub fn blocking_client_builder() -> reqwest::blocking::ClientBuilder {
     reqwest::blocking::Client::builder()
 }

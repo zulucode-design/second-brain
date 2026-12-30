@@ -487,6 +487,10 @@ where
 
     let transaction_dir = create_staging_dir(&vault)?;
     let replacement = transaction_dir.join(STAGED_REPLACEMENT);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the staging folder is this call's own"
+    )]
     let mut replacement_file = match OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -552,6 +556,10 @@ where
             error,
         );
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the staging folder is this call's own"
+    )]
     if let Err(error) = fs::rename(&source, &recovery_source) {
         return cleanup_before_claim_error(
             &replacement,
@@ -622,6 +630,10 @@ where
         ));
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the name is free since the note was claimed above"
+    )]
     if let Err(error) = fs::rename(&replacement, &source) {
         let restore = restore_recovery_source(&recovery_source, &source);
         let cleanup = remove_owned_file(&replacement, &replacement_identity);
@@ -705,6 +717,10 @@ where
     // whatever stops the app.
     let transaction_dir = create_staging_dir(&vault)?;
     let staged = transaction_dir.join(STAGED_COPY);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the staging folder is this call's own"
+    )]
     let staged_identity = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -727,6 +743,10 @@ where
     let (destination, destination_identity) = match published {
         Ok(published) => published,
         Err(error) => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "only the unpublished copy is in it"
+            )]
             let _ = fs::remove_dir_all(&transaction_dir);
             return Err(error);
         }
@@ -754,6 +774,10 @@ where
             .file_name()
             .unwrap_or_else(|| OsStr::new("recovery.md")),
     );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the staging folder is this call's own"
+    )]
     if let Err(error) = fs::rename(&source, &recovery_source) {
         return cleanup_before_claim_error(
             &destination,
@@ -879,6 +903,10 @@ fn validate_preferred_name(name: &OsStr) -> Result<(), String> {
 /// Shares `claim_free_name`'s policy so a rescued note collides the same way any other
 /// note does, and claims the name by creating it rather than by testing and hoping.
 pub(crate) fn reserve_holding_slot(holding: &Path, name: &OsStr) -> Result<PathBuf, String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the empty file only holds the name, and the caller moves a note onto it"
+    )]
     let reserve = |path: &Path| {
         OpenOptions::new()
             .write(true)
@@ -985,6 +1013,10 @@ fn write_origin_marker(transaction_dir: &Path, vault: &Path, source: &Path) -> R
         .map_err(|_| "The rewrite source escaped the active vault".to_string())?;
     validate_relative_path(relative)?;
     let path = transaction_dir.join(ORIGIN_MARKER);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the staging folder is this call's own"
+    )]
     let mut file = File::create(&path)
         .map_err(|error| format!("Could not record the rewrite source location: {error}"))?;
     let recorded = relative
@@ -1031,6 +1063,10 @@ pub fn sweep_staging(vault_root: &Path) -> usize {
                 continue;
             }
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "no note has its only copy in it any more"
+        )]
         let _ = fs::remove_dir_all(&transaction_dir);
     }
     let _ = fs::remove_dir(&staging);
@@ -1084,6 +1120,10 @@ fn restore_staged_note(vault_root: &Path, transaction_dir: &Path) -> Result<bool
     if origin.exists() {
         return Ok(false);
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the name was free just above, and the staged text is the only copy"
+    )]
     fs::rename(&staged, &origin).map_err(|error| error.to_string())?;
     let _ = sync_directory(&parent);
     Ok(true)
@@ -1105,6 +1145,10 @@ fn validate_directory_rewrite(source: &Path, rewrite: &DirectoryRewrite) -> Resu
 
 fn create_ownership_marker(root: &Path, name: &str, token: &str) -> Result<(), String> {
     let path = root.join(name);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the name has a new id in it, and recovery compares the text with its record"
+    )]
     let mut marker = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1172,6 +1216,7 @@ fn write_directory_manifest(
     let path = transaction_dir.join(DIRECTORY_MANIFEST);
     let temporary_path = transaction_dir.join(DIRECTORY_MANIFEST_TEMP);
     let bytes = serde_json::to_vec(manifest).map_err(|error| error.to_string())?;
+    #[expect(clippy::disallowed_methods, reason = "this is the temporary file")]
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1185,6 +1230,10 @@ fn write_directory_manifest(
         ));
     }
     drop(file);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the transaction folder is this call's own"
+    )]
     if let Err(error) = fs::rename(&temporary_path, &path) {
         let _ = fs::remove_file(&temporary_path);
         return Err(format!(
@@ -1264,6 +1313,10 @@ fn cleanup_before_claim_error<T>(
     error: String,
 ) -> Result<T, String> {
     let result = cleanup_destination_error(destination, identity, error);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the note is still in its place, so no only copy is in it"
+    )]
     let _ = fs::remove_dir_all(transaction_dir);
     result
 }

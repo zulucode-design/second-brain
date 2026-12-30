@@ -36,6 +36,10 @@ fn append(path: &std::path::Path, sample: &mut serde_json::Value) {
             chrono::Utc::now().timestamp_millis().into(),
         );
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a log for developers that only grows"
+    )]
     let written = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

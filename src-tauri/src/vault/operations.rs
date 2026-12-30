@@ -2900,6 +2900,10 @@ pub fn permanent_delete(vault_path: &str, path: &str) -> Result<(), String> {
         None
     };
     if p.is_dir() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the user deletes this item of the trash for good"
+        )]
         fs::remove_dir_all(p).map_err(|e| e.to_string())?;
     } else {
         fs::remove_file(p).map_err(|e| e.to_string())?;
@@ -2925,6 +2929,7 @@ pub fn permanent_delete(vault_path: &str, path: &str) -> Result<(), String> {
 pub fn empty_trash(vault_path: &str) -> Result<(), String> {
     let trash_dir = helixnotes_dir(vault_path).join("trash");
     if trash_dir.exists() {
+        #[expect(clippy::disallowed_methods, reason = "the user empties the trash")]
         fs::remove_dir_all(&trash_dir).map_err(|e| e.to_string())?;
         fs::create_dir_all(&trash_dir).map_err(|e| e.to_string())?;
     }

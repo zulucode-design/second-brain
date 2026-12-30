@@ -406,6 +406,10 @@ impl SearchIndex {
         let fields = build_search_schema();
         let schema = fields.schema.clone();
 
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "every folder here holds an index, which is made from the notes and rebuilt"
+        )]
         let index = {
             // No in-vault fallback: an index inside a synced vault is the situation this
             // whole layout exists to prevent, so a machine with nowhere to put it fails

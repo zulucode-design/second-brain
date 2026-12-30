@@ -4,6 +4,7 @@ fn link_windows_common_controls() {
         std::env::var_os("OUT_DIR").expect("Cargo did not provide an OUT_DIR"),
     )
     .join("common-controls-v6.manifest");
+    #[expect(clippy::disallowed_methods, reason = "a build output in OUT_DIR")]
     std::fs::write(
         &manifest_path,
         concat!(

@@ -1,0 +1,36 @@
+# Calls that have a safe helper in this crate. `pnpm lint:rust` fails on a new one.
+#
+# Tests may use them all: `src/lib.rs` allows it for the test build, and the same run checks the
+# build without tests. Code that needs a raw call carries
+# `#[expect(clippy::disallowed_methods, reason = "...")]` on the smallest item or statement. That
+# fails in turn once the call is gone.
+#
+# Clippy cannot ban `Client::default()`, and does not look into `extern` functions.
+disallowed-methods = [
+  { path = "std::fs::write", reason = "a crash leaves half a file under that name: use durable::replace, or durable::create for a new file" },
+  { path = "std::fs::File::create", reason = "it empties the file that is there: use durable::replace, or durable::create for a new file" },
+  { path = "std::fs::File::create_new", reason = "a crash leaves half a file under that name: use durable::replace, or durable::create for a new file" },
+  { path = "std::fs::OpenOptions::create", reason = "a crash leaves half a file under that name: use durable::replace, or durable::create for a new file" },
+  { path = "std::fs::OpenOptions::create_new", reason = "a crash leaves half a file under that name: use durable::replace, or durable::create for a new file" },
+  { path = "std::fs::OpenOptions::truncate", reason = "it empties the file that is there: use durable::replace, or durable::create for a new file" },
+  { path = "std::fs::copy", reason = "a crash leaves half a copy: use durable::copy, or durable::copy_new to a name that must be free" },
+  { path = "std::fs::rename", reason = "it replaces what is there: use durable::rename_new, or durable::replace to do that on purpose" },
+  { path = "std::fs::remove_dir_all", reason = "it deletes for good and at any depth: move user data to the trash, and give the reason why the folder is the app's own" },
+  { path = "tokio::fs::write", reason = "a crash leaves half a file under that name: use durable::replace, or durable::create for a new file, in spawn_blocking" },
+  { path = "tokio::fs::copy", reason = "a crash leaves half a copy: use durable::copy, or durable::copy_new to a name that must be free, in spawn_blocking" },
+  { path = "tokio::fs::rename", reason = "it replaces what is there: use durable::rename_new, or durable::replace to do that on purpose, in spawn_blocking" },
+  { path = "tokio::fs::remove_dir_all", reason = "it deletes for good and at any depth: move user data to the trash, and give the reason why the folder is the app's own" },
+  { path = "tokio::fs::File::create", reason = "it empties the file that is there: use durable::replace, or durable::create for a new file, in spawn_blocking" },
+  { path = "tokio::fs::File::create_new", reason = "a crash leaves half a file under that name: use durable::replace, or durable::create for a new file, in spawn_blocking" },
+  { path = "tokio::fs::OpenOptions::create", reason = "a crash leaves half a file under that name: use durable::replace, or durable::create for a new file, in spawn_blocking" },
+  { path = "tokio::fs::OpenOptions::create_new", reason = "a crash leaves half a file under that name: use durable::replace, or durable::create for a new file, in spawn_blocking" },
+  { path = "tokio::fs::OpenOptions::truncate", reason = "it empties the file that is there: use durable::replace, or durable::create for a new file, in spawn_blocking" },
+  { path = "reqwest::get", reason = "its TLS setup is explained in tls.rs: use tls::client_builder, or tls::local_client_builder for a service on this machine" },
+  { path = "reqwest::Client::new", reason = "its TLS setup is explained in tls.rs: use tls::client_builder, or tls::local_client_builder for a service on this machine" },
+  { path = "reqwest::Client::builder", reason = "its TLS setup is explained in tls.rs: use tls::client_builder, or tls::local_client_builder for a service on this machine" },
+  { path = "reqwest::ClientBuilder::new", reason = "its TLS setup is explained in tls.rs: use tls::client_builder, or tls::local_client_builder for a service on this machine" },
+  { path = "reqwest::blocking::get", reason = "its TLS setup is explained in tls.rs: use tls::blocking_client_builder, or tls::local_blocking_client_builder for a service on this machine" },
+  { path = "reqwest::blocking::Client::new", reason = "its TLS setup is explained in tls.rs: use tls::blocking_client_builder, or tls::local_blocking_client_builder for a service on this machine" },
+  { path = "reqwest::blocking::Client::builder", reason = "its TLS setup is explained in tls.rs: use tls::blocking_client_builder, or tls::local_blocking_client_builder for a service on this machine" },
+  { path = "reqwest::blocking::ClientBuilder::new", reason = "its TLS setup is explained in tls.rs: use tls::blocking_client_builder, or tls::local_blocking_client_builder for a service on this machine" },
+]

@@ -139,6 +139,10 @@ fn create_backup_of_kind(
 }
 
 fn write_archive(vault: &Path, archive: &Path, include_attachments: bool) -> Result<(), String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the archive has a temporary name until it is whole"
+    )]
     let file = fs::File::create_new(archive)
         .map_err(|error| format!("Failed to create backup file: {error}"))?;
     let mut zip = zip::ZipWriter::new(file);
@@ -818,6 +822,10 @@ fn remove_journal(path: &Path) -> Result<(), String> {
 
 /// Recursively delete a journal-named stage or rollback directory next to its vault, and
 /// nothing else.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the check above it lets only the restore's own folders through"
+)]
 fn remove_restore_dir(path: &Path, vault_parent: Option<&Path>) -> Result<(), String> {
     let named = path.parent() == vault_parent
         && path
@@ -1097,6 +1105,10 @@ fn extract_and_validate_with(
                 fs::create_dir_all(parent).map_err(|e| format!("Cannot stage backup path: {e}"))?;
             }
             before_file_write(&destination)?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the stage is a folder of this restore, which is moved into the vault once it is whole"
+            )]
             let mut output = fs::File::create(&destination)
                 .map_err(|e| format!("Cannot stage backup file: {e}"))?;
             std::io::copy(&mut entry, &mut output)

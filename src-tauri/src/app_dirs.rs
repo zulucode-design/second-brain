@@ -43,6 +43,10 @@ pub fn migrate_legacy_dirs() -> Result<(), String> {
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the marker is empty, so there is no half of it"
+)]
 fn migrate(config_home: &Path, data_home: &Path) -> io::Result<()> {
     let config_root = config_home.join(APP_ID);
     let machine_root = data_home.join(APP_ID);

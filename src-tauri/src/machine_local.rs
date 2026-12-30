@@ -139,6 +139,10 @@ pub(crate) fn vault_id(vault_path: &Path) -> Result<String, String> {
     // settle: has anyone started a claim here at all? Only one process is ever the creator,
     // so only it may write into a file no one else can be holding — which is what keeps a
     // lockless filesystem working exactly as it did before locks existed.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ADR 0006: whoever creates this file decides the identity, and an empty one is taken over"
+    )]
     match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -455,6 +459,10 @@ pub fn migrate(vault_path: &Path) -> Result<(), String> {
 
     // Derived state is deleted rather than moved: the index rebuilds from the notes, and
     // carrying a stale copy across would only delay the rebuild.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the index is made from the notes and rebuilt"
+    )]
     let _ = std::fs::remove_dir_all(metadata_dir.join("search_index"));
     let _ = std::fs::remove_file(metadata_dir.join("search_index.version"));
     let _ = std::fs::remove_file(metadata_dir.join("repair_issues.json.tmp"));
@@ -556,6 +564,10 @@ fn move_path(source: &Path, destination: &Path) -> Result<(), String> {
 /// caller has already reserved that path and owns it. Reusing `move_path` here would see
 /// the reservation, decide the move had already happened, and delete the source.
 fn move_onto(source: &Path, destination: &Path) -> Result<(), String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the caller holds the name, by an empty file or by having looked"
+    )]
     if std::fs::rename(source, destination).is_ok() {
         return Ok(());
     }
@@ -564,6 +576,10 @@ fn move_onto(source: &Path, destination: &Path) -> Result<(), String> {
 
 /// The destination gets its name once all of it is there: `move_path` takes one that exists for a
 /// finished move, and deletes the source.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the caller holds the name, by an empty file or by having looked"
+)]
 fn move_by_copy(source: &Path, destination: &Path) -> Result<(), String> {
     let copy = destination.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4()));
     copy_recursively(source, &copy)
@@ -575,6 +591,10 @@ fn move_by_copy(source: &Path, destination: &Path) -> Result<(), String> {
     remove_any(source).map_err(|error| format!("Could not clear migrated vault state: {error}"))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "only given state that was moved, or an unfinished copy of it"
+)]
 fn remove_any(path: &Path) -> std::io::Result<()> {
     if path.is_dir() {
         std::fs::remove_dir_all(path)
