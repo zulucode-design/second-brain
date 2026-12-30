@@ -119,9 +119,20 @@ fn entry_path(vault_path: &Path, note_id: &str) -> Result<PathBuf, String> {
 /// Read one note's entry. A missing entry is not an error: it means the note has never
 /// been published, which is where every note starts.
 pub fn load(vault_path: &Path, note_id: &str) -> Option<MapEntry> {
-    let path = entry_path(vault_path, note_id).ok()?;
-    let contents = std::fs::read_to_string(path).ok()?;
-    match serde_json::from_str(&contents) {
+    read(vault_path, note_id).ok().flatten()
+}
+
+/// [`load`], with an entry that is there but cannot be read as an error.
+fn read(vault_path: &Path, note_id: &str) -> Result<Option<MapEntry>, String> {
+    let Ok(path) = entry_path(vault_path, note_id) else {
+        return Ok(None);
+    };
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Cannot read the Notion map entry: {error}")),
+    };
+    Ok(match serde_json::from_str(&contents) {
         Ok(entry) => Some(entry),
         Err(error) => {
             // A damaged entry reads as absent, which sends the note down the create path.
@@ -131,7 +142,7 @@ pub fn load(vault_path: &Path, note_id: &str) -> Option<MapEntry> {
             log::warn!("Ignoring an unreadable Notion map entry for {note_id}: {error}");
             None
         }
-    }
+    })
 }
 
 pub fn save(vault_path: &Path, note_id: &str, entry: &MapEntry) -> Result<(), String> {
@@ -158,7 +169,7 @@ pub fn remove(vault_path: &Path, note_id: &str) -> Result<(), String> {
 /// note existed. A note that was never published has nothing to trash, so its entry is
 /// removed outright rather than left as a tombstone for a page that does not exist.
 pub fn tombstone(vault_path: &Path, note_id: &str) -> Result<(), String> {
-    let Some(mut entry) = load(vault_path, note_id) else {
+    let Some(mut entry) = read(vault_path, note_id)? else {
         return Ok(());
     };
 
@@ -176,7 +187,7 @@ pub fn tombstone(vault_path: &Path, note_id: &str) -> Result<(), String> {
 /// the whole move design exists to protect. Letting the page be trashed and recreated
 /// instead would give a new page id for a note that never actually left.
 pub fn restore(vault_path: &Path, note_id: &str) -> Result<(), String> {
-    let Some(mut entry) = load(vault_path, note_id) else {
+    let Some(mut entry) = read(vault_path, note_id)? else {
         return Ok(());
     };
 
