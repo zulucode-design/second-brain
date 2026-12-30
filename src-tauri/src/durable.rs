@@ -119,6 +119,74 @@ pub fn publish_new(source: &Path, destination: &Path) -> std::io::Result<()> {
     move_file(source, destination, 0)
 }
 
+/// Give a folder another name or place in one step, and only if that name is free: otherwise this
+/// fails with `AlreadyExists`. `fs::rename` would take the place of an empty folder.
+#[cfg(target_os = "linux")]
+pub fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::ffi::{c_char, c_int, c_uint, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    const AT_FDCWD: c_int = -100;
+    const RENAME_NOREPLACE: c_uint = 1;
+    const EINVAL: i32 = 22;
+    const ENOSYS: i32 = 38;
+
+    extern "C" {
+        fn renameat2(
+            source_dir: c_int,
+            source: *const c_char,
+            destination_dir: c_int,
+            destination: *const c_char,
+            flags: c_uint,
+        ) -> c_int;
+    }
+
+    let from = CString::new(source.as_os_str().as_bytes())?;
+    let to = CString::new(destination.as_os_str().as_bytes())?;
+    // SAFETY: both strings are NUL-terminated and remain alive for the call.
+    let result = unsafe {
+        renameat2(
+            AT_FDCWD,
+            from.as_ptr(),
+            AT_FDCWD,
+            to.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        // Some network and FUSE filesystems do not know the flag.
+        Some(EINVAL | ENOSYS) => rename_if_free(source, destination),
+        _ => Err(error),
+    }
+}
+
+#[cfg(windows)]
+pub fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
+    move_file(source, destination, 0)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+pub fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
+    rename_if_free(source, destination)
+}
+
+// shortcut: an empty folder that appears between the two steps is replaced, use the system's own
+// exclusive rename if that proves to matter. A file or a folder with something in it is safe.
+#[cfg(not(windows))]
+fn rename_if_free(source: &Path, destination: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(destination) {
+        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::rename(source, destination)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(not(windows))]
 fn atomic_replace(source: &Path, destination: &Path) -> Result<(), String> {
     std::fs::rename(source, destination).map_err(|error| error.to_string())
@@ -233,6 +301,47 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read(&free).unwrap(), b"new");
         assert!(!source.exists());
         assert_eq!(entries(&dir), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rename_new_moves_a_folder_and_refuses_a_name_that_is_taken() {
+        type Rename = fn(&Path, &Path) -> std::io::Result<()>;
+        let renames: &[Rename] = &[
+            rename_new,
+            #[cfg(not(windows))]
+            rename_if_free,
+        ];
+        for rename in renames {
+            let dir = scratch();
+            let (kit, set) = (dir.join("Kit"), dir.join("Set"));
+            for folder in [&kit, &set] {
+                std::fs::create_dir(folder).unwrap();
+            }
+            std::fs::write(kit.join("note.md"), "text").unwrap();
+
+            // An empty folder, which `fs::rename` replaces on Unix.
+            let error = rename(&kit, &set).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            assert!(kit.join("note.md").exists());
+
+            std::fs::remove_dir(&set).unwrap();
+            rename(&kit, &set).unwrap();
+            assert!(set.join("note.md").exists());
+            assert_eq!(entries(&dir), 1);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Only the case of a name changes. Where that names the same folder, it is not in its own way.
+    #[cfg(windows)]
+    #[test]
+    fn rename_new_changes_the_case_of_a_name() {
+        let dir = scratch();
+        std::fs::create_dir(dir.join("notes")).unwrap();
+        rename_new(&dir.join("notes"), &dir.join("Notes")).unwrap();
+        let name = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+        assert_eq!(name.file_name(), "Notes");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

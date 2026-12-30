@@ -20,7 +20,7 @@ const EIO: c_int = 5;
 const ENOSPC: c_int = 28;
 const AT_FDCWD: c_int = -100;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy)]
 pub enum Fault {
     None,
     /// Step n fails with an I/O error, or for a write with a full disk after half of the bytes.
@@ -28,6 +28,8 @@ pub enum Fault {
     /// The process dies in step n: that step and all later ones do nothing, except that a write
     /// leaves half of its bytes.
     Kill(usize),
+    /// Another program does this right before each step, which it is told of.
+    Meanwhile(fn(&str)),
 }
 
 /// The files under the watched roots: `None` for a directory.
@@ -174,6 +176,10 @@ fn turn(what: &str, paths: &[Option<PathBuf>]) -> Turn {
             Fault::Error(at) if at == watch.steps.len() => Turn::Fail,
             Fault::Kill(at) if at == watch.steps.len() && half => Turn::Half,
             Fault::Kill(at) if at <= watch.steps.len() => Turn::Fail,
+            Fault::Meanwhile(act) => {
+                act(watch.steps.last().expect("just added"));
+                Turn::Go(true)
+            }
             _ => Turn::Go(true),
         }
     });
@@ -301,6 +307,7 @@ hook!("chmod", fn chmod(path: *const c_char, mode: u32) -> c_int, -1, [path_of(p
 hook!("chmod", fn fchmod(fd: c_int, mode: u32) -> c_int, -1, [path_of_fd(fd)]);
 hook!("resize", fn ftruncate64(fd: c_int, size: i64) -> c_int, -1, [path_of_fd(fd)]);
 hook!("rename", fn rename(from: *const c_char, to: *const c_char) -> c_int, -1, [path_of(from), path_of(to)]);
+hook!("rename", fn renameat2(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: u32) -> c_int, -1, [path_at(from_dir, from), path_at(to_dir, to)]);
 hook!("link", fn link(from: *const c_char, to: *const c_char) -> c_int, -1, [path_of(from), path_of(to)]);
 hook!("link", fn linkat(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: c_int) -> c_int, -1, [path_at(from_dir, from), path_at(to_dir, to)]);
 hook!("symlink", fn symlink(target: *const c_char, path: *const c_char) -> c_int, -1, [path_of(path)]);
@@ -383,7 +390,7 @@ mod tests {
     #[test]
     fn every_file_call_of_std_is_a_step() {
         type Call = fn(&Path) -> std::io::Result<()>;
-        let calls: [(&str, Call); 24] = [
+        let calls: [(&str, Call); 25] = [
             ("read", |at| fs::read(at.join("one")).map(drop)),
             ("read_to_string", |at| {
                 fs::read_to_string(at.join("one")).map(drop)
@@ -441,6 +448,9 @@ mod tests {
             }),
             ("remove_file", |at| fs::remove_file(at.join("one"))),
             ("remove_dir_all", |at| fs::remove_dir_all(at.join("full"))),
+            ("durable::rename_new", |at| {
+                crate::durable::rename_new(&at.join("full"), &at.join("new"))
+            }),
             ("durable::replace", |at| {
                 crate::durable::replace(&at.join("one"), b"x", crate::durable::Mode::Shared)
                     .map_err(std::io::Error::other)

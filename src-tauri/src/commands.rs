@@ -434,7 +434,8 @@ fn reindex_moved_note_now(
     )
 }
 
-fn rebuild_search_now(
+/// Bring the index up to a notebook change, which can touch many paths. Only what differs is read.
+fn reconcile_search_now(
     state: &State<'_, AppState>,
     vault_path: &str,
     paths: Vec<String>,
@@ -447,12 +448,13 @@ fn rebuild_search_now(
     let Some(search) = search else {
         return Ok(());
     };
-    rebuild_or_compare_again(
+    let outcome = search.reconcile(vault_path);
+    publish_search_outcome(
         state,
         vault_path,
-        &search,
         paths,
-        "Full search rebuild failed",
+        outcome,
+        "Search index update failed",
     )
 }
 
@@ -1019,31 +1021,43 @@ pub fn rename_notebook(
         .lock()
         .map_err(|error| error.to_string())?;
     refuse_while_catching_up(&state)?;
-    let vault_path = &active_vault(&state)?;
-    let active_note = match active_note_path.as_ref() {
-        Some(active) => {
-            let suffix = active
-                .strip_prefix(&path)
-                .ok_or("Active note is not inside the notebook being renamed")?
-                .to_string();
-            Some((suffix, operations::read_note(vault_path, active)?))
+    let vault_path = active_vault(&state)?;
+    let renamed = operations::rename_notebook_with_active(
+        &vault_path,
+        &path,
+        &new_name,
+        active_note_path.as_deref(),
+    );
+    finish_notebook_relocation(&state, &vault_path, "rename-notebook", vec![path], renamed)
+}
+
+/// Tell the indexes of a notebook that has moved, or record the repair a failed move left. `paths`
+/// name the move in that record, the notebook's old path first.
+fn finish_notebook_relocation(
+    state: &State<'_, AppState>,
+    vault_path: &str,
+    operation: &str,
+    paths: Vec<String>,
+    relocated: Result<operations::MoveNotebookOutcome, String>,
+) -> Result<RelocationOutcome, String> {
+    let operations::MoveNotebookOutcome { path, active_note } = match relocated {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            record_transaction_repair_if_needed(state, vault_path, operation, paths, &error);
+            return Err(error);
         }
-        None => None,
     };
-    let renamed = operations::rename_notebook(vault_path, &path, &new_name)?;
-    reconcile_semantic_now(&state, vault_path);
-    let note = active_note.map(|(suffix, mut note)| {
-        note.path = format!("{renamed}{suffix}");
-        note
-    });
-    let authoritative_path = note
-        .as_ref()
-        .map(|value| value.path.clone())
-        .unwrap_or(renamed);
+    let mut warnings = Vec::new();
+    record_projection_warning(
+        &mut warnings,
+        "Search projection",
+        reconcile_search_now(state, vault_path, vec![paths[0].clone(), path.clone()]),
+    );
+    reconcile_semantic_now(state, vault_path);
     Ok(RelocationOutcome {
-        path: authoritative_path,
-        note,
-        warnings: Vec::new(),
+        path: active_note.as_ref().map_or(path, |note| note.path.clone()),
+        note: active_note,
+        warnings,
     })
 }
 
@@ -1068,47 +1082,14 @@ pub fn move_notebook(
             .clone()
     };
 
-    let moved = match operations::move_notebook_with_active(
+    let moved = operations::move_notebook_with_active(
         &vault_path,
         &notebook_path,
         &dest_parent,
         active_note_path.as_deref(),
-    ) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            record_transaction_repair_if_needed(
-                &state,
-                &vault_path,
-                "move-notebook",
-                vec![notebook_path.clone(), dest_parent],
-                &error,
-            );
-            return Err(error);
-        }
-    };
-    let new_full_path = moved.path;
-    let note = moved.active_note;
-    let mut warnings = Vec::new();
-    record_projection_warning(
-        &mut warnings,
-        "Search projection",
-        rebuild_search_now(
-            &state,
-            &vault_path,
-            vec![notebook_path, new_full_path.clone()],
-        ),
     );
-    reconcile_semantic_now(&state, &vault_path);
-    let authoritative_path = note
-        .as_ref()
-        .map(|value| value.path.clone())
-        .unwrap_or(new_full_path);
-
-    Ok(RelocationOutcome {
-        path: authoritative_path,
-        note,
-        warnings,
-    })
+    let paths = vec![notebook_path, dest_parent];
+    finish_notebook_relocation(&state, &vault_path, "move-notebook", paths, moved)
 }
 
 #[tauri::command]
@@ -1534,7 +1515,10 @@ mod lock_order_tests {
             running.join().unwrap().unwrap();
             assert!(changed, "the command changed no file");
             assert!(waiting, "the command does not use the semantic index");
-            assert!(free, "the config lock is held while the index is waited for");
+            assert!(
+                free,
+                "the config lock is held while the index is waited for"
+            );
         });
         std::fs::remove_dir_all(vault).unwrap();
     }
@@ -1579,6 +1563,131 @@ mod lock_order_tests {
                 delete_note(state, note.to_string_lossy().into_owned())
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod notebook_rename_tests {
+    use super::*;
+
+    /// A vault with `Projects/kit`, `Projects/kit/Deep` and a note in each, open in an app.
+    fn app() -> (tauri::App<tauri::test::MockRuntime>, PathBuf) {
+        let vault =
+            std::env::temp_dir().join(format!("sb-notebook-rename-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(vault.join("Projects/kit/Deep")).unwrap();
+        std::fs::create_dir_all(vault.join("Projects/kitchen")).unwrap();
+        let vault = crate::vault::path::canonicalize(&vault, "test vault").unwrap();
+        let root = vault.to_str().unwrap();
+        operations::ensure_vault_structure(root).unwrap();
+        for (note, body) in [
+            ("Projects/kit/Plan.md", "zebra [[Projects/kit/Deep/Idea]]"),
+            ("Projects/kit/Deep/Idea.md", "giraffe"),
+            (
+                "Areas/One.md",
+                "[[Projects/kit/Plan]] [[Projects/kit/Deep/Idea|the idea]] [[Projects/kitchen/Sink]] [[Plan]]",
+            ),
+        ] {
+            let text = format!("---\nid: {note}\ntitle: A\ncategory: Projects\n---\n{body}\n");
+            std::fs::write(vault.join(note), text).unwrap();
+        }
+        for (notebook, icon) in [
+            ("Projects/kit", "box"),
+            ("Projects/kit/Deep", "gem"),
+            ("Projects/kitchen", "pan"),
+        ] {
+            operations::set_notebook_icon(root, notebook, Some(icon)).unwrap();
+        }
+        operations::add_quick_access(root, "Projects/kit/Deep/Idea.md").unwrap();
+        let search = SearchIndex::new_in_memory().unwrap();
+        search.rebuild(root).unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(AppState::new(AppConfig {
+            active_vault: Some(root.to_string()),
+            ..Default::default()
+        }));
+        *app.state::<AppState>().search_index.lock().unwrap() = Some(std::sync::Arc::new(search));
+        (app, vault)
+    }
+
+    fn check_renaming_to(name: &str) {
+        let (app, vault) = app();
+        let root = vault.to_str().unwrap();
+        let at = |path: &str| {
+            let path: PathBuf = path.split('/').collect();
+            vault.join(path).to_string_lossy().into_owned()
+        };
+        let before = operations::read_note(root, &at("Projects/kit/Plan.md")).unwrap();
+
+        let outcome = rename_notebook(
+            app.state(),
+            at("Projects/kit"),
+            name.into(),
+            Some(at("Projects/kit/Plan.md")),
+        )
+        .unwrap();
+
+        let plan = format!("Projects/{name}/Plan.md");
+        let idea = format!("Projects/{name}/Deep/Idea.md");
+        assert_eq!(outcome.warnings, [""; 0]);
+        assert_eq!(outcome.path, at(&plan));
+        let open = outcome.note.unwrap();
+        assert_eq!(open.path, at(&plan));
+        assert_eq!(open.meta.id, before.meta.id);
+        let names: Vec<_> = std::fs::read_dir(vault.join("Projects"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(
+            names.contains(&name.to_string()) && names.len() == 2,
+            "{names:?}"
+        );
+
+        let icons = operations::load_notebook_icons(root).unwrap();
+        let icon = |notebook: &str| icons.get(notebook).map(String::as_str);
+        assert_eq!(icon(&format!("Projects/{name}")), Some("box"));
+        assert_eq!(icon(&format!("Projects/{name}/Deep")), Some("gem"));
+        assert_eq!(icon("Projects/kitchen"), Some("pan"));
+        assert_eq!(icons.len(), 3, "{icons:?}");
+
+        let pinned = operations::get_quick_access_notes(root).unwrap();
+        assert_eq!(pinned.len(), 1, "the Quick Access note is not found");
+        assert_eq!(pinned[0].relative_path, idea);
+
+        let text = std::fs::read_to_string(vault.join("Areas/One.md")).unwrap();
+        let links = format!(
+            "[[Projects/{name}/Plan]] [[Projects/{name}/Deep/Idea|the idea]] [[Projects/kitchen/Sink]] [[Plan]]"
+        );
+        assert!(text.contains(&links), "{text}");
+        assert!(open
+            .content
+            .contains(&format!("[[Projects/{name}/Deep/Idea]]")));
+
+        let search = app.state::<AppState>().search_index.lock().unwrap().clone();
+        let found = search.unwrap().search("giraffe", 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, at(&idea));
+        std::fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn a_renamed_notebook_keeps_its_icons_quick_access_notes_and_links() {
+        check_renaming_to("Set");
+    }
+
+    /// Windows takes the two names for the same folder.
+    #[test]
+    fn a_notebook_whose_name_only_changes_in_case_keeps_them_too() {
+        check_renaming_to("Kit");
+    }
+
+    #[test]
+    fn a_notebook_does_not_take_the_name_of_another_one() {
+        let (app, vault) = app();
+        let kit = vault.join("Projects/kit").to_string_lossy().into_owned();
+        let error = rename_notebook(app.state(), kit, "kitchen".into(), None).unwrap_err();
+        assert_eq!(error, "A notebook with that name already exists");
+        assert!(vault.join("Projects/kit/Plan.md").is_file());
+        std::fs::remove_dir_all(vault).unwrap();
     }
 }
 

@@ -28,7 +28,7 @@ pub type App = tauri::App<tauri::test::MockRuntime>;
 
 /// Every file of the vault and of its machine-local state by portable path, with ids and times
 /// that differ from run to run replaced. A folder has no text.
-type Tree = BTreeMap<String, Option<String>>;
+pub type Tree = BTreeMap<String, Option<String>>;
 
 const MACHINE: &str = "machine/";
 const STAGING: &str = ".helixnotes/staging/";
@@ -83,7 +83,7 @@ const STATE: [(&str, &str); 5] = [
     ),
     (
         ".helixnotes/notebook_icons.json",
-        r#"{"Areas":"star","Projects/Kit":"box"}"#,
+        r#"{"Areas":"star","Projects/Kit":"box","Projects/Kit/Deep":"gem"}"#,
     ),
     (
         ".helixnotes/notion/id-Plan.json",
@@ -401,14 +401,30 @@ fn check(
 /// What the next start makes of files that a run left, by whether the run may have done nothing.
 type Settled = BTreeMap<(bool, Tree), Vec<String>>;
 
+/// Run `operation` in a vault where `meanwhile` acts before each step, and return what the
+/// operation says and what is then in the vault.
+pub fn run_beside(
+    name: &str,
+    meanwhile: fn(&str),
+    operation: impl Fn(&Vault) -> Result<(), String>,
+) -> (Result<(), String>, Tree, Tree) {
+    let app = Rc::new(tauri::test::mock_app());
+    app.manage(AppState::new(AppConfig::default()));
+    let vault = Vault::new(name, &app);
+    let before = vault.tree();
+    let fault = Fault::Meanwhile(meanwhile);
+    let said = watch(&vault.roots(), fault, false, || operation(&vault)).result;
+    (said, before, vault.tree())
+}
+
 /// Sweep `operation`, after `prepare` has set the vault up for it, and hold what it finds against
-/// `known`. Set `SWEEP_PRINT` to see every case.
+/// `known`. Returns the vault as it is when no step fails. Set `SWEEP_PRINT` to see every case.
 pub fn sweep(
     name: &str,
     prepare: impl Fn(&Vault),
     operation: impl Fn(&Vault) -> Result<(), String>,
     known: &[Known],
-) {
+) -> Tree {
     let app = Rc::new(tauri::test::mock_app());
     app.manage(AppState::new(AppConfig::default()));
     let vault = Vault::new(name, &app);
@@ -483,4 +499,5 @@ pub fn sweep(
             known.why,
         );
     }
+    after
 }

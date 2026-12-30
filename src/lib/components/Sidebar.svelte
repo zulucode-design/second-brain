@@ -20,6 +20,7 @@
 		rootNoteCount,
 		notebookSortMode,
 		notebookOrder,
+		noteOrder,
 		unfiledNotes
 	} from '$lib/stores/app';
 	import { getNotebooks, getAllTags, createNotebook, deleteNotebook, renameNotebook, moveNotebook, getNotebookIcons, setNotebookIcon, saveAttachment, getQuickAccess, addQuickAccess, removeQuickAccess, emptyTrash, moveNote, countRootNotes } from '$lib/api';
@@ -326,6 +327,16 @@
 		await focusNewNotebookInput();
 	}
 
+	/** Follow a notebook that now has another path, in what the sidebar keeps by path. */
+	function followNotebook(oldPath: string, newPath: string) {
+		const follow = (p: string) => p === oldPath || isDescendant(p, oldPath) ? newPath + p.slice(oldPath.length) : p;
+		$collapsedNotebooks = $collapsedNotebooks.map(follow);
+		const followKeys = (order: Record<string, number>) => Object.fromEntries(Object.entries(order).map(([p, position]) => [follow(p), position]));
+		$notebookOrder = followKeys($notebookOrder);
+		$noteOrder = followKeys($noteOrder);
+		if ($activeNotebook && follow($activeNotebook.path) !== $activeNotebook.path) selectAllNotes();
+	}
+
 	async function handleRename(nb: NotebookEntry) {
 		if (!notebookUiPolicy(nb.relative_path).rename) return;
 		if (!editValue.trim() || editValue.trim() === nb.name) {
@@ -335,15 +346,20 @@
 		try {
 			const activePath = $activeNotePath;
 			const relocatesActive = !!activePath && isDescendant(activePath, nb.path);
-			const renamedPath = relocatesActive
-				? await onRelocateActiveDocument(
+			let renamedPath: string | null;
+			if (relocatesActive) {
+				const newNotePath = await onRelocateActiveDocument(
 					activePath!,
 					'Renaming the notebook',
 					() => renameNotebook(nb.path, editValue.trim(), activePath),
-				)
-				: (await renameNotebook(nb.path, editValue.trim())).path;
+				);
+				renamedPath = newNotePath && newNotePath.slice(0, nb.path.length - activePath!.length);
+			} else {
+				renamedPath = (await renameNotebook(nb.path, editValue.trim())).path;
+			}
 			if (!renamedPath) return;
 			editingNotebook = null;
+			followNotebook(nb.path, renamedPath);
 			await refresh();
 		} catch (e) {
 			console.error('Failed to rename:', e);
@@ -452,16 +468,7 @@
 			} else {
 				newBasePath = (await moveNotebook(srcPath, destPath)).path;
 			}
-			// Update collapsedNotebooks paths
-			$collapsedNotebooks = $collapsedNotebooks.map(p => {
-				if (p === srcPath) return newBasePath;
-				if (isDescendant(p, srcPath)) return newBasePath + p.slice(srcPath.length);
-				return p;
-			});
-			// Update active notebook/note if inside the moved notebook
-			if ($activeNotebook?.path === srcPath || isDescendant($activeNotebook?.path ?? '', srcPath)) {
-				selectAllNotes();
-			}
+			followNotebook(srcPath, newBasePath);
 			$notebookIcons = await getNotebookIcons();
 			await refresh();
 		} catch (e) {
@@ -581,24 +588,7 @@
 				} else {
 					newPath = (await moveNotebook(srcPath, targetParent)).path;
 				}
-				// Migrate paths in collapsedNotebooks
-				$collapsedNotebooks = $collapsedNotebooks.map(p => {
-					if (p === srcPath) return newPath;
-					if (isDescendant(p, srcPath)) return newPath + p.slice(srcPath.length);
-					return p;
-				});
-				// Migrate paths in notebookOrder
-				const migrated: Record<string, number> = {};
-				for (const [p, v] of Object.entries($notebookOrder)) {
-					if (p === srcPath) migrated[newPath] = v;
-					else if (isDescendant(p, srcPath)) migrated[newPath + p.slice(srcPath.length)] = v;
-					else migrated[p] = v;
-				}
-				$notebookOrder = migrated;
-				// Update active notebook/note
-				if ($activeNotebook?.path === srcPath || isDescendant($activeNotebook?.path ?? '', srcPath)) {
-					selectAllNotes();
-				}
+				followNotebook(srcPath, newPath);
 				$notebookIcons = await getNotebookIcons();
 				await refresh();
 				actualSrcPath = newPath;

@@ -1,6 +1,6 @@
 //! The swept commands. A command that is not here is in the lists of `registry.rs`.
 
-use super::sweep::{sweep, Known, Vault};
+use super::sweep::{run_beside, sweep, Known, Vault};
 use crate::commands;
 use crate::vault::operations;
 
@@ -19,6 +19,9 @@ const LITTER: Known = Known {
     why: "no issue yet: no start looks for the hidden temporaries of `durable::replace` in the \
           folders of notes. Sync ignores them",
 };
+
+const MARKER_FIRST: &str = "no issue yet: the marker is written before the record that names it";
+const MARKER_LAST: &str = "no issue yet: the marker outlives the record that names it by one step";
 
 const ONE_DELETE: &str =
     "no issue yet: a file made by `write_new_file_durable` first has a second \
@@ -68,22 +71,77 @@ fn move_note() {
     );
 }
 
+fn rename_the_kit(vault: &Vault) -> Result<(), String> {
+    commands::rename_notebook(
+        vault.state(),
+        vault.at("Projects/Kit"),
+        "Set".into(),
+        Some(vault.at("Projects/Kit/Inner.md")),
+    )
+    .map(|_| ())
+}
+
 #[test]
 fn rename_notebook() {
-    sweep(
+    let after = sweep(
         "rename_notebook",
         |_| {},
-        |vault| {
-            commands::rename_notebook(
-                vault.state(),
-                vault.at("Projects/Kit"),
-                "Set".into(),
-                Some(vault.at("Projects/Kit/Inner.md")),
-            )
-            .map(|_| ())
-        },
-        &[],
+        rename_the_kit,
+        &[
+            HALF_DONE,
+            LITTER,
+            Known {
+                fault: "kill: after the next start Projects/Kit/.helixnotes-directory-move-<id> is left behind",
+                why: MARKER_FIRST,
+            },
+            Known {
+                fault: "kill: after the next start Projects/Set/.helixnotes-directory-move-<id> is left behind",
+                why: MARKER_LAST,
+            },
+        ],
     );
+    // What the sweep compares every failure with has to be right itself.
+    for (holder, expected) in [
+        (".helixnotes/notebook_icons.json", r#""Projects/Set":"box""#),
+        (
+            ".helixnotes/notebook_icons.json",
+            r#""Projects/Set/Deep":"gem""#,
+        ),
+        (".helixnotes/quick_access.json", "Projects/Set/Inner.md"),
+        ("Areas/One.md", "[[Projects/Set/Inner]]"),
+        ("Areas/Two.md", "[[Projects/Set/Other]]"),
+        ("Projects/Set/Inner.md", "[[Projects/Set/Other]]"),
+        (
+            "Projects/Set/Other.md",
+            "[[Projects/Set/Inner|the inner one]]",
+        ),
+    ] {
+        let text = after[holder].as_ref().unwrap();
+        assert!(
+            text.contains(expected),
+            "{expected} is not in {holder}: {text}"
+        );
+        assert!(!text.contains("Projects/Kit"), "{holder}: {text}");
+    }
+}
+
+/// Sync makes a folder of the new name after the app has looked whether there is one.
+#[test]
+fn rename_notebook_to_a_name_taken_meanwhile() {
+    let (said, before, mut after) = run_beside(
+        "rename_notebook_taken",
+        |step| {
+            if let (true, Some((_, to))) = (step.starts_with("rename "), step.split_once(" -> ")) {
+                if to.ends_with("Projects/Set") {
+                    std::fs::create_dir(to).unwrap();
+                }
+            }
+        },
+        rename_the_kit,
+    );
+    assert!(said.is_err(), "the other folder was replaced");
+    assert_eq!(after.remove("Projects/Set"), Some(None));
+    assert_eq!(after, before);
 }
 
 #[test]
@@ -105,11 +163,11 @@ fn move_notebook() {
             LITTER,
             Known {
                 fault: "kill: after the next start Projects/Kit/.helixnotes-directory-move-<id> is left behind",
-                why: "no issue yet: the marker is written before the record that names it",
+                why: MARKER_FIRST,
             },
             Known {
                 fault: "kill: after the next start Areas/Kit/.helixnotes-directory-move-<id> is left behind",
-                why: "no issue yet: the marker outlives the record that names it by one step",
+                why: MARKER_LAST,
             },
         ],
     );

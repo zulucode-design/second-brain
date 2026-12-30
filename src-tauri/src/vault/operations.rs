@@ -117,6 +117,10 @@ fn safe_child_name(name: &str) -> Result<&str, String> {
     {
         return Err("Name must not contain path separators".to_string());
     }
+    // Windows drops them, so the folder would get another name than the one recorded for it.
+    if cfg!(windows) && name.ends_with(['.', ' ']) {
+        return Err("Name must not end with a full stop or a space".to_string());
+    }
     Ok(name)
 }
 
@@ -1656,18 +1660,6 @@ fn linking_notes(vault_path: &str) -> Result<Vec<PathBuf>, String> {
 /// Update the wikilinks to a note that was renamed or moved, in every note of the vault. On an
 /// error every note it had already changed has its old text again, or the error starts with
 /// "Repair required".
-fn update_wikilinks_after_rename(
-    vault_path: &str,
-    old_path: &str,
-    new_path: &str,
-    old_title: &str,
-    new_title: &str,
-) -> Result<WikilinkUpdate, String> {
-    update_wikilinks_after_rename_with_fault(
-        vault_path, old_path, new_path, old_title, new_title, None,
-    )
-}
-
 fn update_wikilinks_after_rename_with_fault(
     vault_path: &str,
     old_path: &str,
@@ -1712,21 +1704,8 @@ fn update_wikilinks_after_rename_with_fault(
             .unwrap_or(false)
     });
 
-    let mut update = WikilinkUpdate { notes: Vec::new() };
-    let undo = |update: WikilinkUpdate, error: String| match update.rollback() {
-        Ok(()) => error,
-        Err(rollback_error) => format!("Repair required: {error}. {rollback_error}"),
-    };
-    for path in note_paths {
-        let content = match fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(error) => {
-                let error = format!("Could not read links in {}: {error}", path.display());
-                return Err(undo(update, error));
-            }
-        };
-
-        let mut result = content.clone();
+    let relink = |content: &str| {
+        let mut result = content.to_string();
 
         // Notes are saved as markdown with [[ref]] or [[ref|display]] syntax.
         // Update all wikilink forms that reference the renamed note:
@@ -1747,11 +1726,6 @@ fn update_wikilinks_after_rename_with_fault(
         // Path-based rules are always safe (paths are unique).
         if old_rel_ref != new_rel_ref {
             // 4. Path-based ref: [[folder/Old Name]] → [[folder/New Name]]
-            result = result.replace(
-                &format!("[[{}]]", old_rel_ref),
-                &format!("[[{}]]", new_rel_ref),
-            );
-
             // 5. Path-based ref with alias: [[folder/Old Name|display]] → [[folder/New Name|display]]
             //    Also update the alias if it matches the old title.
             //    e.g. [[folder/Old Name|Old Title]] → [[folder/New Name|New Title]]
@@ -1762,12 +1736,67 @@ fn update_wikilinks_after_rename_with_fault(
                 );
             }
             // For aliases that DON'T match the old title, just update the ref part
-            result = result.replace(
-                &format!("[[{}|", old_rel_ref),
-                &format!("[[{}|", new_rel_ref),
-            );
+            result = replace_path_refs(&result, &old_rel_ref, &new_rel_ref);
         }
+        result
+    };
+    rewrite_linking_notes(note_paths, relink, fail_on_write)
+}
 
+/// Point the wikilinks that name a note by its path to its new path, with or without an alias.
+fn replace_path_refs(content: &str, old_ref: &str, new_ref: &str) -> String {
+    content
+        .replace(&format!("[[{old_ref}]]"), &format!("[[{new_ref}]]"))
+        .replace(&format!("[[{old_ref}|"), &format!("[[{new_ref}|"))
+}
+
+/// Update the wikilinks that name a note of a moved notebook by its path, in one pass over the
+/// vault. `notes` are relative to the notebook. An error leaves the links as it does for one note.
+fn update_wikilinks_after_notebook_move(
+    vault_path: &str,
+    old_relative: &str,
+    new_relative: &str,
+    notes: &[PathBuf],
+) -> Result<WikilinkUpdate, String> {
+    let into_notebook = format!("[[{old_relative}/");
+    let relink = |content: &str| {
+        // Most notes hold no such link, and a notebook can hold many notes.
+        if !content.contains(&into_notebook) {
+            return content.to_string();
+        }
+        notes.iter().fold(content.to_string(), |content, note| {
+            let note = crate::vault::path::to_portable_string(&note.with_extension(""));
+            replace_path_refs(
+                &content,
+                &format!("{old_relative}/{note}"),
+                &format!("{new_relative}/{note}"),
+            )
+        })
+    };
+    rewrite_linking_notes(linking_notes(vault_path)?, relink, None)
+}
+
+/// Replace each note that `relink` changes. On an error every note it had already changed has its
+/// old text again, or the error starts with "Repair required".
+fn rewrite_linking_notes(
+    note_paths: Vec<PathBuf>,
+    relink: impl Fn(&str) -> String,
+    fail_on_write: Option<usize>,
+) -> Result<WikilinkUpdate, String> {
+    let mut update = WikilinkUpdate { notes: Vec::new() };
+    let undo = |update: WikilinkUpdate, error: String| match update.rollback() {
+        Ok(()) => error,
+        Err(rollback_error) => format!("Repair required: {error}. {rollback_error}"),
+    };
+    for path in note_paths {
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) => {
+                let error = format!("Could not read links in {}: {error}", path.display());
+                return Err(undo(update, error));
+            }
+        };
+        let result = relink(&content);
         if result != content {
             let written = if fail_on_write == Some(update.notes.len()) {
                 Err("injected backlink write failure".to_string())
@@ -1877,18 +1906,30 @@ fn rollback_owned_note_relocation(
     )
 }
 
-pub fn rename_notebook(vault_path: &str, path: &str, new_name: &str) -> Result<String, String> {
-    let validated = ensure_notebook_path(vault_path, Path::new(path))?;
-    reject_category_root(vault_path, validated.as_path(), "renamed")?;
-    let src = validated.as_path();
-
-    let new_path = src.parent().unwrap().join(safe_child_name(new_name)?);
-    if new_path.exists() {
+/// Give a notebook another name, which moves it within its folder. Its notes keep their text.
+pub fn rename_notebook_with_active(
+    vault_path: &str,
+    path: &str,
+    new_name: &str,
+    active_note_path: Option<&str>,
+) -> Result<MoveNotebookOutcome, String> {
+    let src = ensure_notebook_path(vault_path, Path::new(path))?;
+    reject_category_root(vault_path, &src, "renamed")?;
+    let parent = src.parent().ok_or("Notebook has no parent folder")?;
+    let dest = parent.join(safe_child_name(new_name)?);
+    if is_taken(&src, &dest) {
         return Err("A notebook with that name already exists".to_string());
     }
+    relocate_notebook(vault_path, &src, &dest, None, active_note_path)
+}
 
-    fs::rename(src, &new_path).map_err(|e| e.to_string())?;
-    Ok(new_path.to_string_lossy().to_string())
+/// Whether another file or folder has the name that `src` is to get. Where case makes no
+/// difference, a name that only changes in case is that of `src` itself.
+fn is_taken(src: &Path, dest: &Path) -> bool {
+    let only_case_changes = dest != src
+        && dest.to_string_lossy().to_lowercase() == src.to_string_lossy().to_lowercase()
+        && same_file::is_same_file(src, dest).unwrap_or(false);
+    dest.exists() && !only_case_changes
 }
 
 #[derive(Debug, Clone)]
@@ -2266,20 +2307,8 @@ pub fn move_notebook_with_active(
     dest_parent: &str,
     active_note_path: Option<&str>,
 ) -> Result<MoveNotebookOutcome, String> {
-    let validated = ensure_notebook_path(vault_path, Path::new(notebook_path))?;
-    reject_category_root(vault_path, validated.as_path(), "moved")?;
-    let src = validated.as_path().to_path_buf();
-    let active_relative = active_note_path
-        .map(|active_path| {
-            let active = ensure_note_path(vault_path, Path::new(active_path))?;
-            active
-                .as_path()
-                .strip_prefix(&src)
-                .map(Path::to_path_buf)
-                .map_err(|_| "Active note is not inside the notebook being moved".to_string())
-        })
-        .transpose()?;
-
+    let src = ensure_notebook_path(vault_path, Path::new(notebook_path))?;
+    reject_category_root(vault_path, &src, "moved")?;
     let (dest_parent_path, destination_category) =
         ensure_para_destination_dir(vault_path, Path::new(dest_parent))?;
 
@@ -2288,8 +2317,7 @@ pub fn move_notebook_with_active(
         return Err("Notebook is already in that location".to_string());
     }
 
-    let dir_name = src.file_name().unwrap_or_default();
-    let dest = dest_parent_path.join(dir_name);
+    let dest = dest_parent_path.join(src.file_name().unwrap_or_default());
 
     // Prevent moving into itself or a descendant
     if dest.starts_with(&src) {
@@ -2299,56 +2327,73 @@ pub fn move_notebook_with_active(
     if dest.exists() {
         return Err("A notebook with that name already exists in the destination".to_string());
     }
+    let category = Some(destination_category);
+    relocate_notebook(vault_path, &src, &dest, category, active_note_path)
+}
+
+/// Move the notebook `src` to `dest` with everything that names it or its notes by path: links,
+/// Quick Access and icons. Its notes are filed under `category`, if there is one. A failure puts
+/// all of it back.
+fn relocate_notebook(
+    vault_path: &str,
+    src: &Path,
+    dest: &Path,
+    category: Option<ParaCategory>,
+    active_note_path: Option<&str>,
+) -> Result<MoveNotebookOutcome, String> {
+    // `src` has its symlinks resolved, so the vault it is compared with has to as well.
+    let vault = canonicalize_path(Path::new(vault_path), "vault path")?;
+    let vault_path = vault.to_str().ok_or("Vault path is not valid UTF-8")?;
+    let relative_to_vault = |path: &Path| {
+        path.strip_prefix(&vault)
+            .map(crate::vault::path::to_portable_string)
+            .map_err(|_| "Notebook must stay inside the active vault".to_string())
+    };
+    let old_relative = relative_to_vault(src)?;
+    let new_relative = relative_to_vault(dest)?;
+    let active_relative = active_note_path
+        .map(|active_path| {
+            ensure_note_path(vault_path, Path::new(active_path))?
+                .strip_prefix(src)
+                .map(Path::to_path_buf)
+                .map_err(|_| "Active note is not inside the notebook being moved".to_string())
+        })
+        .transpose()?;
 
     let mut notes = Vec::new();
-    for entry in WalkDir::new(&src) {
+    let mut rewrites = Vec::new();
+    for entry in WalkDir::new(src) {
         let entry = entry.map_err(|error| format!("Could not scan notebook: {error}"))?;
         let path = entry.path();
         if !is_walked_note(&entry)? {
             continue;
         }
+        let relative_path = path
+            .strip_prefix(src)
+            .map_err(|error| error.to_string())?
+            .to_path_buf();
+        notes.push(relative_path.clone());
+        let Some(category) = category else { continue };
         let before = fs::read(path)
             .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
         let raw = std::str::from_utf8(&before)
             .map_err(|error| format!("{} is not valid UTF-8: {error}", path.display()))?;
-        let after = frontmatter::set_category(raw, destination_category)?.into_bytes();
-        let filename = path.file_name().unwrap_or_default().to_string_lossy();
-        let title = frontmatter::extract_title(raw)
-            .unwrap_or_else(|| frontmatter::filename_to_title(&filename));
-        let relative = path
-            .strip_prefix(&src)
-            .map_err(|error| error.to_string())?
-            .to_path_buf();
-        notes.push(NotebookMoveNote {
-            source_path: path.to_path_buf(),
-            relative_path: relative,
+        let after = frontmatter::set_category(raw, category)?.into_bytes();
+        rewrites.push(crate::vault::relocation::DirectoryRewrite {
+            relative_path,
             before,
             after,
-            title,
         });
     }
-    preflight_wikilink_reads(vault_path, &src)?;
+    preflight_wikilink_reads(vault_path, src)?;
 
     let mut quick_access = load_quick_access_entries(vault_path)?;
     let original_quick_access = quick_access.clone();
-    let old_relative = src
-        .strip_prefix(vault_path)
-        .map_err(|_| "Notebook must stay inside the active vault".to_string())?
-        .to_string_lossy()
-        .replace('\\', "/");
-    let new_relative = dest
-        .strip_prefix(vault_path)
-        .map_err(|_| "Notebook destination escaped the active vault".to_string())?
-        .to_string_lossy()
-        .replace('\\', "/");
     let old_prefix = format!("{old_relative}/");
     let mut quick_access_changed = false;
     for entry in &mut quick_access {
-        if entry.relative_path.starts_with(&old_prefix) {
-            entry.relative_path = format!(
-                "{new_relative}/{}",
-                &entry.relative_path[old_prefix.len()..]
-            );
+        if let Some(rest) = entry.relative_path.strip_prefix(&old_prefix) {
+            entry.relative_path = format!("{new_relative}/{rest}");
             quick_access_changed = true;
         }
     }
@@ -2357,51 +2402,38 @@ pub fn move_notebook_with_active(
     let updated_icons = remap_notebook_icons(&original_icons, &old_relative, &new_relative);
     let icons_changed = updated_icons != original_icons;
 
-    let rewrites = notes
-        .iter()
-        .map(|note| crate::vault::relocation::DirectoryRewrite {
-            relative_path: note.relative_path.clone(),
-            before: note.before.clone(),
-            after: note.after.clone(),
-        })
-        .collect();
     let mut transaction =
-        crate::vault::relocation::relocate_directory(Path::new(vault_path), &src, &dest, rewrites)?;
+        crate::vault::relocation::relocate_directory(&vault, src, dest, rewrites)?;
     if let Err(error) = transaction.forget_record() {
         let rollback = transaction.rollback().err().into_iter().collect();
         return Err(notebook_move_failure(error, rollback, false));
     }
 
-    let mut link_updates = Vec::new();
-    for note in &notes {
-        let new_path = dest.join(&note.relative_path);
-        match update_wikilinks_after_rename(
-            vault_path,
-            &note.source_path.to_string_lossy(),
-            &new_path.to_string_lossy(),
-            &note.title,
-            &note.title,
-        ) {
-            Ok(update) => link_updates.push(update),
-            Err(error) => {
-                let rollback = rollback_notebook_move(
-                    vault_path,
-                    transaction,
-                    &link_updates,
-                    &original_quick_access,
-                    &original_icons,
-                );
-                return Err(notebook_move_failure(error, rollback, false));
-            }
+    let link_update = match update_wikilinks_after_notebook_move(
+        vault_path,
+        &old_relative,
+        &new_relative,
+        &notes,
+    ) {
+        Ok(update) => update,
+        Err(error) => {
+            let rollback = rollback_notebook_move(
+                vault_path,
+                transaction,
+                &WikilinkUpdate { notes: Vec::new() },
+                &original_quick_access,
+                &original_icons,
+            );
+            return Err(notebook_move_failure(error, rollback, false));
         }
-    }
+    };
 
     if quick_access_changed {
         if let Err(error) = save_quick_access_entries(vault_path, &quick_access) {
             let rollback = rollback_notebook_move(
                 vault_path,
                 transaction,
-                &link_updates,
+                &link_update,
                 &original_quick_access,
                 &original_icons,
             );
@@ -2417,7 +2449,7 @@ pub fn move_notebook_with_active(
             let rollback = rollback_notebook_move(
                 vault_path,
                 transaction,
-                &link_updates,
+                &link_update,
                 &original_quick_access,
                 &original_icons,
             );
@@ -2442,7 +2474,7 @@ pub fn move_notebook_with_active(
                     let rollback = rollback_notebook_move(
                         vault_path,
                         transaction,
-                        &link_updates,
+                        &link_update,
                         &original_quick_access,
                         &original_icons,
                     );
@@ -2461,14 +2493,6 @@ pub fn move_notebook_with_active(
         path: dest.to_string_lossy().to_string(),
         active_note,
     })
-}
-
-struct NotebookMoveNote {
-    source_path: PathBuf,
-    relative_path: PathBuf,
-    before: Vec<u8>,
-    after: Vec<u8>,
-    title: String,
 }
 
 fn notebook_move_failure(
@@ -2495,19 +2519,20 @@ fn remap_notebook_icons(
     let old_key = normalize_notebook_icon_key(old_relative);
     let new_key = normalize_notebook_icon_key(new_relative);
     let old_prefix = format!("{old_key}/");
-    icons
-        .iter()
-        .map(|(key, value)| {
-            let key = if key == &old_key {
-                new_key.clone()
-            } else if key.starts_with(&old_prefix) {
-                format!("{new_key}/{}", &key[old_prefix.len()..])
-            } else {
-                key.clone()
-            };
-            (key, value.clone())
-        })
-        .collect()
+    let (moved, mut remapped): (
+        std::collections::HashMap<_, _>,
+        std::collections::HashMap<_, _>,
+    ) = icons
+        .clone()
+        .into_iter()
+        .partition(|(key, _)| *key == old_key || key.starts_with(&old_prefix));
+    // Last, because a deleted notebook can have left an icon under the new name.
+    remapped.extend(
+        moved
+            .into_iter()
+            .map(|(key, value)| (format!("{new_key}{}", &key[old_key.len()..]), value)),
+    );
+    remapped
 }
 
 fn save_notebook_icons(
@@ -2525,15 +2550,13 @@ fn save_notebook_icons(
 fn rollback_notebook_move(
     vault_path: &str,
     transaction: crate::vault::relocation::DirectoryRelocation,
-    link_updates: &[WikilinkUpdate],
+    link_update: &WikilinkUpdate,
     quick_access: &[QuickAccessEntry],
     icons: &std::collections::HashMap<String, String>,
 ) -> Vec<String> {
     let mut failures = Vec::new();
-    for update in link_updates.iter().rev() {
-        if let Err(error) = update.rollback() {
-            failures.push(error);
-        }
+    if let Err(error) = link_update.rollback() {
+        failures.push(error);
     }
     if let Err(error) = transaction.rollback() {
         failures.push(error);
@@ -4997,7 +5020,7 @@ mod tests {
         let vault_str = vault.to_string_lossy().to_string();
         let projects = vault.join("Projects").to_string_lossy().to_string();
 
-        assert!(super::rename_notebook(&vault_str, &projects, "Stuff").is_err());
+        assert!(super::rename_notebook_with_active(&vault_str, &projects, "Stuff", None).is_err());
         assert!(super::delete_notebook(&vault_str, &projects).is_err());
         let areas = vault.join("Areas").to_string_lossy().to_string();
         assert!(super::move_notebook_with_active(&vault_str, &projects, &areas, None).is_err());
@@ -5016,7 +5039,9 @@ mod tests {
         create_notebook(&vault_str, Some("Projects"), "Launch").unwrap();
         let sub = vault.join("Projects/Launch").to_string_lossy().to_string();
 
-        let renamed = super::rename_notebook(&vault_str, &sub, "Relaunch").unwrap();
+        let renamed = super::rename_notebook_with_active(&vault_str, &sub, "Relaunch", None)
+            .unwrap()
+            .path;
 
         assert!(std::path::Path::new(&renamed).is_dir());
         assert!(vault.join("Projects/Relaunch").is_dir());

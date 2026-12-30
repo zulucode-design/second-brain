@@ -118,7 +118,7 @@ impl DirectoryRelocation {
             ));
         }
         let mut failures = self.rollback_rewrites();
-        if let Err(error) = fs::rename(&self.destination, &self.source) {
+        if let Err(error) = crate::durable::rename_new(&self.destination, &self.source) {
             failures.push(format!("could not restore notebook directory: {error}"));
         }
         if !failures.is_empty() {
@@ -191,7 +191,9 @@ pub fn relocate_directory(
         .file_name()
         .ok_or("Directory relocation destination must have a name")?;
     let destination = destination_parent.join(destination_name);
-    if destination.exists() {
+    // The move itself never takes a name that is in use. This only spares it the preparation, and
+    // passes a name that is the folder's own in another case.
+    if destination.exists() && !same_file::is_same_file(&source, &destination).unwrap_or(false) {
         return Err("Directory relocation destination already exists".to_string());
     }
 
@@ -240,10 +242,14 @@ pub fn relocate_directory(
         return Err(error);
     }
 
-    if let Err(error) = fs::rename(&source, &destination) {
+    if let Err(error) = crate::durable::rename_new(&source, &destination) {
         let _ = cleanup_directory_manifest(&transaction_dir);
         let _ = remove_ownership_marker(&source, &ownership_marker, &ownership_token);
-        return Err(format!("Could not move notebook directory: {error}"));
+        return Err(if error.kind() == io::ErrorKind::AlreadyExists {
+            "Another file or folder already has the notebook's new name".to_string()
+        } else {
+            format!("Could not move notebook directory: {error}")
+        });
     }
     let transaction = DirectoryRelocation {
         vault,
@@ -368,6 +374,10 @@ pub fn recover_directory_relocations(vault_root: &Path) -> Vec<DirectoryRecovery
             let (root, use_after) = match (source.is_dir(), destination.is_dir()) {
                 (true, false) => (source, false),
                 (false, true) => (destination, true),
+                // A name that changed only in case, where case makes no difference.
+                (true, true) if same_file::is_same_file(&source, &destination).unwrap_or(false) => {
+                    (destination, true)
+                }
                 _ => {
                     return Err(
                         "source and destination state is ambiguous; both were preserved"
