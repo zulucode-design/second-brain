@@ -1316,14 +1316,28 @@ mod tests {
                     assert_eq!(text, "one", "{step}");
                 }
                 // The next one leaves nothing of it.
-                let (vault, backups) = (folder.join("vault"), folder.join("backups"));
-                create_backup(vault.to_str().unwrap(), &backups, true).unwrap();
-                for entry in fs::read_dir(backups).unwrap() {
-                    let name = entry.unwrap().file_name();
-                    assert!(name.to_str().unwrap().ends_with(".zip"), "{step}: {name:?}");
-                }
+                let backups = folder.join("backups");
+                let cleared = back_up_until(&folder.join("vault"), &backups, || {
+                    fs::read_dir(&backups).unwrap().all(|entry| {
+                        let name = entry.unwrap().file_name();
+                        name.to_str().unwrap().ends_with(".zip")
+                    })
+                });
+                assert!(cleared, "{step}");
             },
         );
+    }
+
+    /// Back up until that has done what is expected. The first backup does it, unless one of another
+    /// test, which shares the machine's state with this one, has the record in its hands just then.
+    fn back_up_until(vault: &Path, backups: &Path, done: impl Fn() -> bool) -> bool {
+        (0..20).any(|_| {
+            create_backup(vault.to_str().unwrap(), backups, true).unwrap();
+            done() || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                done()
+            }
+        })
     }
 
     #[test]
@@ -1331,12 +1345,15 @@ mod tests {
         let (root, vault, backups, _) = restore_fixture("backup-leftovers");
         let records = crate::machine_local::unfinished_backups_dir().unwrap();
         let name = || format!("{UNFINISHED_PREFIX}{}.tmp", Uuid::new_v4());
-        let left_behind = |folder: &Path| {
-            let name = name();
-            fs::write(records.join(&name), folder.to_str().unwrap()).unwrap();
-            (records.join(&name), folder.join(name))
+        // Complete from its first moment: a backup of another test may find it.
+        let record = |archive: &Path| {
+            let record = records.join(archive.file_name().unwrap());
+            let folder = archive.parent().unwrap().to_str().unwrap();
+            fs::write(record.with_extension("new"), folder).unwrap();
+            fs::rename(record.with_extension("new"), &record).unwrap();
+            record
         };
-        let (stale_record, stale) = left_behind(&backups);
+        let stale = backups.join(name());
         // Not made here: another machine can still be writing it.
         let others = backups.join(name());
         let foreign = backups.join(".second-brain-backup-mine.tmp");
@@ -1344,18 +1361,22 @@ mod tests {
         for file in [&stale, &others, &foreign, &running.archive] {
             fs::write(file, "part of an archive").unwrap();
         }
+        let stale_record = record(&stale);
         // Its disk is not there now, but can be back for the next backup.
-        let (away_record, _) = left_behind(&root.join("away"));
+        let away_record = record(&root.join("away").join(name()));
         #[cfg(unix)]
         let link = {
-            let (_, link) = left_behind(&backups);
+            let link = backups.join(name());
             std::os::unix::fs::symlink(&foreign, &link).unwrap();
+            record(&link);
             link
         };
 
-        create_backup(vault.to_str().unwrap(), &backups, true).unwrap();
+        let cleared = back_up_until(&vault, &backups, || {
+            !stale.exists() && !stale_record.exists()
+        });
 
-        assert!(!stale.exists() && !stale_record.exists());
+        assert!(cleared);
         assert!(others.exists(), "it has no record on this machine");
         assert!(foreign.exists());
         assert!(running.archive.exists() && running.record.exists());
