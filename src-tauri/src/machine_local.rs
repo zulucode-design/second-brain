@@ -502,31 +502,29 @@ pub fn migrate(vault_path: &Path) -> Result<(), String> {
 /// collided one — this is the same tolerable-duplicate-over-lost-note trade the paragraph
 /// above already makes for `relocate_file`'s transactions.
 fn rescue_legacy_staged_notes(legacy_relocation: &Path, metadata_dir: &Path) -> Result<(), String> {
-    let Ok(entries) = std::fs::read_dir(legacy_relocation) else {
-        return Ok(());
-    };
+    // What this passes over goes where nothing looks for a note, so not knowing is an error.
+    let unread = |error| format!("Could not look for stranded notes: {error}");
     let holding = metadata_dir.join(crate::vault::para::UNFILED_DIR);
-    for entry in entries.flatten() {
+    for entry in std::fs::read_dir(legacy_relocation).map_err(unread)? {
+        let entry = entry.map_err(unread)?;
         let transaction_dir = entry.path();
-        if !transaction_dir.is_dir()
-            || crate::vault::relocation::is_manifest_transaction(&transaction_dir)
+        if !entry.file_type().map_err(unread)?.is_dir()
+            || crate::vault::relocation::is_manifest_transaction(&transaction_dir)?
         {
             continue;
         }
-        let Ok(staged) = std::fs::read_dir(&transaction_dir) else {
-            continue;
-        };
-        for file in staged.flatten() {
+        for file in std::fs::read_dir(&transaction_dir).map_err(unread)? {
+            let file = file.map_err(unread)?;
             let path = file.path();
             let name = file.file_name();
-            if !path.is_file() {
+            if !file.file_type().map_err(unread)?.is_file() {
                 continue;
             }
             std::fs::create_dir_all(&holding)
                 .map_err(|error| format!("Could not create the holding area: {error}"))?;
             // Through relocation so a rescued `Plan.md` lands beside an existing one as
             // `Plan 1.md`: the vault's own collision policy.
-            crate::vault::relocation::move_to_free_name(&path, &holding, &name)?;
+            crate::vault::relocation::rescue_note(&path, &holding, &name)?;
         }
     }
     Ok(())
@@ -1201,6 +1199,7 @@ mod tests {
                     .into_iter()
                     .filter_map(|path| std::fs::read(path).ok())
                     .collect();
+                // The next rescue removes the one that it came from.
                 if folder == copied && !finished {
                     kept.dedup();
                 }
@@ -1210,6 +1209,33 @@ mod tests {
                     assert!(run.result.is_ok());
                     break;
                 }
+            }
+        }
+    }
+
+    /// What the rescue passes over leaves the vault for a folder where nothing looks for a note.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_stranded_note_that_cannot_be_seen_stays_in_the_vault() {
+        use crate::fault_sweep::libc_hooks::{watch, Fault};
+        for step in 1.. {
+            let vault = legacy_vault("legacy-unseen");
+            let stranded = helixnotes_dir(&vault).join("relocation-recovery/def");
+            std::fs::create_dir_all(&stranded).unwrap();
+            std::fs::write(stranded.join("Plan.md"), b"only copy").unwrap();
+
+            let roots = std::slice::from_ref(&vault);
+            let run = watch(roots, Fault::Error(step), false, || migrate(&vault));
+
+            let rescued = helixnotes_dir(&vault).join("unfiled/Plan.md");
+            assert!(
+                stranded.join("Plan.md").exists() || rescued.exists(),
+                "{step} of {:?}",
+                run.steps
+            );
+            std::fs::remove_dir_all(vault).unwrap();
+            if run.steps.len() < step {
+                break;
             }
         }
     }

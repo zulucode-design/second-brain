@@ -25,7 +25,7 @@ const EINVAL: c_int = 22;
 const ENOSPC: c_int = 28;
 const AT_FDCWD: c_int = -100;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Fault {
     None,
     /// Step n fails with an I/O error, or for a write with a full disk after half of the bytes.

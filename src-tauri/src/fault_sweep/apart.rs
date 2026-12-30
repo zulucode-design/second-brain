@@ -4,8 +4,8 @@
 #![cfg(test)]
 
 use super::cases::{self, litter};
-use super::libc_hooks::apart;
-use super::sweep::{refused, Known, Vault};
+use super::libc_hooks::{apart, watch, without, Fault};
+use super::sweep::{refused, vaults, Known, Vault};
 use crate::commands;
 
 const APP: &str = ".helixnotes";
@@ -170,4 +170,96 @@ fn an_attachment_that_cannot_go_to_the_trash_stays() {
         )
     });
     assert_eq!(Vec::from_iter(left), [""; 0]);
+}
+
+/// Notes that an earlier run left behind, put back with every step failing or being the last, and
+/// then again: each is there once, beside the user's own note of that name.
+#[test]
+fn a_rescue_that_is_tried_again_publishes_nothing_twice() {
+    const STRANDED: &str = "---\nid: id-Lost\n---\nThe text.\n";
+    const USERS: &str = "---\nid: id-Lost\n---\nThe texT.\n";
+    const STAGING: &str = ".helixnotes/staging/0b5a1f0e-8a57-4a52-9a53-0d4f2a1f7c11";
+    type Site = (
+        &'static str,
+        &'static str,
+        fn(&Vault),
+        fn(&Vault) -> Result<(), String>,
+    );
+    let sites: [Site; 2] = [
+        (
+            ".helixnotes/unfiled",
+            ".helixnotes/relocation-recovery/def/Lost.md",
+            |_| {},
+            |vault| crate::machine_local::migrate(&vault.root),
+        ),
+        (
+            "Projects",
+            ".helixnotes/staging/0b5a1f0e-8a57-4a52-9a53-0d4f2a1f7c11/claimed/Lost.md",
+            |vault| {
+                vault.write(&format!("{STAGING}/origin"), "Projects/Lost.md\n");
+                vault.write(&format!("{STAGING}/replacement.md"), "not published");
+            },
+            |vault| {
+                crate::vault::relocation::sweep_staging(&vault.root);
+                Ok(())
+            },
+        ),
+    ];
+    let mut said = Vec::new();
+    for (folder, stranded, prepare, operation) in sites {
+        for (elsewhere, missing) in [
+            ("no such folder", &[][..]),
+            ("no such folder", &["publish"][..]),
+            ("no such folder", &["publish", "link"][..]),
+            (folder, &[][..]),
+        ] {
+            let vaults = vaults("rescue");
+            let run = |fault| {
+                let vault = vaults();
+                vault.write(&format!("{folder}/Lost.md"), USERS);
+                vault.write(stranded, STRANDED);
+                prepare(&vault);
+                let roots = std::slice::from_ref(&vault.root);
+                let go = |fault| {
+                    watch(roots, fault, false, || {
+                        apart(elsewhere, || without(missing, || operation(&vault)))
+                    })
+                };
+                let first = go(fault);
+                let is_there = |name: &str| {
+                    std::fs::read_to_string(vault.at(name)).is_ok_and(|text| text == STRANDED)
+                };
+                let published = is_there(&format!("{folder}/Lost 1.md"));
+                assert!(
+                    published || is_there(stranded),
+                    "{folder}: it is lost with {fault:?} of {:?}",
+                    first.steps
+                );
+                // By link, the note is published although its first name could not be removed.
+                if matches!(fault, Fault::Error(_)) && missing.len() != 1 {
+                    assert!(
+                        !published || !is_there(stranded),
+                        "{fault:?}: not taken back"
+                    );
+                }
+                go(Fault::None).result.unwrap();
+                let mut notes: Vec<_> = std::fs::read_dir(vault.at(folder))
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| path.to_string_lossy().contains("Lost"))
+                    .map(|path| std::fs::read_to_string(path).unwrap())
+                    .collect();
+                notes.sort();
+                assert_eq!(notes, [USERS, STRANDED], "{fault:?} of {:?}", first.steps);
+                assert!(!is_there(stranded));
+                (first.steps.len(), first.result)
+            };
+            for at in 1..=run(Fault::None).0 {
+                let _ = run(Fault::Error(at));
+                said.extend(run(Fault::Kill(at)).1.err());
+            }
+        }
+    }
+    let both = "its copy remains at";
+    assert!(said.iter().any(|said| said.contains(both)), "{said:?}");
 }

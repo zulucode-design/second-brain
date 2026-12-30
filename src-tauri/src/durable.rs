@@ -231,18 +231,73 @@ pub fn temporary_name() -> String {
 /// file is still at `source`.
 ///
 /// The caller syncs the destination's directory.
+///
+/// Rclone, some other FUSE mounts and shared folders of virtual machines can only do it in the two
+/// steps of [`rename_if_free`].
 #[cfg(not(windows))]
 pub fn publish_new(source: &Path, destination: &Path) -> std::io::Result<()> {
-    match rename_exclusive(source, destination) {
-        Ok(()) => return Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Err(error),
-        // Not every filesystem has it: NFS and some FUSE mounts do not. Those that have no hard
-        // links either are refused, because nothing else is both one step and sure not to replace.
-        Err(_) => std::fs::hard_link(source, destination)?,
+    if name_new(source, destination)? {
+        // The file has its name. A second one for it in the caller's scratch folder is litter.
+        let _ = std::fs::remove_file(source);
     }
-    // The file has its name. A second one for it in the caller's scratch folder is litter.
-    let _ = std::fs::remove_file(source);
     Ok(())
+}
+
+/// Give a file or folder a name that is free. `true` if a file still has its first one too.
+#[cfg(not(windows))]
+fn name_new(source: &Path, destination: &Path) -> std::io::Result<bool> {
+    // Not every filesystem has it: NFS and some FUSE mounts do not.
+    match rename_exclusive(source, destination) {
+        Err(error) if is_unsupported(&error) => {}
+        result => return result.map(|()| false),
+    }
+    match std::fs::hard_link(source, destination) {
+        Ok(()) => Ok(true),
+        Err(error)
+            if is_unsupported(&error) || error.kind() == std::io::ErrorKind::TooManyLinks =>
+        {
+            rename_if_free(source, destination).map(|()| false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the filesystem has no such call. Linux says `EINVAL` for the one-step rename and `EPERM`
+/// for a hard link, also to a folder. Any other error is one that another way must not hide.
+#[cfg(not(windows))]
+fn is_unsupported(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{InvalidInput, Unsupported};
+    const EPERM: i32 = 1;
+    // What macOS says, which `ErrorKind` does not know.
+    const MACOS_ENOTSUP: i32 = 45;
+    let code = error.raw_os_error();
+    matches!(error.kind(), InvalidInput | Unsupported)
+        || code == Some(EPERM)
+        || cfg!(target_os = "macos") && code == Some(MACOS_ENOTSUP)
+}
+
+// shortcut: what another program puts under the name between the two steps is replaced, if it is a
+// file or an empty folder. Only where the filesystem has no better way, so there is nothing to
+// change to: a vault there would get no new notes if this refused, and an empty file that keeps the
+// name would be an empty note after a crash.
+#[cfg(not(windows))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the name was free one step before"
+)]
+fn rename_if_free(source: &Path, destination: &Path) -> std::io::Result<()> {
+    // Between threads of the app it is one step.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match std::fs::symlink_metadata(destination) {
+        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::rename(source, destination)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// A rename that fails when the new name is taken, which `std::fs` does not have.
@@ -310,49 +365,17 @@ pub fn publish_new(source: &Path, destination: &Path) -> std::io::Result<()> {
 /// know, so a file that cannot give it up has not moved.
 #[cfg(not(windows))]
 pub fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
-    match rename_exclusive(source, destination) {
-        Err(error) if is_unsupported(&error) => {}
-        result => return result,
-    }
-    // Nothing gives a folder a hard link.
-    match std::fs::hard_link(source, destination) {
-        Ok(()) => std::fs::remove_file(source).inspect_err(|_| {
+    if name_new(source, destination)? {
+        std::fs::remove_file(source).inspect_err(|_| {
             let _ = std::fs::remove_file(destination);
-        }),
-        Err(error) if is_unsupported(&error) => rename_if_free(source, destination),
-        Err(error) => Err(error),
+        })?;
     }
+    Ok(())
 }
 
 #[cfg(windows)]
 pub fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
     publish_new(source, destination)
-}
-
-/// Whether the filesystem has no such call. Linux says `EINVAL` for the one-step rename and `EPERM`
-/// for a hard link, also to a folder. Any other error is one that another way must not hide.
-#[cfg(not(windows))]
-fn is_unsupported(error: &std::io::Error) -> bool {
-    use std::io::ErrorKind::{InvalidInput, Unsupported};
-    const EPERM: i32 = 1;
-    matches!(error.kind(), InvalidInput | Unsupported) || error.raw_os_error() == Some(EPERM)
-}
-
-// shortcut: what appears under the name between the two steps is replaced, if it is a file or an
-// empty folder. Only where the filesystem has no better way, so there is nothing to change to.
-#[cfg(not(windows))]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the name was free one step before"
-)]
-fn rename_if_free(source: &Path, destination: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(destination) {
-        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::rename(source, destination)
-        }
-        Err(error) => Err(error),
-    }
 }
 
 #[cfg(not(windows))]
@@ -476,6 +499,66 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn publish_new_looks_for_another_way_only_where_the_filesystem_has_none() {
+        let unsupported = |code| is_unsupported(&std::io::Error::from_raw_os_error(code));
+        // EPERM, EINVAL, ENOSYS, ENOTSUP
+        assert_eq!([1, 22, 38, 95].map(unsupported), [true; 4]);
+        // EIO, EACCES, EXDEV, ENOSPC, EROFS
+        assert_eq!([5, 13, 18, 28, 30].map(unsupported), [false; 5]);
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn publish_new_replaces_nothing_where_the_filesystem_cannot_promise_it() {
+        use crate::fault_sweep::libc_hooks::{watch, without, Fault};
+        let dir = scratch();
+        let (source, file, link) = (dir.join("copy"), dir.join("a.md"), dir.join("b.md"));
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::write(&file, b"old").unwrap();
+        std::os::unix::fs::symlink("nowhere", &link).unwrap();
+        for taken in [&file, &link] {
+            let run = without(&["publish", "link"], || {
+                watch(std::slice::from_ref(&dir), Fault::None, false, || {
+                    publish_new(&source, taken)
+                })
+            });
+            let error = run.result.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&source).unwrap(), b"new");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert!(link.is_symlink());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn rename_if_free_gives_a_name_to_one_thread_only() {
+        for _ in 0..50 {
+            let dir = scratch();
+            let note = dir.join("note.md");
+            let start = std::sync::Barrier::new(8);
+            let moved = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..8)
+                    .map(|index| {
+                        let (source, note, start) = (dir.join(index.to_string()), &note, &start);
+                        std::fs::write(&source, "text").unwrap();
+                        scope.spawn(move || {
+                            start.wait();
+                            rename_if_free(&source, note).is_ok()
+                        })
+                    })
+                    .collect();
+                let moved = threads.into_iter().map(|thread| thread.join().unwrap());
+                moved.filter(|moved| *moved).count()
+            });
+            assert_eq!((moved, entries(&dir)), (1, 8));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     /// On filesystems with and without a rename that replaces nothing, and with and without hard
     /// links, whatever step the app dies in or sees fail.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -498,7 +581,20 @@ pub(crate) mod tests {
                     if let Some(bytes) = read(&note) {
                         assert_eq!(bytes, b"whole", "{case}");
                     }
-                    if run.result.is_err() || missing.len() == 2 {
+                    // What fails for another reason is tried in no other way.
+                    let failed = run.steps.get(step.wrapping_sub(1));
+                    if matches!(fault, Fault::Error(_))
+                        && failed.is_some_and(|step| {
+                            !step.starts_with("remove")
+                                && !missing.iter().any(|missing| step.starts_with(missing))
+                        })
+                    {
+                        assert!(run.result.is_err(), "{case}");
+                    }
+                    if matches!(fault, Fault::None) {
+                        assert!(run.result.is_ok(), "{case}");
+                    }
+                    if run.result.is_err() {
                         assert_eq!(read(&source).as_deref(), Some(&b"whole"[..]), "{case}");
                         assert_eq!(read(&note), None, "{case}");
                     }

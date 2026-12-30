@@ -1293,7 +1293,7 @@ mod tests {
 
     /// What a filesystem of the backup folder may not support.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    const MISSING: [&[&str]; 1] = [&["publish"]];
+    const MISSING: [&[&str]; 2] = [&["publish"], &["publish", "link"]];
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]

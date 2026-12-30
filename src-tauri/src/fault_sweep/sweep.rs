@@ -46,6 +46,7 @@ type Json = serde_json::Value;
 
 const MACHINE: &str = "machine/";
 const STAGING: &str = ".helixnotes/staging/";
+const TRASH: &str = ".helixnotes/trash/";
 const RELOCATION: &str = "machine/relocation/";
 const NOT_THE_APPS: &str = "not the app's";
 /// What the report says of a note that is cut short or mixed up.
@@ -54,6 +55,8 @@ const NO_WHOLE_TEXT: &str = "has neither its old nor its new text";
 const NOT_ITS_MODE: &str = "does not have its old permissions";
 /// What the report says of a file that has the text of a note, but not its permissions.
 const SHOWS: &str = "can be read by more people than the note in it:";
+/// What the report says of a note with more files than the operation is meant to give it.
+const TWICE: &str = "is there more than once";
 /// What the user was told, which is in no expected state. Only has to be whole.
 const TOLD: &str = "machine/repair_issues.json";
 /// Differs from vault to vault.
@@ -558,6 +561,23 @@ impl Expected {
         });
         found
     }
+
+    /// Every note with more files than before and after the operation, and than `left`. One in the
+    /// trash does not count, because the app does not show it beside the note.
+    fn twice(&self, now: &Tree, left: &Tree) -> Vec<String> {
+        let count = |tree: &Tree, id: &String| {
+            let mut shown = tree.clone();
+            shown.retain(|path, _| !path.starts_with(TRASH));
+            let notes = visible(&shown);
+            notes.iter().filter(|(note, _)| note == id).count()
+        };
+        let trees = [&self.before, &self.after, left];
+        self.texts
+            .keys()
+            .filter(|id| count(now, id) > trees.iter().map(|tree| count(tree, id)).max().unwrap())
+            .map(|id| format!("{} {TWICE}", id.trim_start_matches("id: id-")))
+            .collect()
+    }
 }
 
 /// The first few differences, for a person to read.
@@ -596,10 +616,9 @@ fn check(
         if settled != *state {
             found.push(format!("{said}, but {}", difference(&settled, state)));
         }
-        if !is_recorded(&now) {
-            return found;
-        }
     }
+    // Without a record the start has nothing to finish, and what is wrong is already in `found`.
+    let recorded = killed || is_recorded(&now);
     // Most steps only read, so that many runs end with the same files.
     let later = settled_before
         .entry((killed, failed, now))
@@ -607,9 +626,10 @@ fn check(
             let warnings = vault.start();
             let now = vault.tree();
             let mut later = expected.damage(&now);
+            later.extend(expected.twice(&now, &expected.before));
             if killed {
                 later.extend(expected.unfinished(&now));
-            } else if now != *state {
+            } else if recorded && now != *state {
                 later.push(format!("{said}, but {}", difference(&now, state)));
             }
             if !warnings.is_empty() {
@@ -662,10 +682,12 @@ fn check_meanwhile(vault: &Vault, meanwhile: Meanwhile, expected: &Expected) -> 
             }
         }
     }
-    let left = visible(&vault.tree());
+    let left_tree = vault.tree();
+    let left = visible(&left_tree);
     let warnings = vault.start();
     let now = vault.tree();
     let mut found = expected.other_damage(&now);
+    found.extend(expected.twice(&now, &left_tree));
     found.extend(expected.wrong_modes(&now));
     let mut others = visible(&now);
     for note in left {
@@ -700,6 +722,13 @@ fn check_meanwhile(vault: &Vault, meanwhile: Meanwhile, expected: &Expected) -> 
             format!("after a start with every note {meanwhile:?} {line}")
         })
         .collect()
+}
+
+/// Makes a new vault at every call.
+pub fn vaults(name: &str) -> impl Fn() -> Vault + '_ {
+    let app = Rc::new(tauri::test::mock_app());
+    app.manage(AppState::new(AppConfig::default()));
+    move || Vault::new(name, &app)
 }
 
 /// What the next start makes of files that a run left, by whether it was killed and whether it said
@@ -755,10 +784,9 @@ pub fn refused(
     operation: impl Fn(&Vault) -> Result<(), String>,
     why: &str,
 ) -> BTreeSet<String> {
-    let app = Rc::new(tauri::test::mock_app());
-    app.manage(AppState::new(AppConfig::default()));
+    let vaults = vaults(name);
     let run = |fault| {
-        let vault = Vault::new(name, &app);
+        let vault = vaults();
         prepare(&vault);
         let before = vault.tree();
         let run = watch(&vault.roots(), fault, false, || operation(&vault));
@@ -795,9 +823,8 @@ pub fn sweep(
     new_texts: &[NewText],
     known: &[Known],
 ) -> Tree {
-    let app = Rc::new(tauri::test::mock_app());
-    app.manage(AppState::new(AppConfig::default()));
-    let vault = Vault::new(name, &app);
+    let vaults = vaults(name);
+    let vault = vaults();
     prepare(&vault);
     let before = vault.tree();
     let clean = watch(&vault.roots(), Fault::None, true, || operation(&vault));
@@ -826,7 +853,7 @@ pub fn sweep(
         foreign(&expected.before),
         "{name} keeps every file that is not the app's"
     );
-    let damage = [NO_WHOLE_TEXT, "is lost", NOT_ITS_MODE, SHOWS];
+    let damage = [NO_WHOLE_TEXT, "is lost", NOT_ITS_MODE, SHOWS, TWICE];
     for known in known {
         assert!(
             !damage.iter().any(|damage| known.fault.contains(damage)),
@@ -853,7 +880,7 @@ pub fn sweep(
                 continue;
             }
             let run = || {
-                let vault = Vault::new(name, &app);
+                let vault = vaults();
                 prepare(&vault);
                 let run = watch(&vault.roots(), fault, false, || operation(&vault));
                 (vault, run.result.is_err())

@@ -556,10 +556,7 @@ fn open_vault_path(
         repair_status.record(repair::RepairIssue {
             key: format!("reconciliation:notebook-move:{index}"),
             stage: repair::RepairStage::Reconciliation,
-            message: format!(
-                "Could not recover an interrupted notebook move: {}",
-                failure.message
-            ),
+            message: format!("Could not recover an interrupted move: {}", failure.message),
             paths: failure.paths,
         });
     }
@@ -573,9 +570,7 @@ fn open_vault_path(
     // search index is built, so the index never records a note at a path it is about to
     // move away from.
     if directory_recovery_blocked {
-        log::warn!(
-            "Skipped category reconciliation because an interrupted notebook move needs repair"
-        );
+        log::warn!("Skipped category reconciliation because an interrupted move needs repair");
     } else {
         let deferred = backlog.as_ref().map(Backlog::paths).unwrap_or_default();
         match crate::vault::para::reconcile_vault_except(&path, &deferred) {
