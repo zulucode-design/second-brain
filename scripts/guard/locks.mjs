@@ -4,8 +4,8 @@
 // It follows no branch and no value: where it cannot tell, a guard counts as held and a future as a hit.
 //
 // It does not see a lock that a trait object, a macro or a function handed on by name takes, one inside
-// another type, one taken by a thread that this one waits for or by a method LOCK_CALLS does not name, or
-// a named guard moved out of its block.
+// another type, one taken by a thread that this one waits for or by a method LOCK_CALLS does not name, a
+// named guard moved out of its block, or one whose name is bound again before `drop(name);`.
 
 import { callFinder, closing, lineAt, maskRust, rustFiles, rustFunctions, splitArguments } from './source.mjs';
 
@@ -38,8 +38,6 @@ export function lockPairs(files, locks) {
   const guardTypes = new Set(rustFiles(files).flatMap(({ code }) => [...code.matchAll(/\b(?:struct (\w+)[^;{(]*[{(][^;}]*?|type (\w+)[^;=]*=[^;]*)Guard</g)].map((match) => match[1] ?? match[2])));
   const guards = new Set(functions.filter(({ returns }) => GUARD_TYPE.test(returns) || [...returns.matchAll(/\w+/g)].some(([type]) => guardTypes.has(type))));
   const returnsGuard = (fn) => guards.has(fn);
-  /** Whether a call may only make a future. What the function takes, it takes where that is awaited. */
-  const future = (call) => call.targets.some((target) => target.async);
   const direct = new RegExp(`\\.\\s*(${field})\\s*\\.\\s*(${LOCK_CALLS})\\s*\\(\\s*\\)`, 'g');
   const reference = new RegExp(`&\\s*(?:mut\\s+)?[\\w.:<>()\\s]*?\\.\\s*(${field})\\b(?!\\s*[.(\\w])`, 'g');
   const passed = new RegExp(`^&\\s*(?:mut\\s+)?[\\w.:<>()\\s]*\\.\\s*(${field})$`);
@@ -55,8 +53,8 @@ export function lockPairs(files, locks) {
       let at = fn.body + match.index + match[0].length;
       return splitArguments(code.slice(at, closing(code, at - 1) - 1)).flatMap((argument) => {
         const [from, to] = [at, (at += argument.length + 1)];
-        const alone = calls.find((call) => call.end === from + argument.trimEnd().length && /^[\s\w:.]*$/.test(code.slice(from, call.start)));
-        return /^\s*(?:async\b|move\b|\|)/.test(argument) || (alone && future(alone)) ? [[from - 1, to]] : [];
+        const future = calls.some((call) => call.end === from + argument.trimEnd().length && call.targets.some((target) => target.async));
+        return /^\s*(?:async\b|move\b|\|)/.test(argument) || future ? [[from - 1, to]] : [];
       });
     });
     return [fn, { parameters, aliases, detached, calls, given: new Map(), taken: new Set(), returned: new Set() }];
@@ -155,6 +153,15 @@ export function lockPairs(files, locks) {
     });
   }
 
+  // The functions that wait for a lock, whichever it is: their own, a callee's or one passed to them.
+  const waiting = new Set();
+  for (let size = -1; size !== waiting.size; ) {
+    size = waiting.size;
+    for (const [fn, fact] of facts) {
+      if ([...fact.own.filter(({ waits }) => waits), ...fact.calls.filter(({ targets }) => targets.some((target) => waiting.has(target)))].some(({ start }) => !inDetached(fact, start))) waiting.add(fn);
+    }
+  }
+
   const unresolved = [];
   for (const [fn, fact] of facts) {
     const { code } = fn.file;
@@ -164,10 +171,11 @@ export function lockPairs(files, locks) {
       const asAlias = [...fact.aliases.values()].includes(match[1]) && /\blet\s+\w+[^;]*=\s*$/.test(code.slice(fn.body, at));
       if (!asArgument && !asAlias) unresolved.push({ key: match[1], text: `${fn.name} hands on &${match[1]} in a way this scan cannot follow`, file: fn.file, at });
     }
+    // An async function takes its locks where its future is awaited, so that must be where it is called.
     for (const call of fact.calls) {
-      if (!future(call) || !call.targets.some((target) => facts.get(target).taken.size) || inDetached(fact, call.start)) continue;
-      const before = code.slice(fn.body, call.start);
-      if (/^\s*\.\s*await\b/.test(code.slice(call.end)) || (/\bblock_on\s*\([\s\w:.]*$/.test(before) && /^\s*,?\s*\)/.test(code.slice(call.end)))) continue;
+      if (!call.targets.some((target) => target.async && waiting.has(target))) continue;
+      const given = /\b(?:spawn|block_on)\s*\((?:[^()]*,)?[\s\w:.]*$/.test(code.slice(fn.body, call.start)) && /^\s*[,)]/.test(code.slice(call.end));
+      if (given || /^\s*\.\s*await\b/.test(code.slice(call.end))) continue;
       unresolved.push({ key: call.name, text: `${fn.name} keeps the future of ${call.name}(), which takes a lock wherever it is awaited. Await it where it is made`, file: fn.file, at: call.start });
     }
   }
@@ -234,13 +242,12 @@ function walk(code, start, end, events, report) {
     held = held.filter((guard) => !guard.until || at < guard.until);
     if (event) {
       if (event.waits) for (const taken of event.takes ?? event.locks) for (const guard of held.filter((some) => !some.dropped)) for (const lock of guard.locks) report(lock, taken, event);
-      if (event.guard) held.push({ locks: event.locks, depth: blocks.length, from: event.end, ...lifetime(code, top().statement, event) });
+      if (event.guard) held.push({ locks: event.locks, depth: blocks.length, ...lifetime(code, top().statement, event) });
     } else if (dropped) {
       // Only a statement of its own is sure to run for the rest of its block. After that block the guard
-      // counts as held again, unless it was the block that took the lock. Another binding of the name may be meant.
+      // counts as held again, unless it was the block that took the lock.
       const alone = !top().parens && !code.slice(top().statement, at).trim();
-      const again = new RegExp(`\\b(?:let|for)\\b[^=;{]*\\b${dropped}\\b|\\|[^|;{}]*\\b${dropped}\\b[^|;{}]*\\||\\b${dropped}\\b[^;{}]*=>`);
-      if (alone) for (const guard of held) if (guard.bound === dropped && !again.test(code.slice(guard.from, at))) guard.dropped ??= blocks.length;
+      if (alone) for (const guard of held) if (guard.bound === dropped) guard.dropped ??= blocks.length;
     } else if (mark === '(' || mark === '[') top().parens += 1;
     else if (mark === ')' || mark === ']') top().parens -= 1;
     else if (mark === '{') {

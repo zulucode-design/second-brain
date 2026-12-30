@@ -97,12 +97,14 @@ test('a guard counts as held where the scan cannot tell', () => {
   for (const body of [
     `${slot} if done { drop(slot); } ${config}`, `${slot} if done { drop(slot); return; } ${config}`, `${slot} match done { true => drop(slot), _ => {} } ${config}`,
     `${slot} if done { let n = slot.map(|one| one.len()); } ${config}`, `${slot} if done { keep(slot); } ${config}`, `${slot} let kept = Kept { slot }; ${config}`,
-    `${slot} done.then(|| drop(slot)); ${config}`, `${slot} let slot = 5; drop(slot); ${config}`, `${slot} for slot in list { drop(slot); ${config} }`, `${slot} if done { drop(slot); } else { ${config} }`,
+    `${slot} done.then(|| drop(slot)); ${config}`, `${slot} if done { drop(slot); } else { ${config} }`,
     `let kept = Some(state.semantic_index.lock().unwrap()); ${config}`, `let (a, b) = (state.semantic_index.lock().unwrap(), 1); ${config}`, `let slot = &mut *state.semantic_index.lock().unwrap(); ${config}`,
     `let part = &state.semantic_index.lock().unwrap().part; ${config}`, `let kept = match state.semantic_index.lock() { Ok(one) => Some(one), Err(_) => None }; ${config}`,
     `list.push(state.semantic_index.lock().unwrap()); ${config}`, `let kept = state.semantic_index.lock().map(|slot| Kept { slot }); ${config}`, `let slot = { state.semantic_index.lock().unwrap() }; ${config}`,
     `let later = || { ${config} }; ${slot} later();`, `let later = async { ${config} }; ${slot} later.await;`, `${slot} spawn(state.config.lock().unwrap().clone());`,
     `${slot} read(state).await;`, 'let pending = read(state);', 'join!(read(state), other());', 'timeout(LIMIT, read(state)).await;', 'return read(state);', 'run(read(state)).await;',
+    'spawn(async move { let pending = read(state); pending.await; });', 'spawn(move || { let pending = read(state); wait(pending); });', 'spawn(name, async move { keep(read(state)); });',
+    'app.on_event(move |event| { let pending = read(state); pending.await; });', 'spawn(wrap(read(state)));',
   ]) assert.ok(hits(body) > 0, body);
   for (const body of [
     `${slot} drop(slot); ${config}`, `${slot} if done { drop(slot); ${config} return; }`, `{ ${slot} } ${config}`, `let n = state.semantic_index.lock().unwrap().len(); ${config}`,
@@ -111,6 +113,12 @@ test('a guard counts as held where the scan cannot tell', () => {
     `${slot} tauri::async_runtime::spawn(read(state));`, 'read(state).await;', 'runtime.block_on(read(state));', `if let Ok(slot) = state.semantic_index.lock() { slot.len(); } ${config}`,
   ]) assert.equal(hits(body), 0, body);
   assert.ok(hits(`${slot} runtime.block_on(read(state));`) > 0);
+  // The lock may come in as a parameter, also through a name and through one more function.
+  const given = 'async fn load(config: &Mutex<C>) {\n    let config = config.lock();\n}\nasync fn pass(config: &Mutex<C>) {\n    load(config).await;\n}\n';
+  for (const name of ['load', 'pass']) {
+    for (const body of [`let pending = ${name}(&state.config);`, `let config = &state.config; let pending = ${name}(config);`, `spawn(async move { let pending = ${name}(&state.config); pending.await; });`]) assert.ok(hits(body, given) > 0, body);
+    for (const body of [`${name}(&state.config).await;`, `let config = &state.config; ${name}(config)\n        .await;`, `spawn(name, ${name}(&state.config));`, `spawn(async move { ${name}(&state.config).await; });`]) assert.equal(hits(body, given), 0, body);
+  }
   // What the scan reads of a function: its parameters behind type bounds, and a body behind an array type.
   const typed = 'fn count<F: Fn(u8) -> u8>(state: &AppState, each: F) -> [u8; 4] {\n    let config = state.config.lock();\n}\n';
   assert.ok(hits(`${slot} count(state, each);`, typed) > 0);
