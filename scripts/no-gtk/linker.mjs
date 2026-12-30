@@ -26,7 +26,7 @@ if (result.status !== 0 && symbols.size > 0) {
       (name) => `void ${name}(void) { fputs("GTK stand-in called: ${name}\\n", stderr); abort(); }`,
     );
     writeFileSync(source, ["#include <stdio.h>", "#include <stdlib.h>", ...stubs, ""].join("\n"));
-    result = spawnSync("cc", ["-c", "-w", "-fno-builtin", "-o", object, source], { encoding: "utf8" });
+    result = spawnSync("cc", ["-c", "-w", "-fPIC", "-fno-builtin", "-o", object, source], { encoding: "utf8" });
     if (result.status === 0) result = link([object]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
