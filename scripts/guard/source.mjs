@@ -217,18 +217,36 @@ const canonicals = new Map();
  * between two words, a comma before a closing bracket, brackets around a single value, `mut` on a binding, the
  * type arguments of a call (`::<T>`), and the question mark of `?.`.
  */
-export function canonical(masked, isRust) {
+export function canonical(masked, isRust, path = '') {
   const known = `${isRust}${masked}`;
   if (canonicals.has(known)) return canonicals.get(known);
   const tokens = [...masked.matchAll(TOKEN)].map(({ 0: text, index }) => ({ text, at: index, gone: false }));
   const text = (index) => tokens[index]?.text ?? '';
   const open = [];
-  if (isRust) tokens.forEach((_, i) => {
+  if (isRust) tokens.forEach(({ at: start }, i) => {
     if (text(i) + text(i + 1) + text(i + 2) !== '::<') return;
-    let [end, depth] = [i + 2, 0];
-    // The arrow of a function type closes nothing.
-    do depth += text(end) === '<' ? 1 : text(end) === '>' && text(end - 1) !== '-' ? -1 : 0; while (depth && (end += 1) < tokens.length);
-    if (!depth) for (let at = i; at <= end; at += 1) tokens[at].gone = true;
+    const uncertain = () => { throw new Error(`${path}:${lineAt(masked, start)} cannot be read: no clear end of the type arguments in \`${masked.slice(start, start + 60)}\``); };
+    // A value stands only in `{...}` or after the `;` of `[T; N]`. There `<` and `>` compare or shift.
+    const pastValue = (at) => {
+      for (let depth = 0; depth >= 0; ) {
+        if ((at += 1) >= tokens.length) uncertain();
+        depth += /^[([{]$/.test(text(at)) ? 1 : /^[)\]}]$/.test(text(at)) ? -1 : 0;
+      }
+      return at;
+    };
+    const around = [];
+    let end = i + 2;
+    do {
+      const one = text(end);
+      if (one === '{' || (one === ';' && around.at(-1) === '[')) end = pastValue(end);
+      if (/^[<([]$/.test(one)) around.push(one);
+      // The arrow of a function type closes nothing.
+      else if (one === ';' || /^[)\]]$/.test(one) || (one === '>' && text(end - 1) !== '-')) {
+        if (around.pop() !== { ';': '[', ')': '(', ']': '[', '>': '<' }[one]) uncertain();
+      } else if (!one || one === '}') uncertain();
+      end += 1;
+    } while (around.length);
+    for (let at = i; at < end; at += 1) tokens[at].gone = true;
   });
   tokens.forEach((token, i) => {
     if (token.gone) return;
@@ -305,7 +323,7 @@ export function rust(path, text) {
   if (parsed.get(text)?.path !== path) {
     const all = maskRust(path, text);
     let [code, tests, from] = ['', '', 0];
-    const whole = canonical(all, true);
+    const whole = canonical(all, true, path);
     for (const [start, end] of TEST_FILE.test(whole.code) ? [[0, all.length]] : testRanges(whole.code).map((range) => range.map((at) => whole.from[at]))) {
       code += all.slice(from, start) + blank(all.slice(start, end));
       tests += blank(all.slice(from, start)) + all.slice(start, end);

@@ -81,7 +81,7 @@ const CHANGES = {
     if (name && (bound || parameter)) token.text = `mut ${token.text}`;
   }),
   'type arguments on a call': (tokens, rust) => rust && tokens.forEach((token, i) => {
-    if (token.text === '(' && /^\w+$/.test(tokens[i - 1]?.text) && /^(?:::|\.)$/.test(tokens[i - 2]?.text)) token.gap += '::<_, Vec<fn() -> u8>>';
+    if (token.text === '(' && /^\w+$/.test(tokens[i - 1]?.text) && /^(?:::|\.)$/.test(tokens[i - 2]?.text)) token.gap += '::<_, Vec<fn() -> u8>, [Vec<u8>; 1 << 3], ([u8; 8 >> 1], u8), { 2 > 1 }>';
   }),
   'a method called through ?.': (tokens, rust) => !rust && tokens.forEach((token, i) => {
     if (token.text !== '.' || tokens[i + 2]?.text !== '(' || /^\d/.test(tokens[i - 1].text)) return;
@@ -134,6 +134,13 @@ for (const rule of rules) {
     });
   }
 }
+
+test('type arguments hide no code after them, and stop the guard when their end is unclear', () => {
+  const at = (body) => ({ [A]: `fn save() {\n    ${body}\n}\n` });
+  assert.equal(count('raw-write', at('let bytes = from_fn::<_, {1 << 3}, _>(|i| i); fs::write(path, bytes)?; if x > 0 && y > 0 {}')), 1);
+  assert.equal(count('raw-write', at('fs::write::<_, [u8; 1 << 3]>(path, bytes)?;')), 1);
+  for (const open of ['read::<B(c);', 'read::<B; fs::write(path, bytes)?;', 'read::<[u8; 3>(b);', 'read::<u8]>(b);']) assert.throws(() => count('raw-write', at(open)), /a\.rs:\d+ cannot be read: /);
+});
 
 test('a guard counts as held where the scan cannot tell, however it is written', () => {
   const source = (body, more = '') => `async fn read(state: &AppState) {\n    let config = state.config.lock();\n}\n${more}async fn open(state: &AppState) {\n${body}\n}\n`;
