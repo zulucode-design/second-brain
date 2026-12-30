@@ -1347,7 +1347,7 @@ pub fn delete_notebook(vault_path: &str, notebook_path: &str) -> Result<(), Stri
 
     crate::durable::rename_new(src, &dest).map_err(|error| {
         let _ = fs::remove_file(&meta_path);
-        error.to_string()
+        crate::durable::explain_rename(&error)
     })
 }
 
@@ -2881,7 +2881,7 @@ pub fn restore_notebook(vault_path: &str, trash_path: &str) -> Result<String, St
 
     crate::durable::rename_new(src, &dest).map_err(|error| match error.kind() {
         std::io::ErrorKind::AlreadyExists => format!("There is already something at {relative}"),
-        _ => error.to_string(),
+        _ => crate::durable::explain_rename(&error),
     })?;
     // Clean up .meta file
     let _ = fs::remove_file(&meta_path);

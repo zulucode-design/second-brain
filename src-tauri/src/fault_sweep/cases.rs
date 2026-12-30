@@ -52,7 +52,7 @@ fn half_done<T: AsRef<str>>(changed: &[T]) -> Vec<Known> {
 }
 
 /// The hidden temporaries of `durable::replace` and `publish_new`, by the folder they are in.
-fn litter(folders: &[&str]) -> Vec<Known> {
+pub fn litter(folders: &[&str]) -> Vec<Known> {
     let files: Vec<_> = folders
         .iter()
         .map(|folder| format!("{folder}/.<id>.tmp is left behind"))
@@ -66,6 +66,11 @@ fn litter(folders: &[&str]) -> Vec<Known> {
 
 #[test]
 fn rename_note() {
+    rename_note_with(&[]);
+}
+
+/// `more` is what else it leaves behind where a rename to another folder can fail.
+pub fn rename_note_with(more: &[Known]) {
     sweep(
         "rename_note",
         |_| {},
@@ -86,7 +91,8 @@ fn rename_note() {
                 "Areas/One.md is new, Projects/Plan.md is gone, Projects/Scheme.md is new",
                 "Areas/One.md is new, Areas/Two.md is new, Projects/Plan.md is gone, Projects/Scheme.md is new",
             ]),
-            litter(&["Areas", "Projects/Kit"]),
+            litter(&["Areas", "Projects", "Projects/Kit"]),
+            more.to_vec(),
         ]
         .concat(),
     );
@@ -95,6 +101,11 @@ fn rename_note() {
 /// A new title that gives the same file name rewrites the note where it is.
 #[test]
 fn rename_note_in_place() {
+    rename_note_in_place_with(&[]);
+}
+
+/// `more` is what else it leaves behind where a rename to another folder can fail.
+pub fn rename_note_in_place_with(more: &[Known]) {
     sweep(
         "rename_note_in_place",
         |_| {},
@@ -121,6 +132,7 @@ fn rename_note_in_place() {
                 "Areas/One.md is new, Areas/Two.md is new, Projects/Plan.md is new",
             ]),
             litter(&["Areas", "Projects/Kit"]),
+            more.to_vec(),
         ]
         .concat(),
     );
@@ -128,6 +140,11 @@ fn rename_note_in_place() {
 
 #[test]
 fn move_note() {
+    move_note_with(&[]);
+}
+
+/// `more` is what else it leaves behind where a rename to another folder can fail.
+pub fn move_note_with(more: &[Known]) {
     sweep(
         "move_note",
         |_| {},
@@ -151,7 +168,8 @@ fn move_note() {
                 "Areas/One.md is new, Projects/Plan.md is gone, Resources/Plan.md is new",
                 "Areas/One.md is new, Areas/Two.md is new, Projects/Plan.md is gone, Resources/Plan.md is new",
             ]),
-            litter(&[".helixnotes", "Areas"]),
+            litter(&[".helixnotes", "Areas", "Resources"]),
+            more.to_vec(),
         ]
         .concat(),
     );
@@ -169,6 +187,11 @@ fn rename_the_kit(vault: &Vault) -> Result<(), String> {
 
 #[test]
 fn rename_notebook() {
+    rename_notebook_with(&[]);
+}
+
+/// `more` is what else it leaves behind where a rename to another folder can fail.
+pub fn rename_notebook_with(more: &[Known]) {
     // As in `move_notebook`.
     let moved = |inner: &str, other: &str, one_and_two: &str| {
         format!(
@@ -226,6 +249,7 @@ fn rename_notebook() {
                 fault: "error: after the next start it said that it worked, but Projects/Set/.helixnotes-directory-move-<id> is there".into(),
                 why: MARKER_KEPT,
             }],
+            more.to_vec(),
         ]
         .concat(),
     );
@@ -263,6 +287,11 @@ fn rename_notebook_to_a_name_taken_meanwhile() {
 
 #[test]
 fn move_notebook() {
+    move_notebook_with(&[]);
+}
+
+/// `more` is what else it leaves behind where a rename to another folder can fail.
+pub fn move_notebook_with(more: &[Known]) {
     // Every state has the notebook in its new place, with some of the links to it changed.
     let moved = |inner: &str, other: &str, one_and_two: &str| {
         format!(
@@ -323,6 +352,7 @@ fn move_notebook() {
                 fault: "error: after the next start it said that it worked, but Areas/Kit/.helixnotes-directory-move-<id> is there".into(),
                 why: MARKER_KEPT,
             }],
+            more.to_vec(),
         ]
         .concat(),
     );
@@ -330,6 +360,11 @@ fn move_notebook() {
 
 #[test]
 fn delete_note() {
+    delete_note_with(&[]);
+}
+
+/// `more` is what else it leaves behind where a rename to another folder can fail.
+pub fn delete_note_with(more: &[Known]) {
     sweep(
         "delete_note",
         |_| {},
@@ -346,6 +381,7 @@ fn delete_note() {
                 ".helixnotes/notion/id-Plan.json is new, .helixnotes/quick_access.json is new, .helixnotes/trash/<id>_Plan.md is new, Projects/Plan.md is gone",
             ]),
             litter(&[".helixnotes", ".helixnotes/notion", ".helixnotes/trash"]),
+            more.to_vec(),
         ]
         .concat(),
     );
@@ -367,6 +403,11 @@ pub fn trash_the_plan(vault: &Vault) {
 
 #[test]
 fn restore_note() {
+    restore_note_with(&[]);
+}
+
+/// `more` is what else it leaves behind where a rename to another folder can fail.
+pub fn restore_note_with(more: &[Known]) {
     sweep(
         "restore_note",
         trash_the_plan,
@@ -379,7 +420,8 @@ fn restore_note() {
                 ".helixnotes/notion/id-Plan.json is new, .helixnotes/trash/<id>_Plan.md is gone, Projects/Plan.md is new",
                 ".helixnotes/notion/id-Plan.json is new, .helixnotes/quick_access.json is new, .helixnotes/trash/<id>_Plan.md is gone, Projects/Plan.md is new",
             ]),
-            litter(&[".helixnotes", ".helixnotes/notion"]),
+            litter(&[".helixnotes", ".helixnotes/notion", "Projects"]),
+            more.to_vec(),
         ]
         .concat(),
     );

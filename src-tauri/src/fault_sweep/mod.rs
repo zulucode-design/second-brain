@@ -3,6 +3,8 @@
 #![cfg(test)]
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod apart;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod cases;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod controls;

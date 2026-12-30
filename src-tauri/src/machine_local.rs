@@ -1147,39 +1147,44 @@ mod tests {
         std::fs::remove_dir_all(vault).unwrap();
     }
 
-    /// Whatever step the app dies in, the note is in one place and whole.
+    /// Whatever step the app dies in, the note is whole, and in one place unless it had to be copied
+    /// to another filesystem.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn a_rescue_that_dies_shows_no_empty_note() {
-        use crate::fault_sweep::libc_hooks::{watch, Fault};
-        let mut step = 1;
-        loop {
-            let vault = legacy_vault("legacy-kill");
-            let stranded = helixnotes_dir(&vault).join("relocation-recovery");
-            std::fs::create_dir_all(stranded.join("def")).unwrap();
-            let staged = stranded.join("def/Plan.md");
-            std::fs::write(&staged, b"only copy").unwrap();
+        use crate::fault_sweep::libc_hooks::{apart, watch, Fault};
+        let copied = ".helixnotes/unfiled";
+        for folder in ["no such folder", copied] {
+            for step in 1.. {
+                let vault = legacy_vault("legacy-kill");
+                let stranded = helixnotes_dir(&vault).join("relocation-recovery");
+                std::fs::create_dir_all(stranded.join("def")).unwrap();
+                let staged = stranded.join("def/Plan.md");
+                std::fs::write(&staged, b"only copy").unwrap();
 
-            let run = watch(
-                std::slice::from_ref(&vault),
-                Fault::Kill(step),
-                false,
-                || rescue_legacy_staged_notes(&stranded, &helixnotes_dir(&vault)),
-            );
+                let roots = std::slice::from_ref(&vault);
+                let run = watch(roots, Fault::Kill(step), false, || {
+                    apart(folder, || {
+                        rescue_legacy_staged_notes(&stranded, &helixnotes_dir(&vault))
+                    })
+                });
 
-            let rescued = helixnotes_dir(&vault)
-                .join(crate::vault::para::UNFILED_DIR)
-                .join("Plan.md");
-            let kept: Vec<_> = [&staged, &rescued]
-                .into_iter()
-                .filter_map(|path| std::fs::read(path).ok())
-                .collect();
-            assert_eq!(kept, [b"only copy"], "{step} of {:?}", run.steps);
-            std::fs::remove_dir_all(vault).unwrap();
-            if run.steps.len() < step {
-                break;
+                let rescued = vault.join(copied).join("Plan.md");
+                let finished = run.steps.len() < step;
+                let mut kept: Vec<_> = [&staged, &rescued]
+                    .into_iter()
+                    .filter_map(|path| std::fs::read(path).ok())
+                    .collect();
+                if folder == copied && !finished {
+                    kept.dedup();
+                }
+                assert_eq!(kept, [b"only copy"], "{step} of {:?}", run.steps);
+                std::fs::remove_dir_all(vault).unwrap();
+                if finished {
+                    assert!(run.result.is_ok());
+                    break;
+                }
             }
-            step += 1;
         }
     }
 
