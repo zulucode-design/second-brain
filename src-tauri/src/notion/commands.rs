@@ -658,8 +658,6 @@ pub fn with_notes_deleted<T>(
 ) -> Result<T, String> {
     let mut marked: Vec<String> = Vec::new();
     for path in note_paths {
-        // First, because the last step of recording a marker can fail with the marker in place.
-        marked.push(path.clone());
         if let Err(error) = note_deleted(vault_path, path) {
             return match notes_restored(vault_path, &marked) {
                 Ok(()) => Err(error),
@@ -668,6 +666,7 @@ pub fn with_notes_deleted<T>(
                 )),
             };
         }
+        marked.push(path.clone());
     }
     match delete() {
         Ok(value) => Ok(value),
@@ -716,8 +715,6 @@ pub fn with_notes_restored<T>(
 ) -> Result<T, String> {
     let mut cleared: Vec<String> = Vec::new();
     for path in note_paths {
-        // First, as in `with_notes_deleted`.
-        cleared.push(path.clone());
         if let Err(error) = note_restored(vault_path, path) {
             return match notes_deleted(vault_path, &cleared) {
                 Ok(()) => Err(error),
@@ -726,6 +723,7 @@ pub fn with_notes_restored<T>(
                 )),
             };
         }
+        cleared.push(path.clone());
     }
     match restore() {
         Ok(value) => Ok(value),

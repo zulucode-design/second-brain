@@ -169,11 +169,7 @@ fn sweep_save(name: &str, preserve: bool) {
             revision.get_or_init(|| operations::content_sha256(&text));
         },
         |vault| save(vault, revision.get().unwrap(), preserve),
-        &[LITTER, Known {
-            fault: "error: it said that it failed, but Areas/One.md changed",
-            why: "no issue yet: `durable::replace` reports a failed flush of the folder although \
-                  the new text is in place, and the next save then takes it for a conflict",
-        }],
+        &[LITTER],
     );
 }
 
@@ -217,6 +213,37 @@ fn a_note_written_in_place_is_found_out() {
         "error: One is lost",
         "error: it said that it worked, but Areas/One.md changed",
         "kill: Areas/One.md is cut short",
+    ] {
+        assert!(report.contains(fault), "{fault} is not in {report}");
+    }
+}
+
+/// The next start clears away the record beside it, which must not pass for the old state.
+#[test]
+fn a_failure_that_changed_everything_is_found_out() {
+    let dishonest = |vault: &Vault| {
+        let staging = ".helixnotes/staging/6f2c1a52-0d0c-4b52-8a51-3f2f0f7b7c11";
+        let text = |error: std::io::Error| error.to_string();
+        let one = vault.at("Areas/One.md");
+        let old = std::fs::read_to_string(&one).map_err(text)?;
+        std::fs::write(&one, old.replace("[[Plan]]", "[[Scheme]]")).map_err(text)?;
+        // The step to fail: nothing is reported when it works.
+        std::fs::metadata(vault.at("Areas/One.md"))
+            .map(drop)
+            .map_err(|error| {
+                vault.write(&format!("{staging}/origin"), "Areas/One.md");
+                vault.write(&format!("{staging}/claimed/One.md"), &old);
+                error.to_string()
+            })
+    };
+    let report = std::panic::catch_unwind(|| sweep("dishonest", |_| {}, dishonest, &[]))
+        .unwrap_err()
+        .downcast::<String>()
+        .unwrap();
+    // Once for the write that was cut short, and once for the step after it.
+    for fault in [
+        "error: it said that it failed, but Areas/One.md changed\n    at 2 steps",
+        "error: after the next start it said that it failed, but Areas/One.md changed\n    at 1 steps",
     ] {
         assert!(report.contains(fault), "{fault} is not in {report}");
     }

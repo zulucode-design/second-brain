@@ -1219,15 +1219,7 @@ fn delete_note_inner(
     };
     if let Some(index) = quick_access_index {
         quick_access.remove(index);
-        if let Err(error) = save_quick_access_entries(vault_path, &quick_access) {
-            // The last step of a save can fail with the new list in place.
-            return Err(match restore_quick_access() {
-                Ok(()) => error,
-                Err(rollback_error) => format!(
-                    "Repair required: {error}. Quick Access rollback also failed: {rollback_error}"
-                ),
-            });
-        }
+        save_quick_access_entries(vault_path, &quick_access)?;
     }
 
     let filename = src
@@ -1772,17 +1764,15 @@ fn update_wikilinks_after_rename_with_fault(
             } else {
                 replace_linked_note(&path, &result)
             };
-            // Listed even when it failed: the last step of a replacement can fail with the new
-            // text in place.
-            update.notes.push(RewrittenNote {
-                path: path.clone(),
-                before: content,
-                after: result,
-            });
             if let Err(error) = written {
                 let error = format!("Could not update links in {}: {error}", path.display());
                 return Err(undo(update, error));
             }
+            update.notes.push(RewrittenNote {
+                path,
+                before: content,
+                after: result,
+            });
         }
     }
     Ok(update)

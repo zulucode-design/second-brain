@@ -359,15 +359,15 @@ fn check(
     let recorded = now
         .keys()
         .any(|path| is_recovery(path) && !FOREIGN.contains(&path.as_str()));
+    let (said, expected) = if failed {
+        ("it said that it failed", before)
+    } else {
+        ("it said that it worked", after)
+    };
     if !killed {
-        let (said, expected) = if failed {
-            ("it said that it failed", before)
-        } else {
-            ("it said that it worked", after)
-        };
+        // Its recovery record may still be there, as long as the next start then clears it away.
         let settled = settled(&now);
-        // A failure may leave its recovery record, as long as the next start then settles it.
-        if settled != self::settled(expected) && !(recorded && failed) {
+        if settled != self::settled(expected) {
             found.push(format!("{said}, but {}", difference(&settled, expected)));
         }
         if !recorded {
@@ -376,14 +376,15 @@ fn check(
     }
     // Most steps only read, so that many runs end with the same files.
     let later = settled_before
-        .entry((killed || failed, now))
+        .entry((killed, failed, now))
         .or_insert_with(|| {
             let warnings = vault.start();
             let now = vault.tree();
             let mut later = damage(&now, before, after);
-            later.extend(unfinished(&now, before, after));
-            if !killed && !failed && later.is_empty() && now != *after {
-                later.push("what it did is undone".to_string());
+            if killed {
+                later.extend(unfinished(&now, before, after));
+            } else if now != *expected {
+                later.push(format!("{said}, but {}", difference(&now, expected)));
             }
             if !warnings.is_empty() {
                 later.push(format!("there is a warning: {}", warnings.join("; ")));
@@ -398,8 +399,9 @@ fn check(
     found
 }
 
-/// What the next start makes of files that a run left, by whether the run may have done nothing.
-type Settled = BTreeMap<(bool, Tree), Vec<String>>;
+/// What the next start makes of files that a run left, by whether it was killed and whether it said
+/// that it failed.
+type Settled = BTreeMap<(bool, bool, Tree), Vec<String>>;
 
 /// Sweep `operation`, after `prepare` has set the vault up for it, and hold what it finds against
 /// `known`. Set `SWEEP_PRINT` to see every case.

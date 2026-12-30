@@ -72,11 +72,14 @@ pub fn replace(path: &Path, data: &[u8], mode: Mode) -> Result<(), String> {
             return Err("injected failure before replace".to_string());
         }
 
+        // Opened first, because nothing may be reported as failed once the new file is in place.
+        #[cfg(unix)]
+        let directory = std::fs::File::open(parent).map_err(|error| error.to_string())?;
         atomic_replace(&temporary, path)?;
         #[cfg(unix)]
-        std::fs::File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| error.to_string())?;
+        if let Err(error) = directory.sync_all() {
+            log::warn!("A power cut may undo the last change in {parent:?}: {error}");
+        }
         Ok(())
     })();
 
