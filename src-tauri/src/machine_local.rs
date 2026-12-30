@@ -143,12 +143,12 @@ pub(crate) fn vault_id(vault_path: &Path) -> Result<String, String> {
         clippy::disallowed_methods,
         reason = "ADR 0006: whoever creates this file decides the identity, and an empty one is taken over"
     )]
-    match std::fs::OpenOptions::new()
+    let created = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
-        .open(&path)
-    {
+        .open(&path);
+    match created {
         Ok(file) => {
             // Hold the lock across the write so a process that opens the file in the gap
             // waits for this claim instead of reading it as abandoned.

@@ -401,15 +401,20 @@ fn build_search_schema() -> SearchSchema {
     }
 }
 
+/// Delete the folder of a search index, if it is there.
+fn drop_index(folder: &Path) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "an index is made from the notes and rebuilt"
+    )]
+    let _ = fs::remove_dir_all(folder);
+}
+
 impl SearchIndex {
     pub fn new(vault_path: &str) -> Result<Self, String> {
         let fields = build_search_schema();
         let schema = fields.schema.clone();
 
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "every folder here holds an index, which is made from the notes and rebuilt"
-        )]
         let index = {
             // No in-vault fallback: an index inside a synced vault is the situation this
             // whole layout exists to prevent, so a machine with nowhere to put it fails
@@ -421,10 +426,10 @@ impl SearchIndex {
             // Drop indexes left at the two earlier locations. The index is derived from
             // the notes, so discarding it costs one rebuild and nothing else.
             let hn = helixnotes_dir(vault_path);
-            let _ = fs::remove_dir_all(hn.join("search_index"));
+            drop_index(&hn.join("search_index"));
             let _ = fs::remove_file(hn.join("search_index.version"));
             if let Some(legacy) = legacy_path_keyed_index(vault_path) {
-                let _ = fs::remove_dir_all(legacy);
+                drop_index(&legacy);
             }
 
             // One-time wipe when the schema/tokenizer version changes; rebuild() repopulates.
@@ -432,7 +437,7 @@ impl SearchIndex {
                 .map(|v| v.trim() == INDEX_SCHEMA_VERSION)
                 .unwrap_or(false);
             if !version_ok {
-                let _ = fs::remove_dir_all(&index_dir);
+                drop_index(&index_dir);
             }
             fs::create_dir_all(&index_dir).map_err(|e| e.to_string())?;
             let dir = MmapDirectory::open(&index_dir).map_err(|e| e.to_string())?;
@@ -440,7 +445,7 @@ impl SearchIndex {
                 Ok(idx) => idx,
                 Err(_) => {
                     // Schema mismatch (older index) or corruption: wipe and recreate.
-                    let _ = fs::remove_dir_all(&index_dir);
+                    drop_index(&index_dir);
                     fs::create_dir_all(&index_dir).map_err(|e| e.to_string())?;
                     let dir = MmapDirectory::open(&index_dir).map_err(|e| e.to_string())?;
                     Index::open_or_create(dir, schema.clone()).map_err(|e| e.to_string())?

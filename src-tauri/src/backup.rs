@@ -922,10 +922,6 @@ fn remove_journal(path: &Path) -> Result<(), String> {
 
 /// Recursively delete a journal-named stage or rollback directory next to its vault, and
 /// nothing else.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the check above it lets only the restore's own folders through"
-)]
 fn remove_restore_dir(path: &Path, vault_parent: Option<&Path>) -> Result<(), String> {
     let named = path.parent() == vault_parent
         && path
@@ -935,7 +931,12 @@ fn remove_restore_dir(path: &Path, vault_parent: Option<&Path>) -> Result<(), St
     if !named {
         return Err(format!("Refusing to delete {}", path.display()));
     }
-    match fs::remove_dir_all(path) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the check above it lets only the restore's own folders through"
+    )]
+    let removed = fs::remove_dir_all(path);
+    match removed {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("Cannot remove {}: {error}", path.display())),

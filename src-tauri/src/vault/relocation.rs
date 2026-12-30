@@ -687,7 +687,7 @@ where
     }
     #[expect(
         clippy::disallowed_methods,
-        reason = "the name is free since the note was claimed above"
+        reason = "the claim above has freed the name. A note that another program puts there meanwhile is lost: #306"
     )]
     if let Err(error) = fs::rename(&replacement, &source) {
         return put_back(format!("Could not install rewritten note: {error}"));
