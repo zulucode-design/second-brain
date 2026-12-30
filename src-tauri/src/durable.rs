@@ -233,6 +233,12 @@ pub fn temporary_name() -> String {
     format!(".{}.tmp", uuid::Uuid::new_v4())
 }
 
+pub fn is_temporary_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix('.')?.strip_suffix(".tmp"))
+        .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
+}
+
 /// Move a finished file to `destination` in one step, so that nobody sees a part of it there, and
 /// only if that name is free: otherwise this fails with `AlreadyExists`. After any failure the
 /// file is still at `source`.

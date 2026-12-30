@@ -7,24 +7,18 @@ use super::cases::{self, litter};
 use super::libc_hooks::{apart, watch, without, Fault};
 use super::sweep::{refused, vaults, Known, Vault};
 use crate::commands;
+use crate::vault::relocation::recover_interrupted;
 
 const APP: &str = ".helixnotes";
 const ATTACHMENTS: &str = ".helixnotes/attachments";
 const TRASH: &str = ".helixnotes/trash";
 const REFUSED: &str = "a notebook cannot be moved to another drive or mounted folder";
 
-/// What a note that is moved away from here can leave: its new copy as with every command, and its
-/// old one, which is not in the staging area, so that no start removes it.
-fn left_in(folder: &str) -> Vec<Known> {
-    let mut known = litter(&[folder]);
-    known.push(old_copy(folder));
-    known
-}
-
+/// The old file of a note that is moved away from here, which is not in the staging area.
 fn old_copy(folder: &str) -> Known {
     Known {
         fault: format!("error: it said that it worked, but {folder}/.<id>.tmp is there"),
-        why: "#302: as the other temporary files, which no start looks for",
+        why: "the note is at its new place, and the next start removes this by the record of the move",
     }
 }
 
@@ -47,7 +41,9 @@ fn move_note_to_another_filesystem() {
 
 #[test]
 fn move_note_from_another_filesystem() {
-    apart("Projects", || cases::move_note_with(&left_in("Projects")));
+    apart("Projects", || {
+        cases::move_note_with(&[old_copy("Projects")])
+    });
 }
 
 #[test]
@@ -57,7 +53,9 @@ fn delete_note_to_another_filesystem() {
 
 #[test]
 fn delete_note_from_another_filesystem() {
-    apart("Projects", || cases::delete_note_with(&left_in("Projects")));
+    apart("Projects", || {
+        cases::delete_note_with(&[old_copy("Projects")])
+    });
 }
 
 #[test]
@@ -67,7 +65,7 @@ fn restore_note_to_another_filesystem() {
 
 #[test]
 fn restore_note_from_another_filesystem() {
-    apart(TRASH, || cases::restore_note_with(&left_in(TRASH)));
+    apart(TRASH, || cases::restore_note_with(&[old_copy(TRASH)]));
 }
 
 #[test]
@@ -179,18 +177,12 @@ fn a_rescue_that_is_tried_again_publishes_nothing_twice() {
     const STRANDED: &str = "---\nid: id-Lost\n---\nThe text.\n";
     const USERS: &str = "---\nid: id-Lost\n---\nThe texT.\n";
     const STAGING: &str = ".helixnotes/staging/0b5a1f0e-8a57-4a52-9a53-0d4f2a1f7c11";
-    type Site = (
-        &'static str,
-        &'static str,
-        fn(&Vault),
-        fn(&Vault) -> Result<(), String>,
-    );
+    type Site = (&'static str, &'static str, fn(&Vault));
     let sites: [Site; 2] = [
         (
             ".helixnotes/unfiled",
             ".helixnotes/relocation-recovery/def/Lost.md",
             |_| {},
-            |vault| crate::machine_local::migrate(&vault.root),
         ),
         (
             "Projects",
@@ -199,14 +191,10 @@ fn a_rescue_that_is_tried_again_publishes_nothing_twice() {
                 vault.write(&format!("{STAGING}/origin"), "Projects/Lost.md\n");
                 vault.write(&format!("{STAGING}/replacement.md"), "not published");
             },
-            |vault| {
-                crate::vault::relocation::sweep_staging(&vault.root);
-                Ok(())
-            },
         ),
     ];
     let mut said = Vec::new();
-    for (folder, stranded, prepare, operation) in sites {
+    for (folder, stranded, prepare) in sites {
         for (elsewhere, missing) in [
             ("no such folder", &[][..]),
             ("no such folder", &["publish"][..]),
@@ -222,7 +210,9 @@ fn a_rescue_that_is_tried_again_publishes_nothing_twice() {
                 let roots = std::slice::from_ref(&vault.root);
                 let go = |fault| {
                     watch(roots, fault, false, || {
-                        apart(elsewhere, || without(missing, || operation(&vault)))
+                        apart(elsewhere, || {
+                            without(missing, || recover_interrupted(&vault.root).1)
+                        })
                     })
                 };
                 let first = go(fault);
@@ -242,7 +232,7 @@ fn a_rescue_that_is_tried_again_publishes_nothing_twice() {
                         "{fault:?}: not taken back"
                     );
                 }
-                go(Fault::None).result.unwrap();
+                assert!(go(Fault::None).result.is_empty());
                 let mut notes: Vec<_> = std::fs::read_dir(vault.at(folder))
                     .unwrap()
                     .map(|entry| entry.unwrap().path())
@@ -256,10 +246,13 @@ fn a_rescue_that_is_tried_again_publishes_nothing_twice() {
             };
             for at in 1..=run(Fault::None).0 {
                 let _ = run(Fault::Error(at));
-                said.extend(run(Fault::Kill(at)).1.err());
+                said.extend(run(Fault::Kill(at)).1);
             }
         }
     }
     let both = "its copy remains at";
-    assert!(said.iter().any(|said| said.contains(both)), "{said:?}");
+    assert!(
+        said.iter().any(|said| said.message.contains(both)),
+        "{said:?}"
+    );
 }

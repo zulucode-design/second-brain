@@ -247,8 +247,7 @@ impl Vault {
             crate::vault::operations::ensure_vault_structure(path)?;
             crate::machine_local::migrate(&self.root)?;
             crate::vault_settings::load_or_create(&self.root, 20)?;
-            crate::vault::relocation::sweep_staging(&self.root);
-            let failures = crate::vault::relocation::recover_directory_relocations(&self.root);
+            let (_, failures) = crate::vault::relocation::recover_interrupted(&self.root);
             if !failures.is_empty() {
                 return Ok(failures
                     .into_iter()

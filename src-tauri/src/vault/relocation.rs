@@ -41,10 +41,14 @@ const NOTE_MOVE: &str = "note-move-";
 /// Only on this machine, as the manifests are. On another one the old file may be about to go.
 #[derive(Serialize, Deserialize)]
 struct NoteMove {
+    /// The folder of the vault that it is about.
+    vault: OsString,
     source: OsString,
     destination: OsString,
     /// The hidden name that the finished copy has until it is published.
     staged: OsString,
+    /// Where the old file may be put when the copy is published.
+    claimed: [OsString; 2],
     source_hash: [u8; 32],
     copy_hash: [u8; 32],
 }
@@ -58,6 +62,9 @@ pub struct DirectoryRewrite {
 
 #[derive(Serialize, Deserialize)]
 struct DirectoryMoveManifest {
+    /// The folder of the vault that it is about, which earlier versions did not write.
+    #[serde(default)]
+    vault: Option<OsString>,
     source: PathBuf,
     destination: PathBuf,
     ownership_marker: String,
@@ -85,10 +92,20 @@ pub struct DirectoryRelocation {
     recorded: bool,
 }
 
+/// Something that a start could not finish, and left as it was for the next one.
 #[derive(Debug)]
-pub struct DirectoryRecoveryFailure {
+pub struct RecoveryFailure {
     pub message: String,
     pub paths: Vec<String>,
+}
+
+impl RecoveryFailure {
+    fn at(path: &Path, error: impl std::fmt::Display) -> Self {
+        Self {
+            message: format!("{}: {error}", path.display()),
+            paths: vec![path.to_string_lossy().into_owned()],
+        }
+    }
 }
 
 impl DirectoryRelocation {
@@ -244,6 +261,7 @@ pub fn relocate_directory(
         return Err(error);
     }
     let manifest = DirectoryMoveManifest {
+        vault: Some(vault.as_os_str().into()),
         source: source
             .strip_prefix(&vault)
             .map_err(|error| error.to_string())?
@@ -321,186 +339,230 @@ pub fn relocate_directory(
     Ok(transaction)
 }
 
-/// Complete directory moves that were interrupted after their durable manifest was written, and
-/// take back note moves that left the note in both places.
-pub fn recover_directory_relocations(vault_root: &Path) -> Vec<DirectoryRecoveryFailure> {
-    let Ok(vault) = canonical_directory(vault_root, "vault path") else {
-        return vec![DirectoryRecoveryFailure {
-            message: "Could not open the vault for directory-move recovery".to_string(),
-            paths: vec![vault_root.to_string_lossy().to_string()],
-        }];
-    };
-    let recovery_root = match crate::machine_local::relocation_dir(&vault) {
-        Ok(root) => root,
-        Err(message) => {
-            return vec![DirectoryRecoveryFailure {
-                message,
-                paths: vec![vault.to_string_lossy().to_string()],
-            }]
-        }
-    };
-    let Ok(entries) = fs::read_dir(&recovery_root) else {
-        return Vec::new();
+/// Finish or take back what an app that died left half done. Returns how many notes were put back,
+/// and what could not be recovered: as long as there is any of it, no note may be filed elsewhere,
+/// because it can be one of those that are half moved.
+///
+/// Only nothing being there means that there is nothing to recover. What cannot be read is a
+/// failure, and stays as it is for the next start or retry.
+pub fn recover_interrupted(vault_root: &Path) -> (usize, Vec<RecoveryFailure>) {
+    let vault = match crate::vault::path::canonicalize(vault_root, "vault path") {
+        Ok(vault) => vault,
+        Err(error) => return (0, vec![RecoveryFailure::at(vault_root, error)]),
     };
     let mut failures = Vec::new();
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => {
-                failures.push(DirectoryRecoveryFailure {
-                    message: format!("could not read a recovery directory entry: {error}"),
-                    paths: vec![recovery_root.to_string_lossy().to_string()],
-                });
-                continue;
+    if let Err(error) = crate::machine_local::migrate_relocation(&vault) {
+        failures.push(RecoveryFailure::at(&vault, error));
+    }
+    let (records, unlisted) = recovery_records(&vault);
+    let mut settled = unlisted.is_empty();
+    failures.extend(unlisted);
+    let (note_moves, notebook_moves): (Vec<_>, Vec<_>) = records.into_iter().partition(|record| {
+        let name = record.file_name().unwrap_or_default();
+        name.to_string_lossy().starts_with(NOTE_MOVE)
+    });
+    for record in note_moves {
+        if let Err(error) = recover_note_move(&vault, &record) {
+            settled = false;
+            failures.push(RecoveryFailure::at(&record, error));
+        }
+    }
+    let (restored, unswept) = sweep_staging(&vault, settled);
+    // A note that is still in staging is missing from the notebook it belongs to.
+    let whole = unswept.is_empty();
+    failures.extend(unswept);
+    for transaction in notebook_moves {
+        failures.extend(recover_notebook_move(&vault, &transaction, whole).err());
+    }
+    (restored, failures)
+}
+
+/// Everything in the folder of this machine's records of moves, and what could not be listed.
+fn recovery_records(vault: &Path) -> (Vec<PathBuf>, Vec<RecoveryFailure>) {
+    let folder = match crate::machine_local::relocation_dir(vault) {
+        Ok(folder) => folder,
+        Err(error) => return (Vec::new(), vec![RecoveryFailure::at(vault, error)]),
+    };
+    let unread = |error| {
+        let error = format!("could not look for interrupted moves: {error}");
+        RecoveryFailure::at(&folder, error)
+    };
+    let mut records = Vec::new();
+    let mut failures = Vec::new();
+    match fs::read_dir(&folder) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) => records.push(entry.path()),
+                    Err(error) => failures.push(unread(error)),
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => failures.push(unread(error)),
+    }
+    (records, failures)
+}
+
+/// Complete a directory move that was interrupted after its durable manifest was written. `whole` is
+/// false when a note may be missing from the notebook because it could not be put back from staging.
+fn recover_notebook_move(
+    vault: &Path,
+    transaction_dir: &Path,
+    whole: bool,
+) -> Result<(), RecoveryFailure> {
+    let name = transaction_dir.file_name().unwrap_or_default();
+    if crate::durable::is_temporary_name(name) {
+        // A copy on its way here from the vault, where the whole of it still is.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "an unfinished copy that this app made of a record"
+        )]
+        let _ = fs::remove_dir_all(transaction_dir);
+        return Ok(());
+    }
+    let manifest_path = transaction_dir.join(DIRECTORY_MANIFEST);
+    match fs::metadata(&manifest_path) {
+        // Before #61 the final manifest path was created before its bytes were
+        // written. A process killed in that window had not started the directory
+        // rename, so this zero-byte legacy residue authorizes no recovery work.
+        Ok(metadata) if metadata.len() == 0 && metadata.is_file() => {
+            let _ = cleanup_directory_manifest(transaction_dir);
+            return Ok(());
+        }
+        Ok(_) => {}
+        // Killed after reserving the directory but before the manifest became durable,
+        // so no move was ever authorized and there is nothing to replay. Discard it,
+        // or these accumulate for the life of the vault. `remove_dir` refuses to touch
+        // a non-empty directory, so unknown contents are left for inspection rather
+        // than deleted. The known temporary manifest is safe to remove: its private
+        // name never authorizes recovery.
+        Err(error) if is_absent(&error) => {
+            let _ = fs::remove_file(transaction_dir.join(DIRECTORY_MANIFEST_TEMP));
+            let _ = fs::remove_dir(transaction_dir);
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(RecoveryFailure::at(
+                &manifest_path,
+                format!("could not look for a move manifest: {error}"),
+            ));
+        }
+    }
+    let remove_record = |manifest: &DirectoryMoveManifest| match &manifest.vault {
+        Some(recorded) if is_of_another_copy(vault, recorded)? => Ok(()),
+        _ => cleanup_directory_manifest(transaction_dir),
+    };
+    let mut affected_paths = vec![manifest_path.to_string_lossy().to_string()];
+    let result = (|| {
+        let bytes = fs::read(&manifest_path)
+            .map_err(|error| format!("could not read move manifest: {error}"))?;
+        let manifest: DirectoryMoveManifest = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("could not parse move manifest: {error}"))?;
+        validate_relative_path(&manifest.source)?;
+        validate_relative_path(&manifest.destination)?;
+        let source = vault.join(&manifest.source);
+        let destination = vault.join(&manifest.destination);
+        affected_paths.push(source.to_string_lossy().to_string());
+        affected_paths.push(destination.to_string_lossy().to_string());
+        for rewrite in &manifest.rewrites {
+            affected_paths.push(
+                source
+                    .join(&rewrite.relative_path)
+                    .to_string_lossy()
+                    .to_string(),
+            );
+            affected_paths.push(
+                destination
+                    .join(&rewrite.relative_path)
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        }
+        // Not through a link, which leads to a folder that is not the one that was moved.
+        let is_marked = |root: &Path| {
+            let marker = root.join(&manifest.ownership_marker);
+            recorded_file(vault, &marker)?.map_or(Ok(false), |marker| {
+                fs::read_to_string(marker)
+                    .map(|token| token == manifest.ownership_token)
+                    .map_err(|error| format!("could not read ownership marker: {error}"))
+            })
+        };
+        let (root, use_after) = match (
+            is_marked(&manifest.source)?,
+            is_marked(&manifest.destination)?,
+        ) {
+            (true, false) => (source, false),
+            (false, true) => (destination, true),
+            // The move was finished or taken back, or the user has renamed or deleted the
+            // notebook since. A folder that has its name now is another one.
+            (false, false) => return remove_record(&manifest),
+            // A name that changed only in case, where case makes no difference.
+            (true, true) if same_file::is_same_file(&source, &destination).unwrap_or(false) => {
+                (destination, true)
+            }
+            (true, true) => {
+                return Err(
+                    "source and destination state is ambiguous; both were preserved".to_string(),
+                )
             }
         };
-        let transaction_dir = entry.path();
-        if entry.file_name().to_string_lossy().starts_with(NOTE_MOVE) {
-            if let Err(error) = recover_note_move(&vault, &transaction_dir) {
-                let path = transaction_dir.to_string_lossy().to_string();
-                failures.push(DirectoryRecoveryFailure {
-                    message: format!("{path}: {error}"),
-                    paths: vec![path],
-                });
-            }
-            continue;
-        }
-        let manifest_path = transaction_dir.join(DIRECTORY_MANIFEST);
-        if !manifest_path.is_file() {
-            // Killed after reserving the directory but before the manifest became durable,
-            // so no move was ever authorized and there is nothing to replay. Discard it,
-            // or these accumulate for the life of the vault. `remove_dir` refuses to touch
-            // a non-empty directory, so unknown contents are left for inspection rather
-            // than deleted. The known temporary manifest is safe to remove: its private
-            // name never authorizes recovery.
-            let _ = fs::remove_file(transaction_dir.join(DIRECTORY_MANIFEST_TEMP));
-            let _ = fs::remove_dir(&transaction_dir);
-            continue;
-        }
-        if manifest_path
-            .metadata()
-            .is_ok_and(|metadata| metadata.len() == 0)
-        {
-            // Before #61 the final manifest path was created before its bytes were
-            // written. A process killed in that window had not started the directory
-            // rename, so this zero-byte legacy residue authorizes no recovery work.
-            let _ = cleanup_directory_manifest(&transaction_dir);
-            continue;
-        }
-        let mut affected_paths = vec![manifest_path.to_string_lossy().to_string()];
-        let result = (|| {
-            let bytes = fs::read(&manifest_path)
-                .map_err(|error| format!("could not read move manifest: {error}"))?;
-            let manifest: DirectoryMoveManifest = serde_json::from_slice(&bytes)
-                .map_err(|error| format!("could not parse move manifest: {error}"))?;
-            validate_relative_path(&manifest.source)?;
-            validate_relative_path(&manifest.destination)?;
-            let source = vault.join(&manifest.source);
-            let destination = vault.join(&manifest.destination);
-            affected_paths.push(source.to_string_lossy().to_string());
-            affected_paths.push(destination.to_string_lossy().to_string());
-            for rewrite in &manifest.rewrites {
-                affected_paths.push(
-                    source
-                        .join(&rewrite.relative_path)
-                        .to_string_lossy()
-                        .to_string(),
-                );
-                affected_paths.push(
-                    destination
-                        .join(&rewrite.relative_path)
-                        .to_string_lossy()
-                        .to_string(),
-                );
-            }
-            let is_marked =
-                |root: &Path| match fs::read_to_string(root.join(&manifest.ownership_marker)) {
-                    Ok(token) => Ok(token == manifest.ownership_token),
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                        ) =>
-                    {
-                        Ok(false)
-                    }
-                    Err(error) => Err(format!("could not read ownership marker: {error}")),
-                };
-            let (root, use_after) = match (is_marked(&source)?, is_marked(&destination)?) {
-                (true, false) => (source, false),
-                (false, true) => (destination, true),
-                // The move was finished or taken back, or the user has renamed or deleted the
-                // notebook since. A folder that has its name now is another one.
-                (false, false) => return cleanup_directory_manifest(&transaction_dir),
-                // A name that changed only in case, where case makes no difference.
-                (true, true) if same_file::is_same_file(&source, &destination).unwrap_or(false) => {
-                    (destination, true)
-                }
-                (true, true) => {
-                    return Err(
-                        "source and destination state is ambiguous; both were preserved"
-                            .to_string(),
-                    )
-                }
-            };
-            let identity = Handle::from_path(&root)
-                .map_err(|error| format!("could not identify recovery directory: {error}"))?;
+        let identity = Handle::from_path(&root)
+            .map_err(|error| format!("could not identify recovery directory: {error}"))?;
+        verify_directory_owner(
+            &root,
+            &identity,
+            &manifest.ownership_marker,
+            &manifest.ownership_token,
+        )?;
+        for rewrite in &manifest.rewrites {
             verify_directory_owner(
                 &root,
                 &identity,
                 &manifest.ownership_marker,
                 &manifest.ownership_token,
             )?;
-            for rewrite in &manifest.rewrites {
-                verify_directory_owner(
-                    &root,
-                    &identity,
-                    &manifest.ownership_marker,
-                    &manifest.ownership_token,
-                )?;
-                validate_relative_path(&rewrite.relative_path)?;
-                let path = root.join(&rewrite.relative_path);
-                if !is_there(&path)? {
-                    // Deleted or renamed by the user since.
+            let Some(path) = recorded_file(&root, &rewrite.relative_path)? else {
+                if whole {
+                    // Deleted, renamed or moved away by the user since.
                     continue;
                 }
-                rewrite_file(&vault, &path, |current| {
-                    let target = if use_after {
-                        &rewrite.after
-                    } else {
-                        &rewrite.before
-                    };
-                    if current == rewrite.before || current == rewrite.after {
-                        Ok(target.clone())
-                    } else if !use_after {
-                        // Edited since, where it always was: there is nothing to finish.
-                        Ok(current.to_vec())
-                    } else {
-                        Err("note changed after the recorded notebook move".to_string())
-                    }
-                })?;
-            }
-            // In the order of `forget_record`.
-            cleanup_directory_manifest(&transaction_dir)?;
-            if let Err(error) = remove_ownership_marker(
-                &root,
-                &manifest.ownership_marker,
-                &manifest.ownership_token,
-            ) {
-                log::warn!("Could not remove the marker of a recovered notebook move: {error}");
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            affected_paths.sort();
-            affected_paths.dedup();
-            failures.push(DirectoryRecoveryFailure {
-                message: format!("{}: {error}", manifest_path.display()),
-                paths: affected_paths,
-            });
+                let path = root.join(&rewrite.relative_path);
+                return Err(format!("{} could not be put back yet", path.display()));
+            };
+            rewrite_file(vault, &path, |current| {
+                let target = if use_after {
+                    &rewrite.after
+                } else {
+                    &rewrite.before
+                };
+                if current == rewrite.before || current == rewrite.after {
+                    Ok(target.clone())
+                } else if !use_after {
+                    // Edited since, where it always was: there is nothing to finish.
+                    Ok(current.to_vec())
+                } else {
+                    Err("note changed after the recorded notebook move".to_string())
+                }
+            })?;
         }
-    }
-    failures
+        // In the order of `forget_record`.
+        remove_record(&manifest)?;
+        if let Err(error) =
+            remove_ownership_marker(&root, &manifest.ownership_marker, &manifest.ownership_token)
+        {
+            log::warn!("Could not remove the marker of a recovered notebook move: {error}");
+        }
+        Ok(())
+    })();
+    result.map_err(|error: String| {
+        affected_paths.sort();
+        affected_paths.dedup();
+        RecoveryFailure {
+            message: format!("{}: {error}", manifest_path.display()),
+            paths: affected_paths,
+        }
+    })
 }
 
 /// The destructive filesystem seam for moving a Markdown note inside one vault.
@@ -766,6 +828,15 @@ where
     // Written in full before it gets its name: a note under its own name is never half written,
     // whatever stops the app.
     let transaction_dir = create_staging_dir(&vault)?;
+    let claimed = [
+        transaction_dir.join(
+            source
+                .file_name()
+                .unwrap_or_else(|| OsStr::new("recovery.md")),
+        ),
+        // For a folder on another filesystem than the staging area.
+        source.with_file_name(crate::durable::temporary_name()),
+    ];
     let record = crate::machine_local::relocation_dir(&vault)
         .map(|folder| folder.join(format!("{NOTE_MOVE}{}.json", uuid::Uuid::new_v4())));
     let published = record.and_then(|record| {
@@ -780,17 +851,22 @@ where
                 write_note_move(
                     &record,
                     &NoteMove {
+                        vault: vault.as_os_str().into(),
                         source: relative(&source),
                         destination: relative(destination),
                         staged: relative(&staged),
+                        claimed: claimed.each_ref().map(|path| relative(path)),
                         source_hash,
                         copy_hash,
                     },
                 )
             })
             .map_err(|error| {
-                if fs::remove_file(&staged).is_ok() {
-                    let _ = fs::remove_file(&record);
+                // In the order of `recover_note_move`.
+                if matches!(fs::remove_file(&record), Err(error) if !is_absent(&error)) {
+                    log::warn!("Could not remove the record of a note move that failed");
+                } else {
+                    let _ = fs::remove_file(&staged);
                 }
                 format!("Could not reserve relocation destination: {error}")
             })?;
@@ -827,19 +903,14 @@ where
         return take_back(error);
     }
 
-    let mut recovery_source = transaction_dir.join(
-        source
-            .file_name()
-            .unwrap_or_else(|| OsStr::new("recovery.md")),
-    );
+    let [mut recovery_source, beside] = claimed;
     #[expect(
         clippy::disallowed_methods,
         reason = "the staging folder is this call's own"
     )]
     let mut claimed = fs::rename(&source, &recovery_source);
     if is_elsewhere(&claimed) {
-        // The note is safe at its new place, so nothing has to find this one after a crash.
-        recovery_source = source.with_file_name(crate::durable::temporary_name());
+        recovery_source = beside;
         #[expect(clippy::disallowed_methods, reason = "the temporary name is new")]
         let aside = fs::rename(&source, &recovery_source);
         claimed = aside;
@@ -858,8 +929,7 @@ where
         });
     if let Err(error) = verified {
         let restore = restore_recovery_source(&recovery_source, &source);
-        // Never both: the next start sweeps the staging folder, so the destination may by then be
-        // the only copy.
+        // Never both: without the source, the next start needs the record and the destination.
         let cleanup = match &restore {
             Ok(()) => remove_owned_file(&destination, &destination_identity),
             Err(_) => Err("skipped, because the source was not recovered".to_string()),
@@ -878,11 +948,10 @@ where
     }
 
     // The note is safe at its new place, so the claimed source is litter, which the next start
-    // sweeps away when it cannot be removed here.
+    // removes by the record when it cannot be removed here.
     if let Err(error) = remove_redundant_file(&recovery_source) {
         log::warn!("Could not remove the old copy of a relocated note: {error}");
-    }
-    if let Err(error) = fs::remove_file(&record) {
+    } else if let Err(error) = fs::remove_file(&record) {
         log::warn!("Could not remove the record of a finished note move: {error}");
     }
     let _ = fs::remove_dir(&transaction_dir);
@@ -965,7 +1034,11 @@ fn validate_preferred_name(name: &OsStr) -> Result<(), String> {
 
 /// Whether this transaction directory carries the manifest that authorizes replaying it.
 pub(crate) fn is_manifest_transaction(transaction_dir: &Path) -> Result<bool, String> {
-    is_there(&transaction_dir.join(DIRECTORY_MANIFEST))
+    match fs::metadata(transaction_dir.join(DIRECTORY_MANIFEST)) {
+        Ok(_) => Ok(true),
+        Err(error) if is_absent(&error) => Ok(false),
+        Err(error) => Err(format!("could not look for a move manifest: {error}")),
+    }
 }
 
 /// Whether a rename failed because the two folders are on different filesystems: a mounted one or
@@ -1141,27 +1214,71 @@ fn write_note_move(path: &Path, record: &NoteMove) -> io::Result<()> {
 }
 
 /// Take back a move that the app died in while the note had both its files. A file that is not as
-/// the move left it is the user's: then both stay.
+/// the move left it, or is in a folder that is a link now, is the user's: then both stay.
 fn recover_note_move(vault: &Path, record_path: &Path) -> Result<(), String> {
     let bytes = fs::read(record_path).map_err(|error| format!("could not read it: {error}"))?;
-    // It is whole before the note gets its name, so one that is cut short stands for nothing.
-    if let Ok(record) = serde_json::from_slice::<NoteMove>(&bytes) {
-        let in_vault = |path: &OsStr| {
-            validate_relative_path(Path::new(path))?;
-            Ok::<_, String>(vault.join(path))
+    let remove_file =
+        || fs::remove_file(record_path).map_err(|error| format!("could not remove it: {error}"));
+    let record: NoteMove = match serde_json::from_slice(&bytes) {
+        Ok(record) => record,
+        // Another version of the app wrote it.
+        Err(error) if error.is_data() => return Err(format!("could not understand it: {error}")),
+        // It is whole before the note gets its name, so one that is cut short stands for nothing.
+        Err(_) => return remove_file(),
+    };
+    let is_shared = is_of_another_copy(vault, &record.vault)?;
+    let remove_record = || if is_shared { Ok(()) } else { remove_file() };
+    let source = recorded_file(vault, Path::new(&record.source))?;
+    let destination = recorded_file(vault, Path::new(&record.destination))?;
+    let staged = recorded_file(vault, Path::new(&record.staged))?;
+    let is_same_file = |one: &Path, other: &Path| {
+        same_file::is_same_file(one, other)
+            .map_err(|error| format!("could not compare its files: {error}"))
+    };
+    if let Some(staged) = staged {
+        let is_copy = is_as_written(&staged, &record.copy_hash)?;
+        // Without a rename that never replaces, the copy has both names for a moment.
+        let published = match &destination {
+            Some(destination) => is_same_file(&staged, destination)?,
+            None => false,
         };
-        let source = in_vault(&record.source)?;
-        let destination = in_vault(&record.destination)?;
-        let staged = in_vault(&record.staged)?;
-        let mut published = true;
-        if is_there(&staged)? {
-            // Without a rename that never replaces, it has both names for a moment.
-            published = is_there(&destination)?
-                && same_file::is_same_file(&staged, &destination)
-                    .map_err(|error| format!("could not compare its files: {error}"))?;
+        if !published {
+            if is_shared {
+                return Ok(());
+            }
+            // First, because once the staged file is gone, the next start would take whatever has
+            // the name of the copy for it.
+            remove_record()?;
+        }
+        if is_copy {
             remove_redundant_file(&staged)?;
         }
-        if published
+        if !published {
+            return Ok(());
+        }
+    }
+    for claimed in &record.claimed {
+        let Some(claimed) = recorded_file(vault, Path::new(claimed))? else {
+            continue;
+        };
+        if is_as_written(&claimed, &record.source_hash)? {
+            // It was moved: its text is at the new place, or was, until the user changed that.
+            remove_redundant_file(&claimed)?;
+            continue;
+        }
+        // Another program changed it just before it was claimed, and only it has that text. The
+        // copy has the text from before.
+        if let Some(destination) = &destination {
+            if is_as_written(destination, &record.copy_hash)? {
+                remove_redundant_file(destination)?;
+            }
+        }
+        put_back(vault, &claimed, Path::new(&record.source))?;
+        return remove_record();
+    }
+    if let (Some(source), Some(destination)) = (source, destination) {
+        // They can be one file, by a hard link or a mounted folder.
+        if !is_same_file(&source, &destination)?
             && is_as_written(&source, &record.source_hash)?
             && is_as_written(&destination, &record.copy_hash)?
         {
@@ -1172,13 +1289,73 @@ fn recover_note_move(vault: &Path, record_path: &Path) -> Result<(), String> {
                 .map_err(|error| format!("could not sync the folder of its copy: {error}"))?;
         }
     }
-    fs::remove_file(record_path).map_err(|error| format!("could not remove it: {error}"))
+    remove_record()
+}
+
+/// Whether a record is about another copy of this vault that is still there. A copied folder has the
+/// identity of the first one, and so the same place for its records. What is done here for a record
+/// has to be done there too, so it stays.
+fn is_of_another_copy(vault: &Path, recorded: &OsStr) -> Result<bool, String> {
+    let recorded = Path::new(recorded);
+    let identity = |vault: &Path| fs::read(vault.join(".helixnotes").join("vault_id"));
+    let is_copy = same_file::is_same_file(vault, recorded).and_then(|same| {
+        // Not when another vault has taken the place of one that was renamed.
+        Ok(!same && identity(vault)? == identity(recorded)?)
+    });
+    match is_copy {
+        Err(error) if is_absent(&error) => Ok(false),
+        is_copy => is_copy
+            .map_err(|error| format!("could not look at the vault that it is about: {error}")),
+    }
+}
+
+/// What is at a path that the app recorded in the vault.
+enum Recorded {
+    Real(PathBuf, fs::Metadata),
+    /// It, or a folder on the way, is a link now, wherever that leads.
+    Linked,
+    Gone,
+}
+
+/// Look at a recorded path without following a link: what is behind one is not the app's, and may
+/// be outside the vault. Not knowing is an error.
+fn find_recorded(vault: &Path, relative: &Path) -> Result<Recorded, String> {
+    validate_relative_path(relative)?;
+    let mut path = vault.to_path_buf();
+    let mut found = None;
+    for component in relative.components() {
+        path.push(component);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if is_absent(&error) => return Ok(Recorded::Gone),
+            Err(error) => return Err(format!("could not look at {}: {error}", path.display())),
+        };
+        // Also of a junction.
+        if metadata.file_type().is_symlink() {
+            return Ok(Recorded::Linked);
+        }
+        found = Some(metadata);
+    }
+    Ok(found.map_or(Recorded::Gone, |metadata| Recorded::Real(path, metadata)))
+}
+
+/// The file at a recorded path, if there is a real one that no link leads to.
+fn recorded_file(vault: &Path, relative: &Path) -> Result<Option<PathBuf>, String> {
+    Ok(match find_recorded(vault, relative)? {
+        Recorded::Real(path, metadata) if metadata.is_file() => Some(path),
+        _ => None,
+    })
+}
+
+/// Whether nothing is there. Any other error means that this is not known.
+fn is_absent(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
 }
 
 fn is_as_written(path: &Path, hash: &[u8; 32]) -> Result<bool, String> {
-    if !is_there(path)? {
-        return Ok(false);
-    }
     let bytes =
         fs::read(path).map_err(|error| format!("could not read {}: {error}", path.display()))?;
     Ok(&digest(&bytes) == hash)
@@ -1256,7 +1433,9 @@ fn write_origin_marker(transaction_dir: &Path, vault: &Path, source: &Path) -> R
         .map_err(|error| format!("Could not record the rewrite source location: {error}"))?;
     let recorded = relative
         .to_str()
-        .ok_or("Vault paths must be valid UTF-8 to be recoverable")?;
+        .ok_or("Vault paths must be valid UTF-8 to be recoverable")?
+        // Another system may read it.
+        .replace(std::path::MAIN_SEPARATOR, "/");
     file.write_all(format!("{recorded}\n").as_bytes())
         .and_then(|_| file.sync_all())
         .map_err(|error| format!("Could not record the rewrite source location: {error}"))?;
@@ -1267,63 +1446,105 @@ fn write_origin_marker(transaction_dir: &Path, vault: &Path, source: &Path) -> R
 /// Clear the staging area left behind by an interrupted note rewrite, restoring any note
 /// whose only copy is the staged one.
 ///
-/// Runs at vault open, before recovery, so directory-move recovery finds a complete tree.
+/// Runs before notebook moves are recovered, so that they find a complete tree, and after note
+/// moves, which may need a file from here. `settled` is false when one of them was not recovered.
 ///
 /// A staged file is never replayed — only a `directory-move.json` manifest authorizes
 /// that, and those are machine-local — but it may still be the sole copy of a note. The
 /// `origin` marker says where it came from. It is the only copy when the replacement was not
 /// published, also when another note has taken its place since. Otherwise it is a stale
 /// duplicate, also when the user has deleted or renamed the note since.
-pub fn sweep_staging(vault_root: &Path) -> usize {
+fn sweep_staging(vault: &Path, settled: bool) -> (usize, Vec<RecoveryFailure>) {
     let mut restored = 0;
-    let staging = vault_root.join(".helixnotes").join(STAGING_DIR);
-    // Resolve the vault once so the per-transaction containment check below compares two
-    // canonical paths; a relative or symlinked vault root would defeat it otherwise.
-    let Ok(vault) = canonical_directory(vault_root, "vault path") else {
-        return 0;
+    let mut failures = Vec::new();
+    let staging = match app_folder(vault, STAGING_DIR) {
+        Ok(Some(staging)) => staging,
+        Ok(None) => return (0, failures),
+        Err(error) => return (0, vec![RecoveryFailure::at(vault, error)]),
     };
-    let Ok(entries) = fs::read_dir(&staging) else {
-        return 0;
+    let unread = |error| {
+        let error = format!("could not look for notes that wait here: {error}");
+        RecoveryFailure::at(&staging, error)
     };
-    for entry in entries.flatten() {
-        let transaction_dir = entry.path();
-        match restore_staged_note(&vault, &transaction_dir) {
+    let entries = match fs::read_dir(&staging) {
+        Ok(entries) => entries,
+        Err(error) => return (0, vec![unread(error)]),
+    };
+    for entry in entries {
+        let found = entry.and_then(|entry| Ok((entry.file_type()?, entry)));
+        let transaction_dir = match found {
+            // What has another kind of name is not the app's.
+            Ok((kind, entry)) if kind.is_dir() && is_transaction(&entry.file_name()) => {
+                entry.path()
+            }
+            Ok(_) => continue,
+            Err(error) => {
+                failures.push(unread(error));
+                continue;
+            }
+        };
+        match restore_staged_note(vault, &transaction_dir, settled) {
             Ok(true) => restored += 1,
             Ok(false) => {}
             Err(error) => {
                 // Leave the whole transaction alone: the bytes may still be the only copy,
                 // and deleting them to tidy up is the one unacceptable outcome.
-                log::error!("Could not restore a staged note from {transaction_dir:?}: {error}");
+                let error = format!("could not put back the note that waits here: {error}");
+                failures.push(RecoveryFailure::at(&transaction_dir, error));
                 continue;
             }
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "no note has its only copy in it any more"
-        )]
-        let _ = fs::remove_dir_all(&transaction_dir);
+        discard_transaction(&transaction_dir);
     }
     let _ = fs::remove_dir(&staging);
-    restored
+    (restored, failures)
+}
+
+/// Remove what is left of a settled transaction, in an order in which no part of it can look like
+/// one that still has to be put back.
+fn discard_transaction(transaction_dir: &Path) {
+    let gone = |removed: io::Result<()>| removed.map_or_else(|error| is_absent(&error), |()| true);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "no note has its only copy in it any more"
+    )]
+    if gone(fs::remove_file(transaction_dir.join(STAGED_REPLACEMENT)))
+        && gone(fs::remove_dir_all(transaction_dir.join(CLAIMED_DIR)))
+    {
+        let _ = fs::remove_dir_all(transaction_dir);
+    }
+}
+
+fn is_transaction(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| uuid::Uuid::try_parse(name).is_ok())
 }
 
 /// Put a staged note back if these bytes are its only copy. Returns whether it restored one.
 ///
 /// The origin is resolved against *this* vault rather than trusted as written, so a
 /// transaction that arrived from another machine can only ever write inside this vault.
-fn restore_staged_note(vault_root: &Path, transaction_dir: &Path) -> Result<bool, String> {
+fn restore_staged_note(
+    vault_root: &Path,
+    transaction_dir: &Path,
+    settled: bool,
+) -> Result<bool, String> {
     let recorded = match fs::read_to_string(transaction_dir.join(ORIGIN_MARKER)) {
         Ok(recorded) => recorded,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(format!("could not read where it belongs: {error}")),
     };
     let relative = PathBuf::from(recorded.strip_suffix('\n').unwrap_or(&recorded));
     if relative.as_os_str().is_empty() {
-        // The app died before it had written the path, and so before it claimed the note.
+        // The app died before it had written the path, and so before it claimed the note. Or this is
+        // the old file of a note that was moved, which is safe at its new place.
+        ensure_nothing_claimed(transaction_dir)?;
+        if !settled {
+            return Err("it may be from a move that is not recovered yet".to_string());
+        }
         return Ok(false);
     }
     validate_relative_path(&relative)?;
-    let origin = vault_root.join(&relative);
     let Some(name) = relative.file_name() else {
         return Ok(false);
     };
@@ -1331,7 +1552,7 @@ fn restore_staged_note(vault_root: &Path, transaction_dir: &Path) -> Result<bool
     // note being absent has to do for an answer.
     let earlier_version = !recorded.ends_with('\n');
     let stale = if earlier_version {
-        is_there(&origin)?
+        recorded_file(vault_root, &relative)?.is_some()
     } else {
         !is_there(&transaction_dir.join(STAGED_REPLACEMENT))?
     };
@@ -1342,33 +1563,76 @@ fn restore_staged_note(vault_root: &Path, transaction_dir: &Path) -> Result<bool
     // binary built before that fix used the transaction directory directly. Try the
     // current layout first and fall back to the old one, so a rewrite interrupted just
     // before an upgrade still recovers instead of being silently swept away below.
-    let staged = transaction_dir.join(CLAIMED_DIR).join(name);
-    let staged = if !earlier_version || is_there(&staged)? {
-        staged
-    } else {
-        transaction_dir.join(name)
-    };
-    if !is_there(&staged)? || is_there(&origin)? && same_bytes(&origin, &staged)? {
-        return Ok(false);
+    let mut staged = recorded_file(transaction_dir, &Path::new(CLAIMED_DIR).join(name))?;
+    if staged.is_none() {
+        ensure_nothing_claimed(transaction_dir)?;
+        if earlier_version {
+            staged = recorded_file(transaction_dir, Path::new(name))?;
+        }
     }
-    let Some(parent) = origin.parent() else {
+    let Some(staged) = staged else {
         return Ok(false);
     };
-    if !parent.is_dir() {
-        return Err(format!("{parent:?} no longer exists"));
+    if let Some(origin) = recorded_file(vault_root, &relative)? {
+        if same_bytes(&origin, &staged)? {
+            return Ok(false);
+        }
     }
-    // Rejecting `..` is not enough. Staging travels with the vault, so the notebook the
-    // origin names may itself be a symlink pointing out of the vault on this machine, and
-    // `join` would follow it. Resolve the parent and require it to land inside the vault,
-    // the same check `create_staging_dir` makes for the staging root.
-    let parent = canonical_directory(parent, "restored note directory")?;
-    if !parent.starts_with(vault_root) {
-        return Err(format!("{parent:?} is outside the vault"));
-    }
-    // Beside whatever has taken its place since.
-    rescue_note(&staged, &parent, name)?;
-    let _ = sync_directory(&parent);
+    put_back(vault_root, &staged, &relative)?;
     Ok(true)
+}
+
+/// Put a note back where it was, beside whatever has taken its place since, or into the holding
+/// area when its folder is gone.
+///
+/// Rejecting `..` is not enough. Staging travels with the vault, so the notebook that the origin
+/// names may itself be a link pointing out of the vault on this machine, and `join` would follow it.
+fn put_back(vault: &Path, note: &Path, origin: &Path) -> Result<(), String> {
+    let folder = origin.parent().unwrap_or(Path::new(""));
+    let home = if folder.as_os_str().is_empty() {
+        vault.to_path_buf()
+    } else {
+        match find_recorded(vault, folder)? {
+            Recorded::Real(folder, metadata) if metadata.is_dir() => folder,
+            _ => crate::vault::para::ensure_holding_area(vault)?,
+        }
+    };
+    let name = origin.file_name().ok_or("its name is not known")?;
+    rescue_note(note, &home, name)?;
+    let _ = sync_directory(&home);
+    Ok(())
+}
+
+/// Refuse a transaction with a file in `claimed/` that its marker does not name: the app puts only
+/// the note there, and only after the marker, so a part of this was changed or did not arrive.
+fn ensure_nothing_claimed(transaction_dir: &Path) -> Result<(), String> {
+    let mut claimed = match fs::read_dir(transaction_dir.join(CLAIMED_DIR)) {
+        Ok(claimed) => claimed,
+        Err(error) if is_absent(&error) => return Ok(()),
+        Err(error) => return Err(format!("could not look for it: {error}")),
+    };
+    match claimed.next() {
+        None => Ok(()),
+        Some(Ok(entry)) => Err(format!(
+            "nothing says where {} belongs",
+            entry.path().display()
+        )),
+        Some(Err(error)) => Err(format!("could not look for it: {error}")),
+    }
+}
+
+/// A folder of the app in the vault, if it is there. Anything else in its place is an error: what a
+/// link leads to is not the app's.
+pub(crate) fn app_folder(vault: &Path, name: &str) -> Result<Option<PathBuf>, String> {
+    let relative = Path::new(".helixnotes").join(name);
+    match find_recorded(vault, &relative)? {
+        Recorded::Real(path, metadata) if metadata.is_dir() => Ok(Some(path)),
+        Recorded::Gone => Ok(None),
+        _ => Err(format!(
+            "{} must be a real folder",
+            vault.join(relative).display()
+        )),
+    }
 }
 
 /// Whether there is something at a path. Not knowing is an error, because a note is discarded or
@@ -1631,10 +1895,19 @@ fn result_summary(result: Result<(), String>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::sync::{Arc, Barrier};
+
+    /// Without looking at its failures.
+    fn sweep_staging(vault: &Path) -> usize {
+        super::sweep_staging(vault, true).0
+    }
+
+    fn recover_directory_relocations(vault: &Path) -> Vec<RecoveryFailure> {
+        recover_interrupted(vault).1
+    }
 
     fn vault(label: &str) -> PathBuf {
         let root =
@@ -1927,6 +2200,360 @@ mod tests {
         }
     }
 
+    /// The folder of a vault is copied after the app died in a move, and the copy is opened first.
+    #[test]
+    fn a_copy_of_the_vault_does_not_take_the_records_of_the_first_one() {
+        let root = vault("copied");
+        let (old, new) = died_in_a_note_move(&root);
+        // It died in another one before the copy got its name, which the user's own note has.
+        let (path, mut record) = note_record(&root);
+        let mine = root.join("Areas/Set/Mine.md");
+        fs::write(&mine, "new").unwrap();
+        let staged = Path::new("Areas/Set").join(crate::durable::temporary_name());
+        fs::write(root.join(&staged), "new").unwrap();
+        record.staged = staged.into();
+        record.destination = "Areas/Set/Mine.md".into();
+        write_note_move(&path.with_file_name(format!("{NOTE_MOVE}2")), &record).unwrap();
+        drop(died_after_a_notebook_move(&root));
+        let two = root.join("Areas/Kit/Two.md");
+        fs::write(&two, "project").unwrap();
+        let copy = root.with_extension("copy");
+        for entry in walkdir::WalkDir::new(&root) {
+            let entry = entry.unwrap();
+            let target = copy.join(entry.path().strip_prefix(&root).unwrap());
+            if entry.file_type().is_dir() {
+                fs::create_dir(target).unwrap();
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+
+        for (vault, left) in [(&copy, 3), (&copy, 3), (&root, 0)] {
+            assert!(recover_interrupted(vault).1.is_empty());
+            let here = |path: &Path| vault.join(path.strip_prefix(&root).unwrap());
+            assert_eq!(fs::read_to_string(here(&old)).unwrap(), "old");
+            assert!(!here(&new).exists() && here(&mine).exists());
+            assert_eq!(fs::read_to_string(here(&two)).unwrap(), "area");
+            assert_eq!(move_records(&root), left);
+        }
+        fs::remove_dir_all(copy).unwrap();
+
+        // A vault that was only renamed is the one that its records are about.
+        let (old, new) = died_in_a_note_move(&root);
+        let renamed = root.with_extension("renamed");
+        fs::rename(&root, &renamed).unwrap();
+        assert!(recover_interrupted(&renamed).1.is_empty());
+        let here = |path: &Path| renamed.join(path.strip_prefix(&root).unwrap());
+        assert!(here(&old).exists() && !here(&new).exists());
+        assert_eq!(move_records(&renamed), 0);
+        fs::remove_dir_all(renamed).unwrap();
+    }
+
+    /// The app died while it copied a record here from the vault.
+    #[test]
+    fn an_unfinished_copy_of_a_record_is_not_taken_for_one() {
+        let root = vault("unfinished-copy");
+        let records = crate::machine_local::relocation_dir(&root).unwrap();
+        let copy = records.join(crate::durable::temporary_name());
+        fs::create_dir(&copy).unwrap();
+        fs::write(copy.join(DIRECTORY_MANIFEST), "{\"sour").unwrap();
+
+        assert!(recover_interrupted(&root).1.is_empty());
+
+        assert_eq!(move_records(&root), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Move the folder at `from` to `to`, and put a link to it in its place: a junction on Windows,
+    /// where a symlink needs rights that a test may not have.
+    pub(crate) fn move_and_link(from: &Path, to: &Path) {
+        fs::rename(from, to).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(to, from).unwrap();
+        #[cfg(windows)]
+        {
+            // It takes a slash in a path for the start of an option.
+            let plain = |path: &Path| path.to_str().unwrap().replace('/', "\\");
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J", &plain(from), &plain(to)])
+                .output();
+            assert!(made.unwrap().status.success());
+        }
+    }
+
+    fn outside(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("outside-{label}-{}", uuid::Uuid::new_v4()))
+    }
+
+    /// `Projects/Set/Plan.md` with the text "old", moved to `Areas/Set` with the text "new" by an
+    /// app that died while both were there.
+    fn died_in_a_note_move(root: &Path) -> (PathBuf, PathBuf) {
+        let (set, kit) = (root.join("Projects/Set"), root.join("Areas/Set"));
+        fs::create_dir_all(&set).unwrap();
+        fs::create_dir_all(&kit).unwrap();
+        fs::write(set.join("Plan.md"), "old").unwrap();
+        let died = std::panic::catch_unwind(|| {
+            relocate_file_with_hook(
+                root,
+                &set.join("Plan.md"),
+                &kit,
+                OsStr::new("Plan.md"),
+                |_| Ok(b"new".to_vec()),
+                |_| panic!("the app dies here"),
+            )
+        });
+        assert!(died.is_err());
+        (set.join("Plan.md"), kit.join("Plan.md"))
+    }
+
+    /// The only record of a note move, and where it is.
+    fn note_record(root: &Path) -> (PathBuf, NoteMove) {
+        let records = crate::machine_local::relocation_dir(root).unwrap();
+        let path = fs::read_dir(records).unwrap().next().unwrap().unwrap();
+        let bytes = fs::read(path.path()).unwrap();
+        (path.path(), serde_json::from_slice(&bytes).unwrap())
+    }
+
+    /// Both hashes match through a link, but the file behind it is not in the vault.
+    #[test]
+    fn a_note_move_is_not_taken_back_through_a_link() {
+        for folder in ["Areas/Set", "Areas", "Projects/Set", "Projects"] {
+            for leads_out in [true, false] {
+                let root = vault("linked-note-move");
+                let (old, new) = died_in_a_note_move(&root);
+                let target = if leads_out {
+                    outside("note-move")
+                } else {
+                    root.join("Moved")
+                };
+                move_and_link(&root.join(folder), &target);
+
+                let failures = recover_directory_relocations(&root);
+
+                assert!(failures.is_empty(), "{folder}: {failures:?}");
+                assert_eq!(fs::read_to_string(&old).unwrap(), "old", "{folder}");
+                assert_eq!(fs::read_to_string(&new).unwrap(), "new", "{folder}");
+                assert_eq!(move_records(&root), 0);
+                fs::remove_dir_all(root).unwrap();
+                if leads_out {
+                    fs::remove_dir_all(target).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_move_whose_two_names_are_one_file_now_keeps_it() {
+        let root = vault("one-file-note-move");
+        let (old, new) = died_in_a_note_move(&root);
+        // As with the same text before and after, or a folder that is mounted twice.
+        fs::remove_file(&new).unwrap();
+        fs::hard_link(&old, &new).unwrap();
+        let (path, mut record) = note_record(&root);
+        record.copy_hash = record.source_hash;
+        write_note_move(&path, &record).unwrap();
+
+        assert!(recover_directory_relocations(&root).is_empty());
+
+        assert!(old.is_file() && new.is_file());
+        assert_eq!(move_records(&root), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Recovery with every step failing or being the last, and then a whole one. When the app died
+    /// before the copy got its name, a note that took the name is not the copy, whatever its text.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_note_move_is_taken_back_however_often_that_is_cut_short() {
+        use crate::fault_sweep::libc_hooks::{watch, Fault};
+        for published in [true, false] {
+            for fault in [Fault::Error as fn(usize) -> Fault, Fault::Kill] {
+                for step in 1.. {
+                    let root = vault("note-move-again");
+                    let records = crate::machine_local::relocation_dir(&root).unwrap();
+                    let (old, new) = died_in_a_note_move(&root);
+                    let staged = root
+                        .join("Areas/Set")
+                        .join(crate::durable::temporary_name());
+                    if !published {
+                        fs::write(&staged, "new").unwrap();
+                        let (path, mut record) = note_record(&root);
+                        record.staged = staged.strip_prefix(&root).unwrap().into();
+                        write_note_move(&path, &record).unwrap();
+                    }
+
+                    let roots = [root.clone(), records];
+                    let run = watch(&roots, fault(step), false, || {
+                        recover_directory_relocations(&root)
+                    });
+                    let failures = recover_directory_relocations(&root);
+
+                    let context = format!("{:?} of {:?}", fault(step), run.steps);
+                    assert!(failures.is_empty(), "{failures:?}, {context}");
+                    assert_eq!(fs::read_to_string(&old).unwrap(), "old", "{context}");
+                    assert_eq!(new.exists(), !published, "{context}");
+                    assert_eq!(move_records(&root), 0, "{context}");
+                    fs::remove_dir_all(&root).unwrap();
+                    if run.steps.len() < step {
+                        assert!(!staged.exists());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The name of an interrupted operation, what it leaves, and whether that is recovered.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    type Interrupted = (&'static str, fn(&Path), fn(&Path) -> bool);
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn interrupted() -> [Interrupted; 7] {
+        fn is(root: &Path, path: &str, text: &str) -> bool {
+            fs::read_to_string(root.join(path)).is_ok_and(|now| now == text)
+        }
+        fn died_before_the_last_note(root: &Path) {
+            drop(died_after_a_notebook_move(root));
+            fs::write(root.join("Areas/Kit/Two.md"), "project").unwrap();
+        }
+        [
+            (
+                "a note move",
+                |root| drop(died_in_a_note_move(root)),
+                |root| {
+                    is(root, "Projects/Set/Plan.md", "old")
+                        && matches!(root.join("Areas/Set/Plan.md").try_exists(), Ok(false))
+                },
+            ),
+            (
+                "a move of a note that another program changed",
+                |root| {
+                    let (old, _) = died_in_a_note_move(root);
+                    fs::write(&old, "mine").unwrap();
+                    fs::rename(old, root.join(&note_record(root).1.claimed[0])).unwrap();
+                },
+                |root| {
+                    is(root, "Projects/Set/Plan.md", "mine")
+                        && matches!(root.join("Areas/Set/Plan.md").try_exists(), Ok(false))
+                },
+            ),
+            ("a notebook move", died_before_the_last_note, |root| {
+                is(root, "Areas/Kit/One.md", "area") && is(root, "Areas/Kit/Two.md", "area")
+            }),
+            (
+                "a rewrite",
+                |root| {
+                    let origin = "Projects/Plan.md\n";
+                    let staged = staged_transaction_nested(root, origin, "Plan.md", "only copy");
+                    fs::write(staged.join(STAGED_REPLACEMENT), "new").unwrap();
+                },
+                |root| is(root, "Projects/Plan.md", "only copy"),
+            ),
+            (
+                "a rewrite in a notebook move",
+                |root| {
+                    died_before_the_last_note(root);
+                    let note = root.join("Areas/Kit/Two.md");
+                    fs::remove_file(note).unwrap();
+                    let origin = "Areas/Kit/Two.md\n";
+                    let staged = staged_transaction_nested(root, origin, "Two.md", "project");
+                    fs::write(staged.join(STAGED_REPLACEMENT), "area").unwrap();
+                },
+                |root| is(root, "Areas/Kit/One.md", "area") && is(root, "Areas/Kit/Two.md", "area"),
+            ),
+            (
+                "a rewrite of an older version",
+                |root| {
+                    let stranded = root.join(".helixnotes/relocation-recovery/def");
+                    fs::create_dir_all(&stranded).unwrap();
+                    fs::write(stranded.join("Plan.md"), "only copy").unwrap();
+                },
+                |root| is(root, ".helixnotes/unfiled/Plan.md", "only copy"),
+            ),
+            (
+                "a notebook move of an older version",
+                |root| {
+                    died_before_the_last_note(root);
+                    let records = crate::machine_local::relocation_dir(root).unwrap();
+                    fs::rename(records, root.join(".helixnotes/relocation-recovery")).unwrap();
+                },
+                |root| is(root, "Areas/Kit/One.md", "area") && is(root, "Areas/Kit/Two.md", "area"),
+            ),
+        ]
+    }
+
+    /// Whatever cannot be read, looked at or written, a start that says nothing has recovered all
+    /// of it, and otherwise the next one does.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_start_that_cannot_recover_says_so_and_the_next_one_does() {
+        use crate::fault_sweep::libc_hooks::{watch, Fault};
+        for (name, prepare, is_recovered) in interrupted() {
+            for fault in [Fault::Error as fn(usize) -> Fault, Fault::Kill] {
+                for step in 1.. {
+                    let root = vault("unreadable");
+                    let records = crate::machine_local::relocation_dir(&root).unwrap();
+                    prepare(&root);
+                    assert!(!is_recovered(&root));
+
+                    let roots = [root.clone(), records.parent().unwrap().to_path_buf()];
+                    let run = watch(&roots, fault(step), false, || recover_interrupted(&root));
+
+                    let context = format!("{name}, {:?} of {:#?}", fault(step), run.steps);
+                    let (_, failures) = run.result;
+                    if matches!(fault(step), Fault::Error(_)) && failures.is_empty() {
+                        assert!(is_recovered(&root), "it says nothing: {context}");
+                    }
+                    let (_, failures) = recover_interrupted(&root);
+                    assert!(failures.is_empty(), "{failures:?}, {context}");
+                    assert!(is_recovered(&root), "{context}");
+                    fs::remove_dir_all(&root).unwrap();
+                    if run.steps.len() < step {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Something else in the place of a folder that is looked through is not an empty folder.
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_reported() {
+        let root = vault("not-a-folder");
+        let staging = root.join(".helixnotes").join(STAGING_DIR);
+        fs::write(&staging, "").unwrap();
+        assert_eq!(recover_interrupted(&root).1.len(), 1);
+        fs::remove_file(&staging).unwrap();
+
+        let manifest = crate::machine_local::relocation_dir(&root)
+            .unwrap()
+            .join("1")
+            .join(DIRECTORY_MANIFEST);
+        fs::create_dir_all(&manifest).unwrap();
+        assert_eq!(recover_interrupted(&root).1.len(), 1);
+        fs::remove_dir(&manifest).unwrap();
+
+        assert!(recover_interrupted(&root).1.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A record is whole before the copy gets its name, unless another version wrote it.
+    #[test]
+    fn the_record_of_a_note_move_that_makes_no_sense_deletes_nothing() {
+        for (text, understood) in [("", true), ("{\"source\":", true), ("{\"from\":1}", false)] {
+            let root = vault("odd-note-record");
+            let (old, new) = died_in_a_note_move(&root);
+            fs::write(note_record(&root).0, text).unwrap();
+
+            let failures = recover_directory_relocations(&root);
+
+            assert!(old.is_file() && new.is_file());
+            assert_eq!(failures.is_empty(), understood, "{text}: {failures:?}");
+            assert_eq!(move_records(&root), usize::from(!understood), "{text}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     #[test]
     fn a_rescue_finishes_an_earlier_one_and_takes_no_other_note_for_it() {
         for (there, published) in [
@@ -2007,27 +2634,196 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// Rejecting `..` is not enough: the notebook the origin names may itself be a symlink
-    /// out of the vault on the machine that receives it.
-    #[cfg(unix)]
+    /// Rejecting `..` is not enough: the notebook the origin names may itself be a link out of the
+    /// vault on the machine that receives it. The note is shown in the holding area then, whether
+    /// or not the linked folder has a file of its name, as when the notebook is gone.
     #[test]
-    fn a_staged_note_cannot_escape_through_a_symlinked_notebook() {
-        use std::os::unix::fs::symlink;
-        let root = vault("staging-symlink");
-        let outside = std::env::temp_dir().join(format!("outside-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&outside).unwrap();
-        fs::remove_dir(root.join("Projects")).unwrap();
-        symlink(&outside, root.join("Projects")).unwrap();
-        staged_transaction(&root, "Projects/Plan.md", "Plan.md", "only copy");
+    fn a_staged_note_whose_notebook_is_gone_or_a_link_goes_to_the_holding_area() {
+        for (linked, current, behind) in [
+            (true, true, Some("only copy")),
+            (true, true, Some("another")),
+            (true, true, None),
+            (true, false, Some("another")),
+            (false, true, None),
+            (false, false, None),
+        ] {
+            let root = vault("staging-no-home");
+            let target = outside("staging");
+            if linked {
+                move_and_link(&root.join("Projects"), &target);
+            } else {
+                fs::remove_dir(root.join("Projects")).unwrap();
+            }
+            if let Some(text) = behind {
+                fs::write(target.join("Plan.md"), text).unwrap();
+            }
+            if current {
+                let origin = "Projects/Plan.md\n";
+                let staged = staged_transaction_nested(&root, origin, "Plan.md", "only copy");
+                fs::write(staged.join(STAGED_REPLACEMENT), "new").unwrap();
+            } else {
+                staged_transaction(&root, "Projects/Plan.md", "Plan.md", "only copy");
+            }
 
-        assert_eq!(sweep_staging(&root), 0);
+            assert_eq!(sweep_staging(&root), 1);
 
-        assert!(
-            !outside.join("Plan.md").exists(),
-            "the sweep followed a symlink out of the vault"
+            let held = root.join(".helixnotes/unfiled/Plan.md");
+            assert_eq!(fs::read_to_string(held).unwrap(), "only copy");
+            assert_eq!(
+                fs::read_to_string(target.join("Plan.md")).ok().as_deref(),
+                behind
+            );
+            fs::remove_dir_all(root).unwrap();
+            if linked {
+                fs::remove_dir_all(target).unwrap();
+            }
+        }
+    }
+
+    /// The app's own folders are never links, and what one leads to is not to be swept.
+    #[test]
+    fn a_staging_folder_that_is_a_link_is_reported_and_left_alone() {
+        for linked in [".helixnotes/staging", ".helixnotes"] {
+            let root = vault("linked-staging");
+            let staged = staged_transaction_nested(&root, "Projects/Plan.md\n", "Plan.md", "old");
+            let target = outside("app-folder");
+            move_and_link(&root.join(linked), &target);
+
+            let (restored, failures) = super::sweep_staging(&root, true);
+
+            assert_eq!((restored, failures.len()), (0, 1), "{failures:?}");
+            assert!(staged.join(CLAIMED_DIR).join("Plan.md").is_file());
+            fs::remove_dir_all(root).unwrap();
+            fs::remove_dir_all(target).unwrap();
+        }
+    }
+
+    /// Only the folders that the app makes there are its own, and it knows what they can have in
+    /// them.
+    #[test]
+    fn the_sweep_removes_nothing_that_the_app_did_not_put_in_staging() {
+        let root = vault("staging-foreign");
+        let staging = root.join(".helixnotes").join(STAGING_DIR);
+        fs::create_dir_all(staging.join("mine")).unwrap();
+        fs::write(staging.join("mine/note.md"), "mine").unwrap();
+        fs::write(staging.join("note.md"), "mine").unwrap();
+        let target = outside("staging-entry");
+        fs::create_dir_all(staging.join("0b5a1f0e-8a57-4a52-9a53-0d4f2a1f7c11")).unwrap();
+        move_and_link(
+            &staging.join("0b5a1f0e-8a57-4a52-9a53-0d4f2a1f7c11"),
+            &target,
         );
+        fs::write(target.join("note.md"), "mine").unwrap();
+        assert!(super::sweep_staging(&root, true).1.is_empty());
+        assert!(staging.join("mine/note.md").is_file() && staging.join("note.md").is_file());
+        assert!(target.join("note.md").is_file());
+
+        // The marker is gone, or names another note than the one that is there.
+        for marker in [None, Some(""), Some("Projects/Other.md\n")] {
+            let staged = staged_transaction_nested(&root, "", "Plan.md", "only copy");
+            fs::write(staged.join(STAGED_REPLACEMENT), "new").unwrap();
+            match marker {
+                Some(marker) => fs::write(staged.join(ORIGIN_MARKER), marker).unwrap(),
+                None => fs::remove_file(staged.join(ORIGIN_MARKER)).unwrap(),
+            }
+            let (restored, failures) = super::sweep_staging(&root, true);
+            assert_eq!((restored, failures.len()), (0, 1), "{marker:?}");
+            assert!(staged.join(CLAIMED_DIR).join("Plan.md").is_file());
+            fs::remove_dir_all(staged).unwrap();
+        }
         fs::remove_dir_all(root).unwrap();
-        fs::remove_dir_all(outside).unwrap();
+        fs::remove_dir_all(target).unwrap();
+    }
+
+    /// The sweep dies while it removes a transaction, and the user deletes the note before the next
+    /// start.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_sweep_that_is_cut_short_brings_no_deleted_note_back() {
+        use crate::fault_sweep::libc_hooks::{watch, Fault};
+        for was_put_back in [false, true] {
+            for fault in [Fault::Error as fn(usize) -> Fault, Fault::Kill] {
+                for step in 1.. {
+                    let root = vault("sweep-again");
+                    let note = root.join("Projects/Plan.md");
+                    let origin = "Projects/Plan.md\n";
+                    let staged = staged_transaction_nested(&root, origin, "Plan.md", "only copy");
+                    fs::write(staged.join(STAGED_REPLACEMENT), "new").unwrap();
+                    if was_put_back {
+                        fs::write(&note, "only copy").unwrap();
+                    }
+
+                    let roots = std::slice::from_ref(&root);
+                    let run = watch(roots, fault(step), false, || sweep_staging(&root));
+                    let context = format!("{:?} of {:#?}", fault(step), run.steps);
+                    let is_settled = !staged.join(STAGED_REPLACEMENT).exists();
+                    if is_settled {
+                        assert!(note.exists(), "{context}");
+                        fs::remove_file(&note).unwrap();
+                    }
+                    let (_, failures) = super::sweep_staging(&root, true);
+                    assert!(failures.is_empty(), "{failures:?}, {context}");
+                    assert_eq!(note.exists(), !is_settled, "{context}");
+                    assert!(!staged.exists(), "{context}");
+                    fs::remove_dir_all(&root).unwrap();
+                    if run.steps.len() < step {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Another program changes the note after it was read, and then a step fails or the app dies:
+    /// the changed text is where it was after the next start.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_note_that_changes_while_it_moves_is_never_lost() {
+        use crate::fault_sweep::libc_hooks::{apart, watch, Fault};
+        for elsewhere in ["no such folder", "Projects"] {
+            for fault in [Fault::Error as fn(usize) -> Fault, Fault::Kill] {
+                for step in 1.. {
+                    let root = vault("changed-in-move");
+                    let old = root.join("Projects/Plan.md");
+                    fs::write(&old, "old").unwrap();
+                    let roots = [
+                        root.clone(),
+                        crate::machine_local::relocation_dir(&root).unwrap(),
+                    ];
+                    let mut changed = false;
+                    let run = watch(&roots, fault(step), false, || {
+                        apart(elsewhere, || {
+                            relocate_file_with_hook(
+                                &root,
+                                &old,
+                                &root.join("Areas"),
+                                OsStr::new("Plan.md"),
+                                |_| Ok(b"new".to_vec()),
+                                |_| {
+                                    // Not a step of the app.
+                                    let old = old.clone();
+                                    let written = std::thread::spawn(|| fs::write(old, "mine"));
+                                    changed = written.join().unwrap().is_ok();
+                                    Ok(())
+                                },
+                            )
+                        })
+                    });
+                    assert!(run.result.is_err());
+                    let (_, failures) = recover_interrupted(&root);
+
+                    let context = format!("{:?} of {:#?}", fault(step), run.steps);
+                    assert!(failures.is_empty(), "{failures:?}, {context}");
+                    let text = if changed { "mine" } else { "old" };
+                    assert_eq!(fs::read_to_string(&old).unwrap(), text, "{context}");
+                    assert_eq!(move_records(&root), 0, "{context}");
+                    fs::remove_dir_all(&root).unwrap();
+                    if run.steps.len() < step {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2185,9 +2981,7 @@ mod tests {
 
         let manifests = crate::machine_local::relocation_dir(&root).unwrap();
         let interrupted = fs::read_dir(&manifests).unwrap().next().is_some();
-        // Exactly the startup sequence in `commands::open_vault_path`.
-        let restored = sweep_staging(&root);
-        let failures = recover_directory_relocations(&root);
+        let (restored, failures) = recover_interrupted(&root);
         assert!(failures.is_empty(), "{kill:?}: {failures:?}");
 
         assert_crash_test_vault_is_whole(&root, kill);
@@ -2437,6 +3231,59 @@ mod tests {
                 assert_eq!(new, "area");
             }
             fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// A notebook, or a folder in it, that the user has moved away and linked to since is not the
+    /// app's to change, in the vault or outside it.
+    #[test]
+    fn a_notebook_move_is_not_finished_through_a_link() {
+        for folder in ["Areas/Kit/Sub", "Areas/Kit", "Areas"] {
+            for leads_out in [true, false] {
+                let root = vault("linked-notebook-move");
+                fs::create_dir_all(root.join("Projects/Kit/Sub")).unwrap();
+                fs::write(root.join("Projects/Kit/Sub/One.md"), "project").unwrap();
+                fs::write(root.join("Projects/Kit/Two.md"), "project").unwrap();
+                let moved = relocate_directory(
+                    &root,
+                    &root.join("Projects/Kit"),
+                    &root.join("Areas/Kit"),
+                    vec![
+                        directory_rewrite("Sub/One.md", "project", "area"),
+                        directory_rewrite("Two.md", "project", "area"),
+                    ],
+                );
+                drop(moved.unwrap());
+                let (one, two) = (
+                    root.join("Areas/Kit/Sub/One.md"),
+                    root.join("Areas/Kit/Two.md"),
+                );
+                fs::write(&one, "project").unwrap();
+                fs::write(&two, "project").unwrap();
+                let target = if leads_out {
+                    outside("notebook-move")
+                } else {
+                    root.join("Moved")
+                };
+                move_and_link(&root.join(folder), &target);
+
+                let failures = recover_directory_relocations(&root);
+
+                assert!(failures.is_empty(), "{folder}: {failures:?}");
+                assert_eq!(fs::read_to_string(&one).unwrap(), "project", "{folder}");
+                // This one is in the notebook still, when only the folder in it was moved.
+                let expected = if folder == "Areas/Kit/Sub" {
+                    "area"
+                } else {
+                    "project"
+                };
+                assert_eq!(fs::read_to_string(&two).unwrap(), expected, "{folder}");
+                assert_eq!(move_records(&root), 0);
+                fs::remove_dir_all(root).unwrap();
+                if leads_out {
+                    fs::remove_dir_all(target).unwrap();
+                }
+            }
         }
     }
 
