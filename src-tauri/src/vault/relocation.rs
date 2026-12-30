@@ -708,11 +708,8 @@ where
     let published = staged_identity
         .map_err(|error| format!("Could not publish relocated note: {error}"))
         .and_then(|identity| {
-            let name = |path: &Path| crate::durable::publish_new(&staged, path);
-            Ok((
-                claim_free_name(&destination_dir, preferred_name, name)?,
-                identity,
-            ))
+            let destination = move_to_free_name(&staged, &destination_dir, preferred_name)?;
+            Ok((destination, identity))
         });
     let (destination, destination_identity) = match published {
         Ok(published) => published,
@@ -864,31 +861,17 @@ fn validate_preferred_name(name: &OsStr) -> Result<(), String> {
     Ok(())
 }
 
-/// Claim a free name in the vault's holding area, returning the path to rename onto.
-///
-/// Shares `claim_free_name`'s policy so a rescued note collides the same way any other
-/// note does, and claims the name by creating it rather than by testing and hoping.
-pub(crate) fn reserve_holding_slot(holding: &Path, name: &OsStr) -> Result<PathBuf, String> {
-    let reserve = |path: &Path| {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map(|_| ())
-    };
-    claim_free_name(holding, name, reserve)
-}
-
 /// Whether this transaction directory carries the manifest that authorizes replaying it.
 pub(crate) fn is_manifest_transaction(transaction_dir: &Path) -> bool {
     transaction_dir.join(DIRECTORY_MANIFEST).is_file()
 }
 
-/// Run `claim` on the preferred name, or on the first numbered one it does not find taken.
-fn claim_free_name(
+/// Move a whole file into a directory under its preferred name, or the first numbered one that is
+/// free.
+pub(crate) fn move_to_free_name(
+    source: &Path,
     destination_dir: &Path,
     preferred_name: &OsStr,
-    claim: impl Fn(&Path) -> io::Result<()>,
 ) -> Result<PathBuf, String> {
     let preferred = Path::new(preferred_name);
     let stem = preferred.file_stem().unwrap_or_else(|| OsStr::new("note"));
@@ -906,7 +889,7 @@ fn claim_free_name(
             value
         };
         let destination = destination_dir.join(filename);
-        match claim(&destination) {
+        match crate::durable::publish_new(source, &destination) {
             Ok(()) => return Ok(destination),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(format!("Could not reserve relocation destination: {error}")),

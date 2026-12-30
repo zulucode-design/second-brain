@@ -2,7 +2,7 @@
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod cases;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-mod libc_hooks;
+pub(crate) mod libc_hooks;
 mod registry;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod sweep;

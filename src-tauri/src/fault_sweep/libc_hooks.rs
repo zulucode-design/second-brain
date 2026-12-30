@@ -51,6 +51,7 @@ struct Watch {
 }
 
 thread_local! {
+    static WITHOUT: Cell<&'static [&'static str]> = const { Cell::new(&[]) };
     static WATCHING: Cell<bool> = const { Cell::new(false) };
     static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
 }
@@ -90,6 +91,14 @@ pub fn watch<T>(
         steps: watch.steps,
         unseen: watch.unseen,
     }
+}
+
+/// Run `operation` as if the filesystem had no such steps, by the word they start with: each fails.
+pub fn without<T>(steps: &'static [&'static str], operation: impl FnOnce() -> T) -> T {
+    WITHOUT.set(steps);
+    let result = operation();
+    WITHOUT.set(&[]);
+    result
 }
 
 pub fn files(roots: &[PathBuf]) -> Files {
@@ -168,6 +177,9 @@ fn turn(what: &str, paths: &[Option<PathBuf>]) -> Turn {
         let step = format!("{what} {}", names.join(" -> "));
         watch.note_unseen(&step);
         watch.steps.push(step);
+        if WITHOUT.get().contains(&what) {
+            return Turn::Fail;
+        }
         let half = what == "write";
         match watch.fault {
             Fault::Error(at) if at == watch.steps.len() && half => Turn::Half,
@@ -301,6 +313,7 @@ hook!("chmod", fn chmod(path: *const c_char, mode: u32) -> c_int, -1, [path_of(p
 hook!("chmod", fn fchmod(fd: c_int, mode: u32) -> c_int, -1, [path_of_fd(fd)]);
 hook!("resize", fn ftruncate64(fd: c_int, size: i64) -> c_int, -1, [path_of_fd(fd)]);
 hook!("rename", fn rename(from: *const c_char, to: *const c_char) -> c_int, -1, [path_of(from), path_of(to)]);
+hook!("publish", fn renameat2(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: u32) -> c_int, -1, [path_at(from_dir, from), path_at(to_dir, to)]);
 hook!("link", fn link(from: *const c_char, to: *const c_char) -> c_int, -1, [path_of(from), path_of(to)]);
 hook!("link", fn linkat(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: c_int) -> c_int, -1, [path_at(from_dir, from), path_at(to_dir, to)]);
 hook!("symlink", fn symlink(target: *const c_char, path: *const c_char) -> c_int, -1, [path_of(path)]);

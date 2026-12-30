@@ -20,10 +20,6 @@ const LITTER: Known = Known {
           folders of notes. Sync ignores them",
 };
 
-const ONE_DELETE: &str =
-    "no issue yet: a file made by `write_new_file_durable` first has a second \
-     name, and a failed delete of that is not worth failing a finished operation";
-
 #[test]
 fn rename_note() {
     sweep(
@@ -121,15 +117,7 @@ fn delete_note() {
         "delete_note",
         |_| {},
         |vault| commands::delete_note(vault.state(), vault.at("Projects/Plan.md")),
-        &[
-            TWICE,
-            HALF_DONE,
-            LITTER,
-            Known {
-                fault: "error: it said that it worked, but .helixnotes/trash/.<id>.tmp is there",
-                why: ONE_DELETE,
-            },
-        ],
+        &[TWICE, HALF_DONE, LITTER],
     );
 }
 
@@ -206,13 +194,7 @@ fn save_note_in_conflict() {
         "save_note_in_conflict",
         |_| {},
         |vault| save(vault, "an older one", true),
-        &[
-            LITTER,
-            Known {
-                fault: "error: it said that it worked, but Areas/.<id>.tmp is there",
-                why: ONE_DELETE,
-            },
-        ],
+        &[LITTER],
     );
 }
 
