@@ -58,7 +58,7 @@ function testCounts(output) {
 
 /** A Node test's file, groups and name in one. */
 function joined(parts) {
-  if (parts.some((part) => part.includes(' > '))) throw new Error(`rename the test ${JSON.stringify(parts)}: " > " stands between a file, its groups and the name`);
+  if (parts.some((part) => /(?:^|\s)>(?:\s|$)/.test(part))) throw new Error(`rename the test ${JSON.stringify(parts)}: a ">" on its own stands between a file, its groups and the name`);
   return parts.join(' > ');
 }
 

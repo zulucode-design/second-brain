@@ -185,11 +185,13 @@ test('every test the list rests on must pass in the run, and on the system it na
 
 test('a test name that reads like a group stops the run', (t) => {
   const { put, commit, records, verify } = makeProject(t);
-  put('tests/c.test.mjs', "import test from 'node:test';\ntest('a group > it holds', () => {});");
-  commit();
-  const run = verify();
-  assert.equal(run.status, 2);
-  assert.match(run.stderr, /rename the test \["tests\/c\.test\.mjs","a group > it holds"\]/);
+  for (const [group, title] of [['a', 'b > it holds'], ['a >', 'it holds'], ['a', '> it holds'], ['a', '>']]) {
+    put('tests/c.test.mjs', `import test, { describe } from 'node:test';\ndescribe('${group}', () => { test('${title}', () => {}); });`);
+    commit();
+    const run = verify();
+    assert.equal(run.status, 2, title);
+    assert.ok(run.stderr.includes(`rename the test ${JSON.stringify(['tests/c.test.mjs', group, title])}`), run.stderr);
+  }
   assert.deepEqual(records(), []);
 });
 

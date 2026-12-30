@@ -16,6 +16,12 @@ function claims(files) {
   }));
 }
 
+/** The titles of the tests in a Node test file, as patterns: `${system}: it holds` stands for any system. */
+const titles = (text) => [...text.matchAll(/\b(?:test|it)(?:\.\w+)?\(\s*(?:'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)"|`((?:\\.|[^`\\])*)`)/g)].map(([, single, double, template]) => {
+  const parts = template === undefined ? [single ?? double] : template.split(/\$\{[^}]*\}/);
+  return new RegExp(`^${parts.map((part) => part.replace(/\\(.)/g, '$1').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.+')}$`, 's');
+});
+
 /** Whether the form, or the one it was merged into at the end, still stands in the guide. */
 function stands(form, byId) {
   for (let steps = byId.size; steps && form?.merged_into !== undefined; steps -= 1) form = byId.get(form.merged_into);
@@ -42,14 +48,10 @@ export function checkForms(files, base, paths) {
   const workflows = [...files].filter(([path]) => path.startsWith('.github/workflows/')).map(([, text]) => text).join('\n');
   const bans = new Set(bannedPaths(files));
   // Whether it runs and passes shows only when it runs: scripts/verify.mjs checks that. Here its file must hold it,
-  // and a Node name only once, or one of the two could pass for the other.
-  // The part before the last colon may come from a variable, as in `${system}: it holds`.
+  // and a Node title only once, whatever its group, or one of the two could pass for the other.
   const test = (name) => {
     const [file, ...inside] = name.split(' > ');
-    if (inside.length) {
-      const [text, title] = [files.get(file)?.replace(/\\(['"`])/g, '$1') ?? '', inside.at(-1).split(': ').at(-1)];
-      return ['\'', '"', '`'].reduce((times, quote) => times + text.split(title + quote).length - 1, 0) === 1;
-    }
+    if (inside.length) return titles(files.get(file) ?? '').filter((title) => title.test(inside.at(-1))).length === 1;
     const parts = name.split('::');
     return parts.some((_, end) => {
       const [mod, rest] = [parts.slice(0, end).join('/'), parts.slice(end, -1)];
@@ -91,7 +93,7 @@ export function checkForms(files, base, paths) {
     if (!['full', 'part', 'none'].includes(state)) complain('block.state must be full, part or none');
     for (const entry of by) {
       const [kind, name] = [entry.slice(0, entry.indexOf(':')), entry.slice(entry.indexOf(':') + 1)];
-      if (!exists[kind]?.(name, form.id)) complain(`"${entry}" ${kind === 'guard' && claimed.has(name) ? 'does not list this form' : 'does not exist, or exists twice'}`);
+      if (!exists[kind]?.(name, form.id)) complain(`"${entry}" ${kind === 'guard' && claimed.has(name) ? 'does not list this form' : 'does not exist, or its title stands twice in the file'}`);
     }
     if (state === 'none' && !(left && by.some((entry) => entry.startsWith('gate:')))) complain('nothing blocks it, so it must say what is left and name a gate');
     if (state !== 'none' && !by.some((entry) => !entry.startsWith('gate:'))) complain('names no block');
