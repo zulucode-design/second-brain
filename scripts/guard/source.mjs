@@ -302,7 +302,7 @@ function scopeOf({ code, from }, at) {
 }
 
 /** Canonical Rust in which a call through an imported name shows its whole path, as `std::fs::write(` for `write(`. */
-function withPaths({ code, from }, seen) {
+function withPaths(path, text, { code, from }, seen) {
   const uses = Map.groupBy([...seen.code.matchAll(/(?<=^|[;{}\])]|\bpub )use\b ?([^;]*);/g)].flatMap(({ 1: tree, index }) => { const scope = scopeOf(seen, index); return imported(tree).map((one) => ({ ...one, scope })); }), ({ local }) => local);
   let out = '';
   const back = [];
@@ -311,13 +311,14 @@ function withPaths({ code, from }, seen) {
   for (const { 0: word, index } of code.matchAll(/(?<![\w.$]|::|\bfn )\w+(?=::|\(|=Default::default\()/g)) {
     const meant = (uses.get(word) ?? []).filter(({ scope: [start, end] }) => start <= from[index] && from[index] < end);
     if (!meant.length) continue;
-    // The innermost scope counts. Where two systems import one name there, the library's is judged, not our own.
+    // The innermost scope counts.
     const inner = Math.max(...meant.map(({ scope }) => scope[0]));
-    const nearest = meant.filter(({ scope }) => scope[0] === inner);
-    const { path } = nearest.find(({ path: one }) => !/^(?:crate|super|self)\b/.test(one)) ?? nearest[0];
+    const paths = [...new Set(meant.filter(({ scope }) => scope[0] === inner).map(({ path: one }) => one))];
+    if (paths.length > 1) throw new Error(`${path}:${lineAt(text, from[index])} cannot be read: \`${word}\` is imported as ${paths.join(' and as ')}. Give the two different names`);
+    const [whole] = paths;
     copy(index);
-    out += path;
-    for (let i = 1; i <= path.length; i += 1) back.push(from[index + (i === path.length ? word.length : 1) - 1]);
+    out += whole;
+    for (let i = 1; i <= whole.length; i += 1) back.push(from[index + (i === whole.length ? word.length : 1) - 1]);
     done += word.length;
   }
   copy(code.length);
@@ -377,7 +378,7 @@ export function rust(path, text) {
     }
     // What ships sees no import that only tests have.
     const shipped = canonical(code + all.slice(from), true);
-    parsed.set(text, { path, all, shipped: { path, text, ...withPaths(shipped, shipped) }, tests: { path, text, ...withPaths(canonical(tests + blank(all.slice(from)), true), whole) } });
+    parsed.set(text, { path, all, shipped: { path, text, ...withPaths(path, text, shipped, shipped) }, tests: { path, text, ...withPaths(path, text, canonical(tests + blank(all.slice(from)), true), whole) } });
   }
   return parsed.get(text);
 }

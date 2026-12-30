@@ -135,6 +135,12 @@ for (const rule of rules) {
   }
 }
 
+test('a name imported as two things in one scope stops the guard, unless nothing uses it', () => {
+  const twice = (body) => ({ [A]: `#[cfg(unix)]\nuse backend::Safe as Http;\n#[cfg(windows)]\nuse reqwest::Client as Http;\nfn open() {\n    ${body}\n}\n` });
+  for (const rule of ['http-client', 'raw-write', 'dropped-error', 'walk-errors-dropped', 'read-becomes-default', 'fixed-sleep', 'confined-paths']) assert.throws(() => count(rule, twice('let client = Http::new();')), /a\.rs:6 cannot be read: `Http` is imported as backend::Safe and as reqwest::Client\. Give the two different names/);
+  assert.equal(count('http-client', twice('let client: Option<Http> = None;')), 0);
+});
+
 test('type arguments hide no code after them, and stop the guard when their end is unclear', () => {
   const at = (body) => ({ [A]: `fn save() {\n    ${body}\n}\n` });
   assert.equal(count('raw-write', at('let bytes = from_fn::<_, {1 << 3}, _>(|i| i); fs::write(path, bytes)?; if x > 0 && y > 0 {}')), 1);
@@ -203,8 +209,7 @@ const SHAPES = {
     'use reqwest::Client as Http;\nfn a() {\n    let c: Http = Default::default();\n}', 'use reqwest::ClientBuilder as Make;\nfn a() {\n    let c: Make = Default::default();\n}',
     // An import holds in its own scope, and what only tests import is not there in the app.
     'use reqwest::Client as Http;\nfn a() {\n    use crate::notion::NotionClient as Http;\n    Http::new();\n}\nfn b() {\n    let c = Http::new();\n}',
-    'use reqwest::Client as Http;\n#[cfg(test)]\nuse crate::fake::Fake as Http;\nfn b() {\n    let c = Http::new();\n}',
-    '#[cfg(unix)]\nuse crate::fake::Fake as Http;\n#[cfg(windows)]\nuse reqwest::Client as Http;\nfn b() {\n    let c = Http::new();\n}'], ['let c = HttpClient::new();', 'use reqwest::Client as Http;\nfn a() {\n    use crate::notion::NotionClient as Http;\n    let c = Http::new();\n}', 'use crate::notion::NotionClient as Client;\nfn a() {\n    let c = Client::new();\n}', 'let c = local_client_builder()?;']],
+    'use reqwest::Client as Http;\n#[cfg(test)]\nuse crate::fake::Fake as Http;\nfn b() {\n    let c = Http::new();\n}'], ['let c = HttpClient::new();', 'use reqwest::Client as Http;\nfn a() {\n    use crate::notion::NotionClient as Http;\n    let c = Http::new();\n}', 'use crate::notion::NotionClient as Client;\nfn a() {\n    let c = Client::new();\n}', 'let c = local_client_builder()?;']],
   'raw-write': [A, ['std::fs::write (path, data)?;', 'fs\n    ::copy(a, b)?;', 'let f = File::create(path)?;', 'OpenOptions::new().write(true).truncate( true ).open(path)?;',
     'use std::fs::write;\nfn a() {\n    write(path, data)?;\n}', 'use std::{fs::{self as disk, File as F}, path::Path};\nfn a() {\n    disk::write(path, data)?;\n}', 'use std::fs::File as F;\nfn a() {\n    let f = F::create(path)?;\n}', 'file.set_len(0)?;', 'retry(std::fs::write)?;'], ['let f = File::create_new(path)?;', 'fs::read(path)?;', 'use std::fs::write;', 'fn write(path: &Path) {}\nfn a() {\n    write(path);\n}']],
   'read-becomes-default': [A, ['let c = fs::read_to_string(path).unwrap_or_else(|_| String::new());', 'let c = serde_json::from_str (&text).ok();',
