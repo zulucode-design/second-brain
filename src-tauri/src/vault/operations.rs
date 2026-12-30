@@ -1620,7 +1620,7 @@ fn replace_linked_note(path: &Path, text: &str) -> Result<(), String> {
 /// Whether a walked entry is a Markdown file, by the type the walk already has. A symlink that
 /// leads nowhere is not one, but a symlink that cannot be followed is an error, because taking it
 /// for something else would leave the note out unnoticed.
-fn is_walked_note(entry: &walkdir::DirEntry) -> Result<bool, String> {
+pub(super) fn is_walked_note(entry: &walkdir::DirEntry) -> Result<bool, String> {
     if entry.path().extension().and_then(|value| value.to_str()) != Some("md") {
         return Ok(false);
     }

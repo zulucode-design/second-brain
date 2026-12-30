@@ -1416,7 +1416,8 @@ fn write_origin_marker(transaction_dir: &Path, vault: &Path, source: &Path) -> R
 /// that, and those are machine-local — but it may still be the sole copy of a note. The
 /// `origin` marker says where it came from. It is the only copy when the replacement was not
 /// published, also when another note has taken its place since. Otherwise it is a stale
-/// duplicate, also when the user has deleted or renamed the note since.
+/// duplicate, also when the user has deleted or renamed the note since. One that may be either goes
+/// to the trash when its note is elsewhere in the vault.
 fn sweep_staging(vault: &Path, settled: bool) -> (usize, Vec<RecoveryFailure>) {
     let mut restored = 0;
     let mut failures = Vec::new();
@@ -1571,52 +1572,93 @@ fn restore_staged_note(
             return Ok(false);
         }
     }
-    if has_moved(vault_root, &staged, earlier_version)? {
-        return Ok(false);
+    match find_note_of(vault_root, &staged)? {
+        Found::No => {}
+        Found::InTrash => return Ok(false),
+        Found::InVault => {
+            set_aside(vault_root, &staged, name)?;
+            return Ok(false);
+        }
     }
     put_back(vault_root, &staged, &relative)?;
     Ok(true)
 }
 
-/// Whether the note is somewhere else in the vault or in its trash, by its ID. When the last start
-/// could not remove a copy that was stale, the user can have moved or deleted the note since, so an
-/// empty place proves nothing. Only an earlier version's copy may differ from the note: that one can
-/// be older, and any other is the only copy of its text.
-fn has_moved(vault: &Path, staged: &Path, may_differ: bool) -> Result<bool, String> {
-    let id_of = |path: &Path| {
-        let bytes = fs::read(path)
-            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-        let text = String::from_utf8_lossy(&bytes);
-        Ok::<_, String>(super::frontmatter::parse_note(&text, "").0.id)
+enum Found {
+    No,
+    InTrash,
+    InVault,
+}
+
+/// Where the note of a staged copy is now. When the last start could not remove a copy that was
+/// stale, the user can have moved or deleted the note since, so an empty place proves nothing.
+///
+/// A note in the vault is the same one by its ID, or by its text when it has none. In the trash only
+/// the same text counts: an older text with this ID can be there from a sync conflict.
+fn find_note_of(vault: &Path, staged: &Path) -> Result<Found, String> {
+    let read = |path: &Path| {
+        fs::read(path).map_err(|error| format!("could not read {}: {error}", path.display()))
     };
-    let id = id_of(staged)?;
-    if id.is_empty() {
-        return Ok(false);
-    }
+    let id_of = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        super::frontmatter::parse_note(&text, "").0.id
+    };
+    let copy = read(staged)?;
+    let id = id_of(&copy);
     let app = vault.join(".helixnotes");
-    let trash = app.join("trash");
-    let holds_notes = |entry: &walkdir::DirEntry| {
-        let path = entry.path();
-        entry.depth() == 0
-            || path == app
-            || path.starts_with(&trash)
-            || !path.starts_with(&app) && !super::operations::is_hidden(path)
+    let find = |root: &Path, by_id: bool| {
+        let seen = |entry: &walkdir::DirEntry| {
+            entry.depth() == 0
+                || !by_id
+                || !super::operations::is_hidden(entry.path()) && entry.path() != app
+        };
+        for entry in walkdir::WalkDir::new(root).into_iter().filter_entry(seen) {
+            let entry = entry.map_err(|error| format!("could not look for the note: {error}"))?;
+            if !super::operations::is_walked_note(&entry)? {
+                continue;
+            }
+            let note = read(entry.path())?;
+            if note == copy || by_id && !id.is_empty() && id_of(&note) == id {
+                return Ok::<_, String>(true);
+            }
+        }
+        Ok(false)
     };
-    for entry in walkdir::WalkDir::new(vault)
-        .into_iter()
-        .filter_entry(holds_notes)
-    {
-        let entry = entry.map_err(|error| format!("could not look for the note: {error}"))?;
-        let is_note =
-            entry.file_type().is_file() && entry.path().extension() == Some("md".as_ref());
-        if is_note
-            && id_of(entry.path())? == id
-            && (may_differ || same_bytes(entry.path(), staged)?)
-        {
-            return Ok(true);
+    if let Some(trash) = app_folder(vault, "trash")? {
+        if find(&trash, false)? {
+            return Ok(Found::InTrash);
         }
     }
-    Ok(false)
+    Ok(if find(vault, true)? {
+        Found::InVault
+    } else {
+        Found::No
+    })
+}
+
+/// Put a staged copy in the trash, because its note is in the vault: put back, it would be a second
+/// note with the same ID, and removed, its text could be lost.
+fn set_aside(vault: &Path, staged: &Path, name: &OsStr) -> Result<(), String> {
+    let trash = vault.join(".helixnotes").join("trash");
+    if app_folder(vault, "trash")?.is_none() {
+        fs::create_dir(&trash).map_err(|error| format!("could not make the trash: {error}"))?;
+    }
+    let mut stem = Path::new(name)
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    // A name can have 255 bytes, and the time, a number and `.md` go around this one.
+    while stem.len() > 220 {
+        stem.pop();
+    }
+    let time = chrono::Utc::now().format("%Y%m%d%H%M%S%3f");
+    rescue_note(staged, &trash, OsStr::new(&format!("{time}_{stem}.md")))?;
+    log::warn!(
+        "Put an old copy of {} in the trash: the note is elsewhere in the vault",
+        name.to_string_lossy()
+    );
+    Ok(())
 }
 
 /// Put a note back where it was, beside whatever has taken its place since, or into the holding
@@ -2852,64 +2894,150 @@ pub(crate) mod tests {
         }
     }
 
-    /// The clean-up of a stale copy cannot write at all, and the user moves or deletes
-    /// the note before it can.
+    /// The clean-up of a stale copy cannot write at all, and the user changes, moves or deletes the
+    /// note before it can. No second note comes back, and no text is lost.
     #[cfg(unix)]
     #[test]
     fn a_copy_that_could_not_be_removed_brings_no_second_note() {
         use std::os::unix::fs::PermissionsExt;
-        let text = |id: &str| format!("---\nid: {id}\ntitle: Plan\n---\n\ntext");
-        for (nested, origin, goes_to) in [
-            (false, "Projects/Plan.md", "Areas/Other name.md"),
-            (true, "Projects/Plan.md", "Areas/Other name.md"),
-            (true, "Projects/Plan.md", ".helixnotes/trash/Plan.md"),
-            // This version's, of a note that was put back.
-            (true, "Projects/Plan.md\n", "Areas/Other name.md"),
-        ] {
-            let root = vault("earlier-locked");
-            let note = root.join("Projects/Plan.md");
-            fs::write(&note, text("one")).unwrap();
-            // A note that has nothing to do with it.
-            fs::write(root.join("Areas/Two.md"), text("two")).unwrap();
-            let staged = if nested {
-                staged_transaction_nested(&root, origin, "Plan.md", &text("one"))
-            } else {
-                staged_transaction(&root, "Projects/Plan.md", "Plan.md", &text("one"))
-            };
-            if origin.ends_with('\n') {
-                fs::write(staged.join(STAGED_REPLACEMENT), "new").unwrap();
-            }
-            let allow = |mode| {
-                let mode = fs::Permissions::from_mode(mode);
-                if nested {
-                    fs::set_permissions(staged.join(CLAIMED_DIR), mode.clone()).unwrap();
-                }
-                fs::set_permissions(&staged, mode).unwrap();
-            };
-            allow(0o500);
-            if fs::write(staged.join("probe"), "").is_ok() {
-                eprintln!("skipped: this user can write in a read-only folder");
-                return;
-            }
-            let (restored, failures) = super::sweep_staging(&root, true);
-            assert_eq!(restored, 0);
-            assert_eq!(failures.len(), 1, "{failures:?}");
-
-            let moved = root.join(goes_to);
-            fs::create_dir_all(moved.parent().unwrap()).unwrap();
-            fs::rename(&note, &moved).unwrap();
-            allow(0o700);
-            let (restored, failures) = super::sweep_staging(&root, true);
-            assert!(restored == 0 && failures.is_empty(), "{failures:?}");
-            assert!(!note.exists() && !staged.exists() && moved.exists());
-
-            // Without the note anywhere, the copy is the only one.
-            fs::remove_file(moved).unwrap();
-            staged_transaction(&root, "Projects/Plan.md", "Plan.md", &text("one"));
-            assert_eq!(sweep_staging(&root), 1);
-            assert!(note.exists());
-            fs::remove_dir_all(root).unwrap();
+        const PLAN: &str = "---\nid: one\ntitle: Plan\n---\n\ntext";
+        const PLAIN: &str = "just text";
+        fn moves(root: &Path) {
+            fs::rename(root.join("Projects/Plan.md"), root.join("Areas/Other.md")).unwrap();
         }
+        fn changes_and_moves(root: &Path) {
+            let edited = PLAN.replace("text", "edited");
+            fs::write(root.join("Projects/Plan.md"), edited).unwrap();
+            moves(root);
+        }
+        fn renames_in_the_app(root: &Path) {
+            let note = root.join("Projects/Plan.md");
+            let (root, note) = (root.to_str().unwrap(), note.to_str().unwrap());
+            crate::vault::operations::rename_note(note, "Other", root).unwrap();
+        }
+        fn deletes(root: &Path) {
+            let trash = root.join(".helixnotes/trash");
+            fs::create_dir_all(&trash).unwrap();
+            let trashed = trash.join("20260101000000000_Plan.md");
+            fs::rename(root.join("Projects/Plan.md"), trashed).unwrap();
+        }
+        fn leaves_a_link(root: &Path) {
+            let outside = root.with_extension("outside.md");
+            fs::rename(root.join("Projects/Plan.md"), &outside).unwrap();
+            std::os::unix::fs::symlink(outside, root.join("Areas/Link.md")).unwrap();
+        }
+        type Act = fn(&Path);
+        // Whether the note is in the vault after it.
+        let acts: [(Act, bool); 5] = [
+            (moves, true),
+            (changes_and_moves, true),
+            (renames_in_the_app, true),
+            (deletes, false),
+            (leaves_a_link, true),
+        ];
+        // Both layouts of earlier versions, and this version's of a note that was put back.
+        let layouts = [
+            (false, "Projects/Plan.md"),
+            (true, "Projects/Plan.md"),
+            (true, "Projects/Plan.md\n"),
+        ];
+        for (index, (act, in_vault)) in acts.into_iter().enumerate() {
+            for (nested, origin) in layouts {
+                for text in [PLAN, PLAIN] {
+                    if text == PLAIN && [1, 2].contains(&index) {
+                        // Nothing tells that a changed text without an ID was this one.
+                        continue;
+                    }
+                    let context = format!("{index} {nested} {origin:?} {text:?}");
+                    let root = vault("earlier-locked");
+                    let note = root.join("Projects/Plan.md");
+                    fs::write(&note, text).unwrap();
+                    // A note that has nothing to do with it.
+                    fs::write(root.join("Areas/Two.md"), PLAN.replace("one", "two")).unwrap();
+                    let staged = if nested {
+                        staged_transaction_nested(&root, origin, "Plan.md", text)
+                    } else {
+                        staged_transaction(&root, origin, "Plan.md", text)
+                    };
+                    if origin.ends_with('\n') {
+                        fs::write(staged.join(STAGED_REPLACEMENT), "new").unwrap();
+                    }
+                    let allow = |mode| {
+                        let mode = fs::Permissions::from_mode(mode);
+                        if nested {
+                            fs::set_permissions(staged.join(CLAIMED_DIR), mode.clone()).unwrap();
+                        }
+                        fs::set_permissions(&staged, mode).unwrap();
+                    };
+                    allow(0o500);
+                    if fs::write(staged.join("probe"), "").is_ok() {
+                        eprintln!("skipped: this user can write in a read-only folder");
+                        return;
+                    }
+                    let (restored, failures) = super::sweep_staging(&root, true);
+                    assert_eq!(restored, 0, "{context}");
+                    assert_eq!(failures.len(), 1, "{failures:?}, {context}");
+
+                    act(&root);
+                    allow(0o700);
+                    let (restored, failures) = super::sweep_staging(&root, true);
+                    assert!(
+                        restored == 0 && failures.is_empty(),
+                        "{failures:?}, {context}"
+                    );
+                    assert!(!note.exists() && !staged.exists(), "{context}");
+                    // The two texts are there: one in the vault, and the old one in the trash.
+                    let trashed = texts_in(&root.join(".helixnotes/trash"));
+                    assert_eq!(trashed, [text], "{context}");
+                    let notes = texts_in(&root.join("Areas")).len()
+                        + texts_in(&root.join("Projects")).len();
+                    assert_eq!(notes, 1 + usize::from(in_vault), "{context}");
+                    let _ = fs::remove_file(root.with_extension("outside.md"));
+                    fs::remove_dir_all(root).unwrap();
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn texts_in(folder: &Path) -> Vec<String> {
+        let entries = fs::read_dir(folder).unwrap();
+        let paths = entries.map(|entry| entry.unwrap().path());
+        let notes = paths.filter(|path| path.extension() == Some("md".as_ref()));
+        notes
+            .map(|path| fs::read_to_string(path).unwrap())
+            .collect()
+    }
+
+    /// What the trash has of a note is not the note when its text is another: the only copy of the
+    /// text comes back. The longest name fits in the trash too.
+    #[test]
+    fn an_older_text_in_the_trash_does_not_keep_the_only_copy_away() {
+        let root = vault("older-in-trash");
+        let trash = root.join(".helixnotes/trash");
+        fs::create_dir_all(&trash).unwrap();
+        let text = "---\nid: one\n---\n\ntext";
+        fs::write(
+            trash.join("20260101000000000_Plan.md"),
+            text.replace("text", "older"),
+        )
+        .unwrap();
+        let name = format!("{}.md", "é".repeat(126));
+        let origin = format!("Projects/{name}");
+        staged_transaction_nested(&root, &origin, &name, text);
+        assert_eq!(sweep_staging(&root), 1);
+        let note = root.join(&origin);
+        assert_eq!(fs::read_to_string(&note).unwrap(), text);
+
+        // The note elsewhere, with another text.
+        fs::write(root.join("Areas/Plan.md"), text.replace("text", "newer")).unwrap();
+        fs::remove_file(&note).unwrap();
+        staged_transaction_nested(&root, &origin, &name, text);
+        let (restored, failures) = super::sweep_staging(&root, true);
+        assert!(restored == 0 && failures.is_empty(), "{failures:?}");
+        assert!(!note.exists());
+        assert_eq!(fs::read_dir(&trash).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// Another program changes the note after it was read, and then a step fails or the app dies:
