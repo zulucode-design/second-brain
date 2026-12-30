@@ -661,12 +661,12 @@ fn move_attachments(vault: &Path, failed: &mut Vec<String>) -> HashMap<String, S
         }
 
         // A rename across filesystems fails, so fall back to copy-then-remove; only report
-        // the failure when neither route moved the file.
-        match std::fs::rename(src_path, &dest_path) {
+        // the failure when neither route moved the file. Neither replaces a file that is there.
+        match crate::durable::rename_new(src_path, &dest_path) {
             Ok(()) => {
                 moved.insert(old_rel, new_rel);
             }
-            Err(rename_error) => match std::fs::copy(src_path, &dest_path)
+            Err(rename_error) => match crate::durable::copy_new(src_path, &dest_path)
                 .and_then(|_| std::fs::remove_file(src_path))
             {
                 Ok(()) => {
@@ -1208,6 +1208,30 @@ mod tests {
         );
         assert!(converted.contains("[Projects/spec](spec.md)"));
         assert!(converted.contains("[launch-plan#Risks](launch-plan.md#Risks)"));
+    }
+
+    #[test]
+    fn an_attachment_never_takes_the_place_of_another() {
+        let vault = std::env::temp_dir().join(format!("import-taken-{}", uuid::Uuid::new_v4()));
+        let there = vault.join(".helixnotes/attachments/picture.png");
+        std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+        std::fs::write(&there, "the one that was there").unwrap();
+        std::fs::write(vault.join("picture.png"), "the imported one").unwrap();
+
+        let mut failed = Vec::new();
+        let moved = move_attachments(&vault, &mut failed);
+
+        assert_eq!(
+            std::fs::read_to_string(&there).unwrap(),
+            "the one that was there"
+        );
+        assert_eq!(
+            std::fs::read_to_string(vault.join("picture.png")).unwrap(),
+            "the imported one"
+        );
+        assert!(moved.is_empty());
+        assert_eq!(failed.len(), 1);
+        std::fs::remove_dir_all(vault).unwrap();
     }
 
     #[test]
