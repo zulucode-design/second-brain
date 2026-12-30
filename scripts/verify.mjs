@@ -2,16 +2,26 @@
 //
 //   pnpm verify                    run the checks; stop at the first that fails
 //   node scripts/verify.mjs --has  exit 0 when the code of HEAD has passed on this system
+//   node scripts/verify.mjs --tests  run the tests only and record nothing, as CI does on Windows
+//
+// The list of known mistakes names tests that stop them. Each must pass in this run: a skipped, ignored or
+// unregistered one proves nothing. `test:<name>` must pass on Linux and `test@windows:<name>` on Windows.
 //
 // The record is <git dir>/sb-verify/<codehash>-<platform>.json. Its hash leaves out docs/ and Markdown,
-// so a commit that only changes documents keeps the record of the code under it.
+// so a commit that only changes documents keeps the record of the code under it. The record holds the names
+// of the tests that passed, and `--has` compares them with the list as HEAD has it.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 
 const STEPS = ['guard', 'check', 'test', 'test:rust', 'lint:rust', 'build'];
-// Everything else counts as code. The list of known mistakes is a document too, and CI's guard job checks it.
+// Everything else counts as code.
+const FORMS = 'docs/agents/defects/forms.json';
+const CITES = process.platform === 'win32' ? 'test@windows:' : 'test:';
+// The reporter in package.json's `test` writes this file.
+const NODE_TESTS = 'node_modules/.passed-tests.jsonl';
 const isDocument = (path) => path.startsWith('docs/') || path.endsWith('.md');
 
 function git(...args) {
@@ -39,6 +49,25 @@ function testCounts(output) {
   return counts.passed + counts.failed + counts.skipped ? counts : undefined;
 }
 
+/** The names of the tests that passed. One that was also skipped somewhere does not count. */
+function passedTests(step, output) {
+  const results = step === 'test'
+    ? readFileSync(NODE_TESTS, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line))
+    : [...stripVTControlCharacters(output).matchAll(/^test (?:\S+::)?(\w+)(?: - should panic)? \.\.\. (ok|ignored)\b/gm)].map(([, name, result]) => ({ name, passed: result === 'ok' }));
+  const missed = new Set(results.filter(({ passed }) => !passed).map(({ name }) => name));
+  const names = [...new Set(results.map(({ name }) => name))].filter((name) => !missed.has(name));
+  if (!names.length) throw new Error(`no passed test could be read from ${step}`);
+  return names;
+}
+
+/** What the list of known mistakes rests on and did not pass. */
+function unproven(list, tests) {
+  const passed = new Set(tests);
+  const missing = JSON.parse(list).forms.flatMap(({ id, block }) => (block?.by ?? []).filter((by) => by.startsWith(CITES) && !passed.has(by.slice(CITES.length))).map((by) => `  ${id}: ${by}`));
+  if (missing.length) console.log(`verify: ${FORMS} rests on tests that did not pass here:\n${missing.join('\n')}`);
+  return missing.length > 0;
+}
+
 function runStep(name) {
   const started = Date.now();
   return new Promise((done) => {
@@ -47,8 +76,8 @@ function runStep(name) {
     let output = '';
     child.stdout.on('data', (chunk) => { process.stdout.write(chunk); output += chunk; });
     child.stderr.on('data', (chunk) => process.stderr.write(chunk));
-    child.on('error', (error) => { console.error(error.message); done({ name, exit: 1, seconds: 0 }); });
-    child.on('close', (code) => done({ name, exit: code ?? 1, seconds: Math.round((Date.now() - started) / 100) / 10, tests: testCounts(output) }));
+    child.on('error', (error) => { console.error(error.message); done({ step: { name, exit: 1, seconds: 0 }, output }); });
+    child.on('close', (code) => done({ step: { name, exit: code ?? 1, seconds: Math.round((Date.now() - started) / 100) / 10, tests: testCounts(output) }, output }));
   });
 }
 
@@ -60,43 +89,48 @@ function hasRecord() {
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
-  const passed = record?.passed === true;
+  const passed = record?.passed === true && !unproven(git('show', `HEAD:${FORMS}`), record.tests);
   console.log(passed ? `verify: passed on ${record.head.slice(0, 9)}, the same code as ${head.slice(0, 9)}` : `verify: no passing record for ${head.slice(0, 9)}`);
   return passed ? 0 : 1;
 }
 
-async function verify() {
+async function verify(testsOnly) {
   // CI unpacks the repository without its history. Anywhere else a missing repository is an error.
-  const noHistory = process.env.CI && spawnSync('git', ['rev-parse', '--git-dir']).status !== 0;
+  const noHistory = !testsOnly && process.env.CI && spawnSync('git', ['rev-parse', '--git-dir']).status !== 0;
   if (noHistory) console.log('verify: guard skipped and nothing recorded, because this CI checkout has no git history. The CI job `guards` runs it.');
-  const code = noHistory ? null : readCode();
+  const code = noHistory || testsOnly ? null : readCode();
   const steps = [];
-  for (const name of STEPS) {
+  const tests = [];
+  rmSync(NODE_TESTS, { force: true });
+  for (const name of testsOnly ? ['test', 'test:rust'] : STEPS) {
     if (name === 'guard' && noHistory) continue;
     console.log(`\nverify: ${name}`);
-    steps.push(await runStep(name));
-    if (steps.at(-1).exit !== 0) break;
+    const { step, output } = await runStep(name);
+    steps.push(step);
+    if (step.exit !== 0) break;
+    if (name.startsWith('test')) tests.push(...passedTests(name, output));
   }
   const passed = steps.every(({ exit }) => exit === 0);
   console.log(`\nverify: ${passed ? 'passed' : `failed at ${steps.at(-1).name}`}`);
-  if (!code) return passed ? 0 : 1;
+  const exit = passed && !unproven(readFileSync(FORMS, 'utf8'), tests) ? 0 : 1;
+  if (!code) return exit;
 
   const after = readCode();
   if (code.dirty || after.dirty || after.codehash !== code.codehash) {
     console.log('verify: nothing recorded, because the working tree holds code that HEAD does not. Commit it and run again.');
-    return passed ? 0 : 1;
+    return exit;
   }
   const path = recordPath(code.codehash);
   mkdirSync(join(path, '..'), { recursive: true });
-  writeFileSync(path, `${JSON.stringify({ ...code, platform: process.platform, at: new Date().toISOString(), passed, steps }, null, 2)}\n`);
+  writeFileSync(path, `${JSON.stringify({ ...code, platform: process.platform, at: new Date().toISOString(), passed, steps, tests }, null, 2)}\n`);
   console.log(`verify: recorded in ${path}`);
-  return passed ? 0 : 1;
+  return exit;
 }
 
 try {
   const [option, ...rest] = process.argv.slice(2);
-  if (rest.length || (option && option !== '--has')) throw new Error(`unexpected argument: ${rest[0] ?? option}`);
-  process.exitCode = option ? hasRecord() : await verify();
+  if (rest.length || (option && !['--has', '--tests'].includes(option))) throw new Error(`unexpected argument: ${rest[0] ?? option}`);
+  process.exitCode = option === '--has' ? hasRecord() : await verify(Boolean(option));
 } catch (error) {
   console.error(`verify: ${error.message}`);
   process.exitCode = 2;

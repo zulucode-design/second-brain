@@ -1,6 +1,5 @@
 // The list of known mistakes: the check that nothing in it is lost, and the guide made from it.
 import { bannedPaths } from './source.mjs';
-import { runningTests } from './tests.mjs';
 
 export const FORMS = 'docs/agents/defects/forms.json';
 export const CHECKLIST = 'docs/agents/defect-checklist.md';
@@ -36,14 +35,18 @@ export function checkForms(files, base) {
 
   const workflows = [...files].filter(([path]) => path.startsWith('.github/workflows/')).map(([, text]) => text).join('\n');
   const bans = new Set(bannedPaths(files));
-  const tests = runningTests(files);
+  const tests = [...files].filter(([path]) => /^tests\/.*\.test\.mjs$|\.rs$/.test(path)).map(([, text]) => text.replace(/\\(['"`])/g, '$1'));
+  // Whether it runs and passes shows only when it runs: scripts/verify.mjs checks that. The part before the
+  // last colon may come from a variable, as in `${system}: it holds`.
+  const test = (name) => tests.some((text) => text.includes(name.split(': ').at(-1)));
   const claimed = claims(files);
   for (const [rule, ids] of claimed) {
     for (const id of ids) if (!byId.get(id)?.block?.by?.includes(`guard:${rule}`)) problems.push(`${id}: the rule ${rule} says it blocks this form, and the list does not name guard:${rule}`);
   }
   const exists = {
     guard: (name, id) => claimed.get(name)?.includes(id),
-    test: (name) => tests.has(name),
+    test,
+    'test@windows': test,
     ci: (name) => new RegExp(`^  ${name}:`, 'm').test(workflows),
     clippy: (name) => bans.has(name),
     gate: (name) => GATES.has(name),
@@ -66,7 +69,7 @@ export function checkForms(files, base) {
     if (!['full', 'part', 'none'].includes(state)) complain('block.state must be full, part or none');
     for (const entry of by) {
       const [kind, name] = [entry.slice(0, entry.indexOf(':')), entry.slice(entry.indexOf(':') + 1)];
-      if (!exists[kind]?.(name, form.id)) complain(`"${entry}" ${kind === 'guard' && claimed.has(name) ? 'does not list this form' : `does not exist${kind === 'test' ? ', or is not known to run' : ''}`}`);
+      if (!exists[kind]?.(name, form.id)) complain(`"${entry}" ${kind === 'guard' && claimed.has(name) ? 'does not list this form' : 'does not exist'}`);
     }
     if (state === 'none' && !(left && by.some((entry) => entry.startsWith('gate:')))) complain('nothing blocks it, so it must say what is left and name a gate');
     if (state !== 'none' && !by.some((entry) => !entry.startsWith('gate:'))) complain('names no block');

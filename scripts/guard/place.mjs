@@ -8,7 +8,7 @@ const DECLARED = /^\s*(?:(?:export|pub(?:\([^)]*\))?)\s+)?(?:const|let|var|stati
 const NOT_NAMES = new Set(['if', 'for', 'while', 'switch', 'catch', 'with']);
 
 /** What stands before the brace at `at`: the head of its function, type or block, from its start. */
-export function headStart(code, at) {
+function headStart(code, at) {
   let depth = 0;
   let from = at;
   for (; from > 0; from -= 1) {

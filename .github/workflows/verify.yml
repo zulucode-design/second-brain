@@ -142,14 +142,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Run Node tests
-        run: pnpm test
+      - name: Run the tests, among them those that the list of known mistakes rests on
+        run: node scripts/verify.mjs --tests
 
       - name: Lint Windows Rust
         run: pnpm lint:rust
-
-      - name: Run Windows Rust tests
-        run: pnpm test:rust
 
       - name: Verify pinned Windows sidecar preparation
         shell: pwsh
