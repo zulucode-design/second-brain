@@ -84,7 +84,18 @@ export function checkForms(files, base) {
 
 const glob = (pattern) => new RegExp(`^${pattern.split(/(\*\*\/|\*\*|\*)/).map((part) => ({ '**/': '(?:.*/)?', '**': '.*', '*': '[^/]*' })[part] ?? part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('')}$`);
 
-/** The forms that matter for some paths, P1 first, in at most `limit` words. */
+const ruleOf = ({ id, title, rule, helper }) => `${title} (${id}). ${rule}${helper ? ` See ${helper}.` : ''}`;
+
+/** One form: its rule, what blocks it and what still gets through. */
+export function describe(files, id) {
+  const form = JSON.parse(files.get(FORMS)).forms.find((entry) => entry.id === id);
+  if (!form) throw new Error(`no form is called ${id}`);
+  const { state, by = [], left } = form.block ?? {};
+  if (form.merged_into) return `${ruleOf(form)}\nIt is part of ${form.merged_into}.`;
+  return `${ruleOf(form)}\n${{ full: 'Blocked by', part: 'Blocked in part by', none: 'Not blocked; see' }[state]} ${by.join(', ')}.${left ? ` ${left}` : ''}`;
+}
+
+/** The forms that matter for some paths, worst first: with their rules up to `limit` words, then the rest by name. */
 export function guide(files, paths, limit = 900) {
   const wanted = paths.flatMap((path) => {
     const folder = `${path.replace(/\/$/, '')}/`;
@@ -96,16 +107,17 @@ export function guide(files, paths, limit = 900) {
     && (!signs || !files.has(path) || new RegExp(signs).test(files.get(path))));
   const forms = JSON.parse(files.get(FORMS)).forms.filter((form) => !form.merged_into && matches(form)).sort((a, b) => b.p1 - a.p1 || b.count - a.count);
   const lines = [`Past mistakes that fit these files, worst first (${forms.length}). Rules for all code: ${CHECKLIST}.`];
-  let left = limit - words(lines[0]) - 25;
-  const skipped = [];
-  for (const { id, title, rule, helper, block } of forms) {
-    const line = block.state === 'full' ? `- ${title} (${id}): a check blocks it.` : `- ${title} (${id}). ${rule}${helper ? ` See ${helper}.` : ''}`;
-    if (words(line) > left) skipped.push(id);
-    else {
-      lines.push(line);
-      left -= words(line);
-    }
+  let left = limit - words(lines[0]);
+  let shown = 0;
+  for (const form of forms) {
+    const line = form.block.state === 'full' ? `- ${form.title} (${form.id}): a check blocks it.` : `- ${ruleOf(form)}`;
+    left -= words(line);
+    if (left < 0) break;
+    lines.push(line);
+    shown += 1;
   }
-  if (skipped.length) lines.push(`${skipped.length} more fit, among them ${skipped.slice(0, 8).join(', ')}. Read them in ${FORMS}.`);
+  if (shown < forms.length) {
+    lines.push('These fit too. `pnpm guard --form <id>` prints the rule of one:', ...forms.slice(shown).map(({ id, title }) => `- ${id}: ${title}`));
+  }
   return lines.join('\n');
 }

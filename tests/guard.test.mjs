@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadRules, newExceptions, newHits } from '../scripts/guard/check.mjs';
-import { checkForms, guide } from '../scripts/guard/forms.mjs';
+import { checkForms, describe, guide } from '../scripts/guard/forms.mjs';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
 const tree = (files) => new Map(Object.entries(files));
@@ -250,8 +250,18 @@ test('--guide picks forms by path and by signs, worst first, within its limit', 
   assert.ok(ids('src/lib').includes('race/signs'), 'a folder stands for its files');
   assert.doesNotMatch(guide(files, ['src/lib/a.ts']).split('\n').find((line) => line.includes('race/full')), /right thing/);
   const many = listed(Array.from({ length: 300 }, (_, index) => form(`race/n${index}`)));
-  assert.ok(guide(many, ['src/x.ts']).split(/\s+/).length <= 900);
-  assert.match(guide(many, ['src/x.ts']), /more fit/);
+  const lines = guide(many, ['src/x.ts']).split('\n');
+  const full = lines.filter((line) => line.includes('Do the right thing.'));
+  const short = lines.filter((line) => /^- race\/n\d+: Title of race\/n\d+$/.test(line));
+  assert.ok(full.length > 50 && lines.slice(0, full.length + 1).join(' ').split(/\s+/).length <= 900);
+  assert.equal(full.length + short.length, 300, 'no form is left out');
+  assert.match(lines.at(full.length + 1), /pnpm guard --form <id>/);
+});
+
+test('--form prints one form whole', () => {
+  const files = listed([form('race/a', { helper: 'src/a.ts::load' })]);
+  assert.match(describe(files, 'race/a'), /^Title of race\/a \(race\/a\)\. Do the right thing\. See src\/a\.ts::load\.\nBlocked in part by test:it holds\. x$/);
+  assert.throws(() => describe(files, 'race/z'), /no form is called race\/z/);
 });
 
 // The commands, run in a small repository that holds this checkout's guard.
@@ -300,6 +310,8 @@ test('pnpm guard judges commits and the working tree', (t) => {
   put(B, write.replace('    fs', '    // guard-allow raw-write: a scratch file\n    fs').replaceAll('\n', '\r\n'));
   assert.equal(guard().status, 0);
   assert.match(guard('--exceptions').stdout, /b\.rs:2 {2}raw-write: a scratch file/);
+  assert.match(guard('--form', 'half-applied/write-in-place').stdout, /Do the right thing/);
+  assert.equal(guard('--form', 'half-applied/no-such-form').status, 2);
   git('checkout', '-q', '.');
 });
 

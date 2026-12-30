@@ -7,6 +7,7 @@
 //   pnpm guard --rules-from <ref>   use the rules of that commit instead, so a branch cannot weaken them
 //   pnpm guard --exceptions         list the guard-allow comments this change adds
 //   pnpm guard --guide [paths...]   print the known mistakes that matter for those files (default: the changed ones)
+//   pnpm guard --form <id>          print one known mistake: its rule and what blocks it
 //   --json                          print one JSON object, for scripts
 //
 // Exit code: 0 when nothing is new, 1 when something is, 2 when the check could not run.
@@ -16,7 +17,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 import { SAMPLES, loadRules, newExceptions, newHits, samples } from './guard/check.mjs';
-import { checkForms, guide } from './guard/forms.mjs';
+import { checkForms, describe, guide } from './guard/forms.mjs';
 import { commit, git, readTrees } from './guard/tree.mjs';
 
 function runRulesOf(ref, options) {
@@ -51,7 +52,7 @@ const merging = () => {
 async function run() {
   const { values: options, positionals } = parseArgs({
     allowPositionals: true,
-    options: { base: { type: 'string' }, head: { type: 'string' }, staged: { type: 'boolean' }, 'rules-from': { type: 'string' }, exceptions: { type: 'boolean' }, guide: { type: 'boolean' }, json: { type: 'boolean' } },
+    options: { base: { type: 'string' }, head: { type: 'string' }, staged: { type: 'boolean' }, 'rules-from': { type: 'string' }, exceptions: { type: 'boolean' }, guide: { type: 'boolean' }, form: { type: 'string' }, json: { type: 'boolean' } },
   });
   if (options['rules-from']) return runRulesOf(options['rules-from'], options);
   if (positionals.length && !options.guide) throw new Error(`unexpected argument: ${positionals[0]}`);
@@ -61,6 +62,10 @@ async function run() {
   const base = options.base ? commit(options.base) : mergeBase(options.head ? [head] : ['HEAD', ...merging()]);
   const { files, base: before, changed } = readTrees(base, head);
 
+  if (options.form) {
+    console.log(describe(files, options.form));
+    return 0;
+  }
   if (options.guide) {
     const root = git(['rev-parse', '--show-toplevel']).toString().trim();
     const paths = positionals.map((path) => relative(root, path).replaceAll('\\', '/'));
