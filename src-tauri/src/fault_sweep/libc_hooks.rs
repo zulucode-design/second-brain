@@ -10,6 +10,8 @@
 //! on disk that no step accounts for is reported by [`Watched::unseen`], and
 //! `every_file_call_of_std_is_a_step` fails if the standard library starts using another function.
 
+#![cfg(test)]
+
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr, OsStr};
