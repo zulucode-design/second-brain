@@ -211,6 +211,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn publish_new_moves_a_file_and_refuses_a_name_that_is_taken() {
+        let dir = scratch();
+        let (source, free, taken) = (dir.join("copy"), dir.join("new.md"), dir.join("old.md"));
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::write(&taken, b"old").unwrap();
+
+        let error = publish_new(&source, &taken).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&source).unwrap(), b"new");
+        assert_eq!(std::fs::read(&taken).unwrap(), b"old");
+
+        publish_new(&source, &free).unwrap();
+        assert_eq!(std::fs::read(&free).unwrap(), b"new");
+        assert!(!source.exists());
+        assert_eq!(entries(&dir), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn replaces_existing_content() {
         let dir = scratch();
         let path = dir.join("note.md");
