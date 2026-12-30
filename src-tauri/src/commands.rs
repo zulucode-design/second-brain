@@ -3166,9 +3166,7 @@ pub fn save_image(
     name: String,
     data: Vec<u8>,
 ) -> Result<String, String> {
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
-    operations::save_image(vault_path, &name, &data)
+    operations::save_image(&active_vault(&state)?, &name, &data)
 }
 
 #[tauri::command]
@@ -3177,9 +3175,7 @@ pub fn save_attachment(
     name: String,
     data: Vec<u8>,
 ) -> Result<String, String> {
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
-    operations::save_attachment(vault_path, &name, &data)
+    operations::save_attachment(&active_vault(&state)?, &name, &data)
 }
 
 // ── Notebook Icons ──
