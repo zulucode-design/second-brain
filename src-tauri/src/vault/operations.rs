@@ -3072,12 +3072,14 @@ enum StoredQuickAccess {
     Legacy(Vec<String>),
 }
 
-fn quick_access_note_id(vault_path: &str, relative_path: &str) -> Option<String> {
+fn quick_access_note_id(vault_path: &str, relative_path: &str) -> Result<Option<String>, String> {
     let path = Path::new(vault_path).join(relative_path);
-    let raw = fs::read_to_string(&path).ok()?;
-    let filename = path.file_name()?.to_string_lossy();
+    let Some(raw) = read_if_present(&path)? else {
+        return Ok(None);
+    };
+    let filename = path.file_name().unwrap_or_default().to_string_lossy();
     let id = frontmatter::parse_note(&raw, &filename).0.id;
-    (!id.is_empty()).then_some(id)
+    Ok((!id.is_empty()).then_some(id))
 }
 
 fn save_quick_access_entries(vault_path: &str, entries: &[QuickAccessEntry]) -> Result<(), String> {
@@ -3105,7 +3107,9 @@ fn load_quick_access_entries(vault_path: &str) -> Result<Vec<QuickAccessEntry>, 
             let entries = paths
                 .into_iter()
                 .map(|relative_path| QuickAccessEntry {
-                    note_id: quick_access_note_id(vault_path, &relative_path),
+                    note_id: quick_access_note_id(vault_path, &relative_path)
+                        .ok()
+                        .flatten(),
                     relative_path,
                 })
                 .collect::<Vec<_>>();
@@ -3123,13 +3127,25 @@ pub fn load_quick_access(vault_path: &str) -> Result<Vec<String>, String> {
 }
 
 pub fn save_quick_access(vault_path: &str, paths: &[String]) -> Result<(), String> {
+    let stored = load_quick_access_entries(vault_path)?;
     let entries = paths
         .iter()
-        .map(|relative_path| QuickAccessEntry {
-            note_id: quick_access_note_id(vault_path, relative_path),
-            relative_path: relative_path.clone(),
+        .map(|relative_path| {
+            let known = stored
+                .iter()
+                .find(|entry| entry.relative_path == *relative_path);
+            let note_id = match (quick_access_note_id(vault_path, relative_path), known) {
+                (Ok(Some(id)), _) => Some(id),
+                // The note cannot be read or is away. Its id is what finds it again, so it stays.
+                (_, Some(known)) => known.note_id.clone(),
+                (id, None) => id?,
+            };
+            Ok(QuickAccessEntry {
+                note_id,
+                relative_path: relative_path.clone(),
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, String>>()?;
     save_quick_access_entries(vault_path, &entries)
 }
 

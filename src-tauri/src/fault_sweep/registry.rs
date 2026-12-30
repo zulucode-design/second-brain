@@ -12,7 +12,6 @@ const WHOLE_VAULT: &str =
 
 /// Commands that change files in the vault and are not swept yet, with the reason.
 const PENDING: &[(&str, &str)] = &[
-    ("add_quick_access", NOT_WRITTEN),
     ("append_to_similar_note", NOT_WRITTEN),
     ("clip_web_page", NETWORK),
     ("create_notebook", NOT_WRITTEN),
@@ -25,13 +24,10 @@ const PENDING: &[(&str, &str)] = &[
     ("open_vault", WHOLE_VAULT),
     ("permanent_delete", NOT_WRITTEN),
     ("quick_capture_note", NOT_WRITTEN),
-    ("remove_quick_access", NOT_WRITTEN),
-    ("reorder_quick_access", NOT_WRITTEN),
     ("resolve_sync_conflict", SYNCTHING),
     ("restore_backup", OWN_THREAD),
     ("restore_notebook", NOT_WRITTEN),
     ("retry_repairs", WHOLE_VAULT),
-    ("set_notebook_icon", NOT_WRITTEN),
     ("set_task_done", NOT_WRITTEN),
     ("set_task_due", NOT_WRITTEN),
     ("set_task_priority", NOT_WRITTEN),

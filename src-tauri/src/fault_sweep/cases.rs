@@ -20,6 +20,17 @@ const LITTER: Known = Known {
           folders of notes. Sync ignores them",
 };
 
+const LATE_FLUSH: &str = "no issue yet: `durable::replace` reports a failed flush of the folder \
+                          although the new text is in place";
+const ICONS_FLUSH: Known = Known {
+    fault: "error: it said that it failed, but .helixnotes/notebook_icons.json changed",
+    why: LATE_FLUSH,
+};
+const QUICK_ACCESS_FLUSH: Known = Known {
+    fault: "error: it said that it failed, but .helixnotes/quick_access.json changed",
+    why: LATE_FLUSH,
+};
+
 const MARKER_FIRST: &str = "no issue yet: the marker is written before the record that names it";
 const MARKER_LAST: &str = "no issue yet: the marker outlives the record that names it by one step";
 
@@ -329,6 +340,53 @@ fn save_image() {
             commands::save_image(vault.state(), "a.png".into(), b"attached".to_vec()).map(|_| ())
         },
         &[LITTER, IN_ATTACHMENTS],
+    );
+}
+
+#[test]
+fn set_notebook_icon() {
+    sweep(
+        "set_notebook_icon",
+        |_| {},
+        |vault| commands::set_notebook_icon(vault.state(), "Areas".into(), Some("moon".into())),
+        &[LITTER, ICONS_FLUSH],
+    );
+}
+
+#[test]
+fn add_quick_access() {
+    sweep(
+        "add_quick_access",
+        |_| {},
+        |vault| commands::add_quick_access(vault.state(), "Areas/One.md".into()),
+        &[LITTER, QUICK_ACCESS_FLUSH],
+    );
+}
+
+#[test]
+fn remove_quick_access() {
+    sweep(
+        "remove_quick_access",
+        |_| {},
+        |vault| commands::remove_quick_access(vault.state(), "Projects/Plan.md".into()),
+        &[LITTER, QUICK_ACCESS_FLUSH],
+    );
+}
+
+#[test]
+fn reorder_quick_access() {
+    sweep(
+        "reorder_quick_access",
+        |_| {},
+        |vault| {
+            let order = [
+                "Projects/Plan.md",
+                "Projects/Kit/Inner.md",
+                "Resources/Free.md",
+            ];
+            commands::reorder_quick_access(vault.state(), order.map(String::from).to_vec())
+        },
+        &[LITTER, QUICK_ACCESS_FLUSH],
     );
 }
 
