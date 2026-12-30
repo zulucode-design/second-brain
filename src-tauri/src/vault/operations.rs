@@ -1556,9 +1556,65 @@ fn rename_note_with_outcome_inner(
     );
     Ok(NoteMoveOutcome {
         path: new_path_str,
-        rewritten_paths: link_update.rewritten_paths,
+        rewritten_paths: link_update.rewritten_paths(),
         note: authoritative_note,
     })
+}
+
+/// A linked note as it was before its links were changed, and as it was written.
+struct RewrittenNote {
+    path: PathBuf,
+    before: String,
+    after: String,
+}
+
+/// The notes whose links were changed, to put back if a later step fails.
+struct WikilinkUpdate {
+    notes: Vec<RewrittenNote>,
+}
+
+impl WikilinkUpdate {
+    fn rewritten_paths(&self) -> Vec<String> {
+        self.notes
+            .iter()
+            .map(|note| note.path.to_string_lossy().to_string())
+            .collect()
+    }
+
+    fn rollback(&self) -> Result<(), String> {
+        let mut failures = Vec::new();
+        for note in self.notes.iter().rev() {
+            let restored = match fs::read_to_string(&note.path) {
+                Ok(text) if text == note.before => Ok(()),
+                Ok(text) if text == note.after => replace_linked_note(&note.path, &note.before),
+                Ok(_) => Err("it was changed by another writer, so it was kept".to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            if let Err(error) = restored {
+                failures.push(format!("{}: {error}", note.path.display()));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Could not restore rewritten backlinks: {}",
+                failures.join("; ")
+            ))
+        }
+    }
+}
+
+/// Replace a note whose links change, so that it is only ever its old or its new text. A symlink
+/// stays one, and the note it names is replaced. A read-only note is refused on every platform:
+/// replacing a file needs no write permission on it on Unix.
+fn replace_linked_note(path: &Path, text: &str) -> Result<(), String> {
+    let target = canonicalize_path(path, "linked note")?;
+    let metadata = fs::metadata(&target).map_err(|error| error.to_string())?;
+    if metadata.permissions().readonly() {
+        return Err("the note is read-only".to_string());
+    }
+    crate::durable::replace(&target, text.as_bytes(), crate::durable::Mode::Shared)
 }
 
 /// Whether a walked entry is a Markdown file, by the type the walk already has. A symlink that
@@ -1581,32 +1637,25 @@ fn is_walked_note(entry: &walkdir::DirEntry) -> Result<bool, String> {
     }
 }
 
-/// Walk all .md files in the vault and update wikilink references after a note rename.
-/// Updates both HTML data-attributes (data-path, data-title) and raw [[old_title]] references.
-struct WikilinkUpdate {
-    rewritten_paths: Vec<String>,
-    before_images: Vec<(PathBuf, String)>,
-}
-
-impl WikilinkUpdate {
-    fn rollback(&self) -> Result<(), String> {
-        let mut failures = Vec::new();
-        for (path, content) in self.before_images.iter().rev() {
-            if let Err(error) = fs::write(path, content) {
-                failures.push(format!("{}: {error}", path.display()));
-            }
-        }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
-                "Could not restore rewritten backlinks: {}",
-                failures.join("; ")
-            ))
+/// Every note in the vault that can link to another one.
+fn linking_notes(vault_path: &str) -> Result<Vec<PathBuf>, String> {
+    let helixnotes = helixnotes_dir(vault_path);
+    let mut notes = Vec::new();
+    for entry in WalkDir::new(vault_path)
+        .into_iter()
+        .filter_entry(|entry| !is_hidden(entry.path()) && !entry.path().starts_with(&helixnotes))
+    {
+        let entry = entry.map_err(|error| format!("Could not scan note links: {error}"))?;
+        if is_walked_note(&entry)? {
+            notes.push(entry.into_path());
         }
     }
+    Ok(notes)
 }
 
+/// Update the wikilinks to a note that was renamed or moved, in every note of the vault. On an
+/// error every note it had already changed has its old text again, or the error starts with
+/// "Repair required".
 fn update_wikilinks_after_rename(
     vault_path: &str,
     old_path: &str,
@@ -1628,7 +1677,6 @@ fn update_wikilinks_after_rename_with_fault(
     fail_on_write: Option<usize>,
 ) -> Result<WikilinkUpdate, String> {
     let vault = Path::new(vault_path);
-    let hn_dir = helixnotes_dir(vault_path);
 
     // Vault-relative path ref (without .md), normalized to forward slashes so it
     // matches [[folder/note]] wikilinks on Windows (OS paths use backslashes there).
@@ -1649,20 +1697,8 @@ fn update_wikilinks_after_rename_with_fault(
     let old_rel_ref = rel_ref(old_path);
     let new_rel_ref = rel_ref(new_path);
 
-    let mut note_paths = Vec::new();
-    for entry in WalkDir::new(vault)
-        .into_iter()
-        .filter_entry(|entry| !is_hidden(entry.path()) && !entry.path().starts_with(&hn_dir))
-    {
-        let entry = entry.map_err(|error| format!("Could not scan note links: {error}"))?;
-        let path = entry.path();
-        if path.is_file()
-            && path.extension().and_then(|extension| extension.to_str()) == Some("md")
-            && path.to_string_lossy().as_ref() != new_path
-        {
-            note_paths.push(path.to_path_buf());
-        }
-    }
+    let mut note_paths = linking_notes(vault_path)?;
+    note_paths.retain(|path| path.to_string_lossy() != new_path);
 
     // Check if another note with the same old_title exists in the vault.
     // If so, title-based replacements (rules 1-3) are ambiguous and must be skipped,
@@ -1676,11 +1712,19 @@ fn update_wikilinks_after_rename_with_fault(
             .unwrap_or(false)
     });
 
-    let mut rewritten_paths = Vec::new();
-    let mut before_images = Vec::new();
+    let mut update = WikilinkUpdate { notes: Vec::new() };
+    let undo = |update: WikilinkUpdate, error: String| match update.rollback() {
+        Ok(()) => error,
+        Err(rollback_error) => format!("Repair required: {error}. {rollback_error}"),
+    };
     for path in note_paths {
-        let content = fs::read_to_string(&path)
-            .map_err(|error| format!("Could not read links in {}: {error}", path.display()))?;
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) => {
+                let error = format!("Could not read links in {}: {error}", path.display());
+                return Err(undo(update, error));
+            }
+        };
 
         let mut result = content.clone();
 
@@ -1725,55 +1769,33 @@ fn update_wikilinks_after_rename_with_fault(
         }
 
         if result != content {
-            before_images.push((path.clone(), content));
-            let write_result = if fail_on_write == Some(rewritten_paths.len()) {
-                Err(std::io::Error::other("injected backlink write failure"))
+            let written = if fail_on_write == Some(update.notes.len()) {
+                Err("injected backlink write failure".to_string())
             } else {
-                fs::write(&path, &result)
+                replace_linked_note(&path, &result)
             };
-            if let Err(error) = write_result {
-                let rollback = WikilinkUpdate {
-                    rewritten_paths,
-                    before_images,
-                }
-                .rollback();
-                return match rollback {
-                    Ok(()) => Err(format!(
-                        "Could not update links in {}: {error}",
-                        path.display()
-                    )),
-                    Err(rollback_error) => Err(format!(
-                        "Could not update links in {} ({error}); {rollback_error}",
-                        path.display()
-                    )),
-                };
+            // Listed even when it failed: the last step of a replacement can fail with the new
+            // text in place.
+            update.notes.push(RewrittenNote {
+                path: path.clone(),
+                before: content,
+                after: result,
+            });
+            if let Err(error) = written {
+                let error = format!("Could not update links in {}: {error}", path.display());
+                return Err(undo(update, error));
             }
-            rewritten_paths.push(path.to_string_lossy().to_string());
         }
     }
-    Ok(WikilinkUpdate {
-        rewritten_paths,
-        before_images,
-    })
+    Ok(update)
 }
 
 fn preflight_wikilink_reads(vault_path: &str, source_path: &Path) -> Result<(), String> {
-    let vault = Path::new(vault_path);
-    let helixnotes = helixnotes_dir(vault_path);
-    for entry in WalkDir::new(vault)
-        .into_iter()
-        .filter_entry(|entry| !is_hidden(entry.path()) && !entry.path().starts_with(&helixnotes))
-    {
-        let entry = entry.map_err(|error| format!("Could not scan note links: {error}"))?;
-        let path = entry.path();
-        if path == source_path
-            || !path.is_file()
-            || path.extension().and_then(|extension| extension.to_str()) != Some("md")
-        {
-            continue;
+    for path in linking_notes(vault_path)? {
+        if path != source_path {
+            fs::read_to_string(&path)
+                .map_err(|error| format!("Could not read links in {}: {error}", path.display()))?;
         }
-        fs::read_to_string(path)
-            .map_err(|error| format!("Could not read links in {}: {error}", path.display()))?;
     }
     Ok(())
 }
@@ -2020,7 +2042,7 @@ fn move_note_with_outcome_inner(
     );
     Ok(NoteMoveOutcome {
         path: new_path,
-        rewritten_paths: link_update.rewritten_paths,
+        rewritten_paths: link_update.rewritten_paths(),
         note: authoritative_note,
     })
 }
@@ -3783,6 +3805,72 @@ mod tests {
         let path = vault.join("Areas").join("n".repeat(255));
         super::write_new_file_durable(&path, b"text").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"text");
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_note_that_is_a_symlink_stays_one() {
+        let vault = scaffolded_vault("rename-backlink-symlink");
+        let vault_str = vault.to_string_lossy().to_string();
+        let target = create_note(&vault_str, Some("Projects"), "Target").unwrap();
+        let real = vault.join(".helixnotes/elsewhere.md");
+        fs::write(&real, "See [[Target]].").unwrap();
+        let link = vault.join("Areas/Link.md");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        super::rename_note(&target.path, "Renamed", &vault_str).unwrap();
+
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "See [[Renamed]].");
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn a_read_only_linked_note_undoes_the_rename() {
+        let vault = scaffolded_vault("rename-backlink-read-only");
+        let vault_str = vault.to_string_lossy().to_string();
+        let target = create_note(&vault_str, Some("Projects"), "Target").unwrap();
+        let before = fs::read(&target.path).unwrap();
+        let locked = vault.join("Areas/Locked.md");
+        fs::write(&locked, "See [[Target]].").unwrap();
+        let writable = fs::metadata(&locked).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&locked, read_only).unwrap();
+
+        let error = super::rename_note(&target.path, "Renamed", &vault_str).unwrap_err();
+
+        assert!(error.contains("read-only"), "{error}");
+        assert_eq!(fs::read_to_string(&locked).unwrap(), "See [[Target]].");
+        assert_eq!(fs::read(&target.path).unwrap(), before);
+        assert!(!vault.join("Projects/Renamed.md").exists());
+        fs::set_permissions(&locked, writable).unwrap();
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn a_rollback_keeps_a_linked_note_that_another_writer_changed() {
+        let vault = scaffolded_vault("rollback-other-writer");
+        let note = |name: &str, now: &str| {
+            let path = vault.join("Areas").join(name);
+            fs::write(&path, now).unwrap();
+            super::RewrittenNote {
+                path,
+                before: "old".to_string(),
+                after: "new".to_string(),
+            }
+        };
+        let update = super::WikilinkUpdate {
+            notes: vec![note("Ours.md", "new"), note("Theirs.md", "newer")],
+        };
+
+        let error = update.rollback().unwrap_err();
+
+        assert!(error.contains("Theirs.md") && !error.contains("Ours.md"));
+        let text = |name: &str| fs::read_to_string(vault.join("Areas").join(name)).unwrap();
+        assert_eq!(text("Ours.md"), "old");
+        assert_eq!(text("Theirs.md"), "newer");
         fs::remove_dir_all(vault).unwrap();
     }
 

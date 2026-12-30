@@ -25,6 +25,50 @@ const ONE_DELETE: &str =
      name, and a failed delete of that is not worth failing a finished operation";
 
 #[test]
+fn rename_note() {
+    sweep(
+        "rename_note",
+        |_| {},
+        |vault| {
+            commands::rename_note(vault.state(), vault.at("Projects/Plan.md"), "Scheme".into())
+                .map(|_| ())
+        },
+        &[TWICE, HALF_DONE, LITTER],
+    );
+}
+
+/// A new title that gives the same file name rewrites the note where it is.
+#[test]
+fn rename_note_in_place() {
+    sweep(
+        "rename_note_in_place",
+        |_| {},
+        |vault| {
+            commands::rename_note(vault.state(), vault.at("Projects/Plan.md"), "Plan ".into())
+                .map(|_| ())
+        },
+        &[HALF_DONE, LITTER],
+    );
+}
+
+#[test]
+fn move_note() {
+    sweep(
+        "move_note",
+        |_| {},
+        |vault| {
+            commands::move_note(
+                vault.state(),
+                vault.at("Projects/Plan.md"),
+                vault.at("Resources"),
+            )
+            .map(|_| ())
+        },
+        &[TWICE, HALF_DONE, LITTER],
+    );
+}
+
+#[test]
 fn rename_notebook() {
     sweep(
         "rename_notebook",
@@ -39,6 +83,35 @@ fn rename_notebook() {
             .map(|_| ())
         },
         &[],
+    );
+}
+
+#[test]
+fn move_notebook() {
+    sweep(
+        "move_notebook",
+        |_| {},
+        |vault| {
+            commands::move_notebook(
+                vault.state(),
+                vault.at("Projects/Kit"),
+                vault.at("Areas"),
+                Some(vault.at("Projects/Kit/Inner.md")),
+            )
+            .map(|_| ())
+        },
+        &[
+            HALF_DONE,
+            LITTER,
+            Known {
+                fault: "kill: after the next start Projects/Kit/.helixnotes-directory-move-<id> is left behind",
+                why: "no issue yet: the marker is written before the record that names it",
+            },
+            Known {
+                fault: "kill: after the next start Areas/Kit/.helixnotes-directory-move-<id> is left behind",
+                why: "no issue yet: the marker outlives the record that names it by one step",
+            },
+        ],
     );
 }
 
