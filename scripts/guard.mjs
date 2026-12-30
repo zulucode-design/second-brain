@@ -102,7 +102,7 @@ async function run() {
   }
   if (forms.length) console.log(`\nThe list of known mistakes:\n${forms.map((problem) => `  ${problem}`).join('\n')}`);
   console.log(failed
-    ? '\nguard: failed. Where a hit is right as it stands, say so on the line above it: `// guard-allow <rule>: <reason>`. Reviewers see every one.'
+    ? '\nguard: failed. Where a hit is right as it stands, say so on the line above it: `// guard-allow <rule>: <reason>`. Reviewers see every one. A Rust file that only tests use must begin with `#![cfg(test)]`.'
     : `guard: nothing new against ${base.slice(0, 9)} (${rules.length} rules, ${files.size} files)`);
   return failed ? 1 : 0;
 }

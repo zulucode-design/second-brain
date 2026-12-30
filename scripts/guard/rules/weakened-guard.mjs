@@ -1,4 +1,4 @@
-import { bannedPaths, isTestFile, lineAt, rustFiles, squeeze } from '../source.mjs';
+import { bannedPaths, lineAt, rustFiles, squeeze } from '../source.mjs';
 import { STATE, stateLocks } from '../locks.mjs';
 import { ORDER } from './lock-order.mjs';
 
@@ -22,9 +22,6 @@ export default {
     }));
     for (const [path, text] of files) {
       if (/(?:^|\/)Cargo\.toml$/.test(path)) for (const [shown] of text.matchAll(SWITCHED_OFF)) hits.push({ path, line: lineAt(text, text.indexOf(shown)), key: shown.trim(), text: shown.trim() });
-      // Its name takes a file out of every other rule, so it must really be left out of the app.
-      const module = /^src-tauri\/src\/.*\.rs$/.test(path) && isTestFile(path) && path.match(/([^/]+)\.rs$/)[1];
-      if (module && !rustFiles(files).some(({ tests }) => new RegExp(`\\bmod\\s+${module}\\s*;`).test(tests))) hits.push({ path, line: 1, key: 'not a test', text: `is named like a test, and no #[cfg(test)] mod ${module}; keeps it out of the app` });
     }
     if (!base) return hits;
     const gone = (name) => hits.push({ path: 'scripts/guard.mjs', line: 1, key: name, name, text: `gone or changed: ${name}` });

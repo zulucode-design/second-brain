@@ -196,6 +196,13 @@ test('a rule that lost what it reads says so', () => {
   assert.equal(found('raw-write', { 'crates/a/src/lib.rs': write }, {}).length, 1);
   assert.equal(found('raw-write', { 'src-tauri/build.rs': write }, {}).length, 0);
   assert.equal(found('editor-update-flag', { 'src/a.js': 'e.setContent(html);' }, {}).length, 1);
+  // Neither its name nor a module elsewhere makes a file a test. It says so itself, as the compiler reads it.
+  const tests = { [A]: '#[cfg(test)]\nmod tests;' };
+  for (const path of ['src-tauri/src/b/tests.rs', 'src-tauri/src/test.rs', 'crates/a/src/tests.rs', 'crates/a/tests/all.rs']) {
+    assert.equal(found('raw-write', { ...tests, [path]: write }, {}).length, 1, path);
+    assert.equal(found('raw-write', { ...tests, [path]: `//! Notes.\n#![allow(dead_code)]\n#![cfg(test)]\n${write}` }, {}).length, 0, path);
+  }
+  for (const start of ['// #![cfg(test)]', '#![cfg(any(test, unix))]', '#[cfg(test)]\nuse a::b;', 'fn a() {}\n#![cfg(test)]']) assert.equal(found('raw-write', { [B]: `${start}\n${write}` }, {}).length, 1, start);
 });
 
 const FORMS = 'docs/agents/defects/forms.json';
@@ -205,7 +212,7 @@ const listed = (forms, files = {}) => tree({
   'docs/agents/defect-checklist.md': 'Read this first.',
   'tests/a.test.mjs': "test('it holds', () => {});\ntest(`${system}: it ends`, () => {});",
   '.github/workflows/verify.yml': 'jobs:\n  guards:\n    runs-on: x\n',
-  [A]: '#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_is_kept() {}\n    fn helper() {}\n    #[test]\n    #[ignore]\n    fn skipped() {}\n}\n',
+  [A]: '#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_is_kept() {}\n}\n',
   ...files,
 });
 const block = (state, by, left = 'x') => ({ block: { state, by, left } });

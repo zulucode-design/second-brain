@@ -237,7 +237,8 @@ function testRanges(code) {
   return ranges;
 }
 
-export const isTestFile = (path) => /(?:^|[/_])tests?\.rs$|(?:^|\/)tests\//.test(path);
+// Only the file itself proves that no user gets it, not its name or a `mod` line in some other file.
+const TEST_FILE = /^\s*(?:#!\[[^\]]*\]\s*)*?#!\[cfg\(test\)\]/;
 export const isScript = (path) => /\.(?:[cm]?[jt]s|svelte)$/.test(path);
 const parsed = new Map();
 
@@ -246,7 +247,7 @@ export function rust(path, text) {
   if (parsed.get(text)?.path !== path) {
     const all = maskRust(path, text);
     let [code, tests, from] = ['', '', 0];
-    for (const [start, end] of isTestFile(path) ? [[0, all.length]] : testRanges(all)) {
+    for (const [start, end] of TEST_FILE.test(all) ? [[0, all.length]] : testRanges(all)) {
       code += all.slice(from, start) + blank(all.slice(start, end));
       tests += blank(all.slice(from, start)) + all.slice(start, end);
       from = end;
