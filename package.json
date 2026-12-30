@@ -22,7 +22,7 @@
     "test:rust": "node scripts/test-rust.mjs",
     "lint:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml --check && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
     "guard": "node scripts/guard.mjs",
-    "verify": "pnpm check && pnpm test && pnpm test:rust && pnpm lint:rust && pnpm build",
+    "verify": "node scripts/verify.mjs",
     "sidecar:prepare": "node scripts/prepare-syncthing.mjs",
     "alpha:harness": "node scripts/alpha-harness.mjs sync",
     "tauri": "tauri",
