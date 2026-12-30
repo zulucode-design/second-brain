@@ -103,6 +103,16 @@ export function maskScript(path, text) {
   return out;
 }
 
+const masks = new Map();
+
+/** The file with everything that is not code blanked. */
+export function mask(path, text) {
+  if (path.endsWith('.rs')) return rust(path, text).all;
+  const key = `${path.endsWith('.svelte')}${text}`;
+  if (!masks.has(key)) masks.set(key, maskScript(path, text));
+  return masks.get(key);
+}
+
 /** What clippy.toml bans. A path in a comment is not banned. */
 export const bannedPaths = (files) => [...files].filter(([path]) => /(?:^|\/)\.?clippy\.toml$/.test(path))
   .flatMap(([, text]) => [...text.replace(/("[^"\n]*")|#[^\n]*/g, '$1').matchAll(/"((?:\w+::)+\w+)"/g)].map((match) => match[1]));
@@ -151,7 +161,7 @@ export function rust(path, text) {
       tests += blank(all.slice(from, start)) + all.slice(start, end);
       from = end;
     }
-    parsed.set(text, { path, text, code: code + all.slice(from), tests: tests + blank(all.slice(from)) });
+    parsed.set(text, { path, text, all, code: code + all.slice(from), tests: tests + blank(all.slice(from)) });
   }
   return parsed.get(text);
 }
@@ -163,15 +173,14 @@ export function rustFiles(files) {
 export const lineAt = (text, offset) => text.slice(0, offset).split('\n').length;
 export const squeeze = (text) => text.replace(/\s+/g, ' ').trim();
 
-/** The statements of masked code that match, each once, keyed by their text without its layout. `core` is the part that matched. */
+/** The statements of masked code that match, each once, keyed by their text without its layout. */
 export function statementHits(path, text, code, pattern) {
   const hits = [];
   for (const match of code.matchAll(/[^;{}]+[;{}]?/g)) {
-    const found = match[0].match(pattern);
-    if (!found) continue;
+    if (!pattern.test(match[0])) continue;
     const start = match.index + match[0].search(/\S/);
     const shown = squeeze(text.slice(start, match.index + match[0].length));
-    hits.push({ path, line: lineAt(text, start), key: shown, text: shown, core: squeeze(found[0]) });
+    hits.push({ path, line: lineAt(text, start), at: start, key: shown, text: shown, core: '' });
   }
   return hits;
 }
@@ -183,7 +192,7 @@ export const rustStatements = (pattern, skip = () => false) => (files) =>
 /** A rule's scan over the app's and the scripts' JavaScript, TypeScript and Svelte. */
 export const scriptStatements = (pattern, roots) => (files) =>
   [...files].filter(([path]) => /\.(?:[cm]?[jt]s|svelte)$/.test(path) && roots.some((root) => path.startsWith(root)))
-    .flatMap(([path, text]) => statementHits(path, text, maskScript(path, text), pattern));
+    .flatMap(([path, text]) => statementHits(path, text, mask(path, text), pattern));
 
 /** Splits at the commas that are not inside brackets. */
 export function splitArguments(text) {
@@ -198,6 +207,10 @@ export function splitArguments(text) {
   return parts;
 }
 
+/** The type an `impl` or a `trait` is for, from the text before its brace. */
+export const implType = (head) => head.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:impl|trait)\b([^]*)$/)?.[1]
+  .replace(/^\s*<[^{]*?>\s+/, '').replace(/^.*\bfor\s+/s, '').match(/[\w:]+/)?.[0].split('::').at(-1);
+
 const functionsOf = new WeakMap();
 
 /** Every shipped function: its name, `impl` type, parameters, return type and body offsets. */
@@ -207,8 +220,8 @@ export function rustFunctions(files) {
   functionsOf.set(files, functions);
   for (const file of rustFiles(files)) {
     const { code } = file;
-    const impls = [...code.matchAll(/^[ \t]*(?:unsafe )?(?:impl|trait)\b([^{;]*)\{/gm)].map((match) => ({
-      type: match[1].replace(/^\s*<[^{]*?>\s+/, '').replace(/^.*\bfor\s+/s, '').match(/[\w:]+/)?.[0].split('::').at(-1),
+    const impls = [...code.matchAll(/^[ \t]*(?:pub(?:\([^)]*\))? )?(?:unsafe )?(?:impl|trait)\b[^{;]*\{/gm)].map((match) => ({
+      type: implType(match[0].slice(0, -1)),
       start: match.index,
       end: closing(code, match.index + match[0].length - 1),
     }));
@@ -235,6 +248,19 @@ export function rustFunctions(files) {
   return functions;
 }
 
+const importsOf = new WeakMap();
+
+/** What the file's `use` lines bring in: the local name, the name where it comes from, and the modules on the way. */
+function imports(file) {
+  if (!importsOf.has(file)) {
+    importsOf.set(file, [...file.code.matchAll(/^[ \t]*(?:pub(?:\([^)]*\))? )?use\s([^;]*);/gm)].flatMap(([, use]) => {
+      const modules = [...use.matchAll(/\b\w+(?=\s*::)/g)].map(([module]) => module);
+      return [...use.matchAll(/\b(\w+)\b(?!\s*::)(?:\s+as\s+(\w+))?/g)].map(([, name, local]) => ({ local: local ?? name, name, modules }));
+    }));
+  }
+  return importsOf.get(file);
+}
+
 const callsOf = new WeakMap();
 const CALL = /(\.\s*)?(?:\b(\w+)\s*(?:::\s*<[^()]*?>\s*)?::\s*)?\b([a-z_]\w*)\s*(?:::\s*<[^()]*?>\s*)?\(/g;
 const NOT_CALLS = new Set(['if', 'while', 'match', 'for', 'return', 'in', 'fn', 'move', 'loop', 'let', 'else', 'mut', 'ref', 'as']);
@@ -243,18 +269,25 @@ const NOT_CALLS = new Set(['if', 'while', 'match', 'for', 'return', 'in', 'fn', 
 export function callFinder(functions) {
   const named = Map.groupBy(functions, ({ name }) => name);
   const inModule = (path, module) => path.endsWith(`/${module}.rs`) || path.endsWith(`/${module}/mod.rs`);
-  const targets = (caller, method, qualifier, name) => {
+  const targets = (caller, method, qualifier, called) => {
+    const uses = method || qualifier ? [] : imports(caller.file).filter(({ local }) => local === called);
+    const name = uses[0]?.name ?? called;
     const all = named.get(name) ?? [];
+    // Two files may each have a type of this name. The caller's own file comes first.
+    const near = (some) => {
+      const here = some.filter(({ file }) => file === caller.file);
+      return here.length ? here : some;
+    };
     if (method) {
       const own = /\bself\s*$/.test(method) ? all.filter(({ type }) => type && type === caller.type) : [];
-      return own.length ? own : all.filter((target) => target.method);
+      return own.length ? near(own) : all.filter((target) => target.method);
     }
-    if (qualifier === 'Self') return all.filter(({ type }) => type === caller.type);
-    if (qualifier && /^[A-Z]/.test(qualifier)) return all.filter(({ type }) => type === qualifier);
+    if (qualifier === 'Self') return near(all.filter(({ type }) => type === caller.type));
+    if (qualifier && /^[A-Z]/.test(qualifier)) return near(all.filter(({ type }) => type === qualifier));
     const free = all.filter(({ type }) => !type);
     if (qualifier && !['super', 'crate', 'self'].includes(qualifier)) return free.filter(({ file }) => inModule(file.path, qualifier));
-    const here = free.filter(({ file }) => file === caller.file);
-    return here.length ? here : free;
+    const imported = free.filter(({ file }) => uses.some(({ modules }) => modules.some((module) => inModule(file.path, module))));
+    return imported.length ? imported : near(free);
   };
   return (caller) => {
     if (callsOf.has(caller)) return callsOf.get(caller);

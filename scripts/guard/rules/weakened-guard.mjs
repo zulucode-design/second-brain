@@ -12,7 +12,9 @@ export default {
   scan(files, base) {
     const hits = rustFiles(files).flatMap(({ path, text, code }) => [...code.matchAll(BANNED)].map((match) => {
       const shown = squeeze(text.slice(match.index, match.index + match[0].length));
-      return { path, line: lineAt(text, match.index), key: shown, text: shown };
+      // It belongs to the function it stands before.
+      const next = match.index + match[0].length + code.slice(match.index + match[0].length).search(/[;{]|$/);
+      return { path, line: lineAt(text, match.index), at: match[0][1] === '[' && code[next] === '{' ? next + 1 : match.index, key: shown, text: shown };
     }));
     if (!base) return hits;
     const gone = (name) => hits.push({ path: 'scripts/guard.mjs', line: 1, key: name, name, text: `gone or changed: ${name}` });

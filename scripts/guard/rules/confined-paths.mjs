@@ -14,12 +14,13 @@ export default {
     const confined = new Set(functions.filter((fn) => calls.get(fn).some(({ name }) => CONFINES.test(name))));
     for (let size = -1; size !== confined.size; ) {
       size = confined.size;
-      for (const fn of functions) if (calls.get(fn).some(({ targets }) => targets.some((target) => confined.has(target)))) confined.add(fn);
+      // Where a call could run one of several functions, all of them must confine.
+      for (const fn of functions) if (calls.get(fn).some(({ targets }) => targets.length && targets.every((target) => confined.has(target)))) confined.add(fn);
     }
     return functions.flatMap((fn) => {
       const named = fn.parameters.map((parameter) => parameter.match(PATH_PARAMETER)?.[1]).filter(Boolean);
       if (!/#\[tauri::command\b/.test(fn.attributes) || !named.length || confined.has(fn)) return [];
-      return [{ path: fn.file.path, line: lineAt(fn.file.text, fn.start), key: fn.name, text: `the command ${fn.name} takes ${named.join(', ')} and never confines it` }];
+      return [{ path: fn.file.path, line: lineAt(fn.file.text, fn.start), at: fn.body + 1, key: 'unconfined', core: '', text: `the command ${fn.name} takes ${named.join(', ')} and never confines it` }];
     });
   },
 };

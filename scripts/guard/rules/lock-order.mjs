@@ -22,14 +22,15 @@ export default {
     const { pairs, unresolved } = lockPairs(files, locks);
     const seen = new Set();
     for (const { held, taken, name, file, at, via } of pairs) {
-      const key = `${name}: ${held} > ${taken}`;
-      if (order.indexOf(held) < order.indexOf(taken) || !order.includes(held) || !order.includes(taken) || seen.has(key)) continue;
-      seen.add(key);
+      const key = `${held} > ${taken}`;
+      const spot = `${file.path} ${at} ${key}`;
+      if (order.indexOf(held) < order.indexOf(taken) || !order.includes(held) || !order.includes(taken) || seen.has(spot)) continue;
+      seen.add(spot);
       const how = via ? ` through ${via}()` : '';
-      hits.push({ path: file.path, line: lineAt(file.text, at), key, text: held === taken ? `${name} takes ${taken} again${how} while it holds it` : `${name} takes ${taken}${how} while it holds ${held}` });
+      hits.push({ path: file.path, line: lineAt(file.text, at), at, key, text: held === taken ? `${name} takes ${taken} again${how} while it holds it` : `${name} takes ${taken}${how} while it holds ${held}` });
     }
     for (const { lock, name, file, at } of unresolved) {
-      hits.push({ path: file.path, line: lineAt(file.text, at), key: `${name}: unresolved ${lock}`, text: `${name} hands on &${lock} in a way this scan cannot follow` });
+      hits.push({ path: file.path, line: lineAt(file.text, at), at, key: `unresolved ${lock}`, text: `${name} hands on &${lock} in a way this scan cannot follow` });
     }
     return hits;
   },

@@ -27,17 +27,94 @@ test('a copied hit is new', () => {
   assert.equal(found('raw-write', { [A]: write + write }, { [A]: write }).length, 1);
 });
 
-test('an old hit whose details were edited in place passes, and a second one beside it does not', () => {
-  const edited = write.replace('"x"', 'contents');
-  assert.deepEqual(found('raw-write', { [A]: edited }, { [A]: write }), []);
-  assert.equal(found('raw-write', { [A]: write + edited }, { [A]: write }).length, 1);
+// One statement per rule that reads statements, with its detail left open.
+const STATEMENTS = {
+  'raw-write': [A, 'fn', (x) => `fs::write(${x}, "x")?;`],
+  'dropped-error': [A, 'fn', (x) => `let _ = save_config(${x});`],
+  'http-client': [A, 'fn', (x) => `let client = Client::builder().timeout(${x}).build()?;`],
+  'walk-errors-dropped': [A, 'fn', (x) => `let all = read_dir(${x})?.flatten();`],
+  'read-becomes-default': [A, 'fn', (x) => `let text = read_to_string(${x}).unwrap_or_default();`],
+  'assign-awaited': ['scripts/a.mjs', 'function', (x) => `failure ??= await stop(${x});`],
+  'editor-update-flag': ['src/a.ts', 'function', (x) => `editor.commands.setContent(${x});`],
+  'fixed-sleep': ['tests/a.test.mjs', 'function', (x) => `await sleep(500 + ${x.length});`],
+};
+for (const [rule, [path, fn, statement]] of Object.entries(STATEMENTS)) {
+  const other = path.replace(/a\./, 'b.');
+  const body = (name, ...lines) => `${fn} ${name}() {\n  start();\n  ${lines.join('\n  ')}\n  finish();\n}\n`;
+  const count = (now, before) => found(rule, now, before).length;
+
+  test(`${rule}: an old hit excuses itself, moved or edited, and nothing else`, () => {
+    const old = { [path]: body('scratch', statement('scratch')) };
+    assert.equal(count(old, {}), 1);
+    assert.equal(count({ [other]: `\n\n${old[path]}` }, old), 0, 'the function moved');
+    assert.equal(count({ [path]: body('temporary', 'more();', statement('scratch')) }, old), 0, 'the function got another name');
+    assert.equal(count({ [path]: body('scratch', 'more();', statement('folder')) }, old), 0, 'edited where it stood');
+    assert.equal(count({ [path]: body('scratch', statement('scratch'), statement('note')) }, old), 1, 'a second one beside it');
+    assert.equal(count({ [path]: body('save_note', 'more();', statement('note')) }, old), 1, 'another function took its place');
+    assert.equal(count({ [path]: body('scratch'), [other]: body('save_note', statement('scratch')) }, old), 1, 'the same words in a function of another file');
+    assert.equal(count({ [path]: body('save_note', 'read();', 'check();', 'sign();', statement('scratch')) }, old), 1, 'the same words in a function that does something else');
+    const long = (...lines) => ({ [path]: body('scratch', ...lines) });
+    assert.equal(count(long('one();', 'two();', statement('note')), long(statement('scratch'), 'one();', 'two();')), 1, 'another statement of the same function');
+  });
+}
+
+test('a hit outside any function is known by what it declares', () => {
+  const top = (name, more = '') => ({ [A]: `use a;\nstatic ${name}: Lazy<Client> = Lazy::new(|| Client::new(${more}));\n` });
+  assert.deepEqual(found('http-client', top('LOCAL', 'x'), top('LOCAL')), []);
+  assert.deepEqual(found('http-client', { [B]: top('LOCAL')[A] }, top('LOCAL')), []);
+  assert.equal(found('http-client', top('REMOTE'), top('LOCAL')).length, 1);
+  const script = (...lines) => ({ 'scripts/a.mjs': lines.join('\n') });
+  assert.deepEqual(found('assign-awaited', script('one();', 'failure ??= await stop(b);'), script('one();', 'failure ??= await stop(a);')), []);
+  assert.equal(found('assign-awaited', script('one();', 'failure ??= await stop(b);'), script('failure ??= await stop(a);', 'one();')).length, 1);
 });
 
+test('a lint switched off for one function is not switched off for another', () => {
+  const off = (name) => `#[allow(clippy::disallowed_methods)]\nfn ${name}() {\n    a();\n}\n`;
+  assert.deepEqual(found('weakened-guard', { [B]: off('scratch') }, { [A]: off('scratch') }), []);
+  assert.equal(found('weakened-guard', { [A]: off('save_note').replace('a()', 'b()') }, { [A]: off('scratch') }).length, 1);
+});
+
+const STATE = { 'src-tauri/src/state.rs': 'pub struct AppState {\n    pub config: Mutex<C>,\n    pub semantic_index: Mutex<S>,\n}\n' };
+const inverted = (name, extra = '') => `fn ${name}(state: &AppState) {\n${extra}    let slot = state.semantic_index.lock();\n    let config = state.config.lock();\n}\n`;
+
 test('a lock pair is known by its function, so other edits and moves leave it old', () => {
-  const state = { 'src-tauri/src/state.rs': 'pub struct AppState {\n    pub config: Mutex<C>,\n    pub semantic_index: Mutex<S>,\n}\n' };
-  const body = (name, extra = '') => `fn ${name}(state: &AppState) {\n${extra}    let slot = state.semantic_index.lock();\n    let config = state.config.lock();\n}\n`;
-  assert.deepEqual(found('lock-order', { ...state, [B]: body('open', '    log();\n') }, { ...state, [A]: body('open') }), []);
-  assert.deepEqual(found('lock-order', { ...state, [A]: body('open') + body('rename') }, { ...state, [A]: body('open') }), [`${A}:7`]);
+  const locks = (now, before) => found('lock-order', { ...STATE, ...now }, { ...STATE, ...before });
+  assert.deepEqual(locks({ [B]: inverted('open', '    log();\n') }, { [A]: inverted('open') }), []);
+  assert.deepEqual(locks({ [A]: inverted('open') + inverted('rename') }, { [A]: inverted('open') }), [`${A}:7`]);
+  // Functions that share a name are told apart by their file and their type.
+  assert.deepEqual(locks({ [A]: inverted('open'), [B]: inverted('open') }, { [A]: inverted('open') }), [`${B}:3`]);
+  const typed = (type) => `impl ${type} {\n${inverted('open')}}\n`;
+  assert.deepEqual(locks({ [A]: typed('Vault') + typed('Index') }, { [A]: typed('Vault') }), [`${A}:10`]);
+  assert.equal(locks({ [A]: typed('Vault').replace(/ {4}let slot.*\n/, '') + typed('Index') }, { [A]: typed('Vault') }).length, 1, 'the old one was repaired');
+  assert.equal(locks({ [A]: 'fn open() {}\n', [B]: inverted('open') }, { [A]: inverted('open') }).length, 1, 'the old one was repaired, not moved');
+  assert.deepEqual(locks({ [A]: typed('Index') }, { [A]: typed('Vault') }), [], 'the type got another name');
+  assert.deepEqual(locks({ [A]: inverted('open').replace('}\n', '    drop(config);\n    let again = state.config.lock();\n}\n') }, { [A]: inverted('open') }), [`${A}:5`], 'a second time in one function');
+});
+
+test('a command is known by its file too', () => {
+  const command = (name) => `#[tauri::command]\nfn ${name}(path: String) {\n    open(path)\n}\n`;
+  assert.deepEqual(found('confined-paths', { [B]: command('read') }, { [A]: command('read') }), []);
+  assert.equal(found('confined-paths', { [A]: command('read'), [B]: command('read') }, { [A]: command('read') }).length, 1);
+});
+
+test('a call runs the function its file means, not one that shares the name', () => {
+  const lock = '    let config = state.config.lock();\n';
+  const callee = (body) => `pub fn load(state: &AppState) {\n${body}}\n`;
+  const caller = (line, use = '') => `${use}fn open(state: &AppState) {\n    let slot = state.semantic_index.lock();\n    ${line}\n}\n`;
+  const hits = (text, one = lock, two = '') => found('lock-order', { ...STATE, 'src-tauri/src/one.rs': callee(one), 'src-tauri/src/two.rs': callee(two), [A]: text }, STATE).length;
+  assert.equal(hits(caller('load(state);', 'use crate::one::load;\n')), 1);
+  assert.equal(hits(caller('load(state);', 'use crate::two::load;\n')), 0);
+  assert.equal(hits(caller('load(state);', 'use crate::{one::{keep, load}, two};\n')), 1);
+  assert.equal(hits(caller('read(state);', 'use crate::one::load as read;\n')), 1);
+  assert.equal(hits(caller('one::load(state);')), 1);
+  assert.equal(hits(caller('two::load(state);')), 0);
+  // Two types that share a name in two files, and a call that could run either function.
+  const typed = (body) => `impl Index {\n    fn load(&self, state: &AppState) {\n${body}}\n    fn open(&self, state: &AppState) {\n        let slot = state.semantic_index.lock();\n        self.load(state);\n    }\n}\n`;
+  assert.deepEqual(found('lock-order', { ...STATE, [A]: typed(lock), [B]: typed('') }, STATE), [`${A}:7`]);
+  const command = '#[tauri::command]\nfn read(note: &Note, path: String) {\n    note.check(path)\n}\n';
+  const checks = (body) => `impl X {\n    fn check(&self, path: String) {\n        ${body}\n    }\n}\n`;
+  assert.equal(found('confined-paths', { [A]: command, [B]: checks('ensure_note_path(path)') }, {}).length, 0);
+  assert.equal(found('confined-paths', { [A]: command, [B]: checks('ensure_note_path(path)'), 'src-tauri/src/c.rs': checks('open(path)').replace('X', 'Y') }, {}).length, 1);
 });
 
 test('guard-allow on the line above excuses a hit, for its own rule and with a reason', () => {
@@ -47,8 +124,15 @@ test('guard-allow on the line above excuses a hit, for its own rule and with a r
   assert.equal(found('raw-write', allowed('// guard-allow lock-order: wrong rule'), {}).length, 1);
   // Taking the comment away makes the old hit new.
   assert.equal(found('raw-write', { [A]: write }, allowed('// guard-allow raw-write: a reason')).length, 1);
-  const comment = '// guard-allow raw-write: a reason\n';
-  assert.deepEqual(newExceptions(tree({ [A]: comment + comment }), tree({ [B]: comment })), [{ path: A, line: 2, rule: 'raw-write', reason: 'a reason' }]);
+});
+
+test('an exception is new when its file or the line it excuses is', () => {
+  const excuse = (line) => `// guard-allow raw-write: a reason\n${line}\n`;
+  const old = tree({ [A]: excuse('one();') });
+  assert.deepEqual(newExceptions(tree({ [A]: `\n${excuse('  one();')}` }), old), []);
+  assert.deepEqual(newExceptions(tree({ [A]: excuse('two();') }), old), [{ path: A, line: 1, rule: 'raw-write', reason: 'a reason' }]);
+  assert.equal(newExceptions(tree({ [A]: excuse('one();') + excuse('one();') }), old).length, 1);
+  assert.equal(newExceptions(tree({ [B]: excuse('one();') }), old).length, 1);
 });
 
 test('a rule on syntax sees no text, and text hides no code from it', () => {
