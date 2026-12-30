@@ -21,8 +21,9 @@ which work goes to Kiro and which stays with Claude. This skill adds only what i
   commits every brief, starts and resumes every Kiro session, runs the watcher, imports and reads
   Kiro's work, and does only the code work `AGENTS.md` Roles keeps with Claude. Claude never pushes.
 - **Sol** makes every push from this machine, the exchange branch included, keeps the mirror in step,
-  and runs every check, test and review, at `xhigh` reasoning effort. Sol commits the report, opens
-  the pull request, watches CI and merges after Nicolas's go-ahead.
+  and runs every review, at `xhigh` reasoning effort, and every check and test the review script does
+  not run itself. Sol commits the report, opens the pull request, watches CI and merges after
+  Nicolas's go-ahead.
 - **Nicolas** settles scope in the grilling, may send any work to Claude or to agents Claude directs,
   starts a Kiro session by hand only when the CLI cannot (section 3), and gives the go-ahead to
   merge.
@@ -31,9 +32,9 @@ Everyone commits their own work.
 
 ## What counts as evidence
 
-Only Sol's runs, checks and tests count. Kiro may run whatever it needs inside its sandbox while it
-works, and the handoff lists those runs, but they are information only. They never stand as evidence
-for a gate, a report, a review or a pull request.
+Only Sol's runs, checks and tests count, and the `pnpm verify` the review script runs. Kiro may run
+whatever it needs inside its sandbox while it works, and the handoff lists those runs, but they are
+information only. They never stand as evidence for a gate, a report, a review or a pull request.
 
 Kiro never runs, claims or imitates a check that needs the Fedora or Windows machine: installed
 packages, the GUI, hotkeys, Windows builds or tests, performance measurements, or sync between
@@ -96,6 +97,7 @@ The brief holds:
 - the acceptance criteria for this attempt. When the attempt covers part of an issue, it says which
   part and that the issue stays open;
 - the allowed files (paths or globs) and what is out of scope;
+- the output of `pnpm guard --guide <allowed files>`, whole: the past mistakes that fit these files;
 - the invariants from `docs/SPEC.md` and `CONTEXT.md` that the change must keep;
 - the checks Sol will run and on which machine, and the Windows pitfalls in `AGENTS.md` that apply.
 
@@ -131,14 +133,18 @@ Kiro, this section is yours.
 
 - Read `AGENTS.md`, this skill, the brief, and the parts of `docs/SPEC.md` and `CONTEXT.md` the brief
   points to.
+- Before you write code, read `docs/agents/defect-checklist.md` and the guard output in the brief. Write
+  so that each rule that fits already holds.
 - One session may receive several briefs for an issue, one per attempt. Work from the newest brief;
   where it differs from what you remember of an earlier attempt, the brief wins.
 - Work on the exchange branch or on a branch created from it. Your branch must contain the brief
   commit unchanged.
 - Change only the files the brief allows. Never touch `.github/`, `.gitignore`, `AGENTS.md`,
   `CLAUDE.md`, `.claude/`, `.agents/`, `.kiro/`, `docs/reports/`, lockfiles, dependency lists in
-  `package.json` or `Cargo.toml`, or any file under `docs/handoffs/` other than your handoff, unless
-  the brief names it.
+  `package.json` or `Cargo.toml`, `scripts/guard*`, `docs/agents/defects/`, `.githooks/`, or any file
+  under `docs/handoffs/` other than your handoff, unless the brief names it.
+- Run `pnpm guard` before each commit and before the handoff, and fix the code until it passes. If you
+  think a rule is wrong, set `state: question`.
 - Make one commit per logical step, and fix a mistake with a new commit. Never amend, rebase, squash
   or force-push a commit you have pushed, and never merge main or any other branch into yours.
 - Write no closing keyword next to an issue reference, in commit messages or pull request text.
@@ -148,8 +154,9 @@ Kiro, this section is yours.
   it before you edit anything. Then fix every site on the finding's path in the allowed files. Record
   each class, the functions you read to the end and every site under "Defect sweep". Name there, and
   leave as it is, a site outside the allowed files or off that path.
-- Before the handoff commit, answer every item of the same checklist against your diff and fix what
-  turns up.
+- Before the handoff commit, answer every line of the guide and of the guard output against your diff
+  and fix what turns up. Under "Forms considered", list each form id that fits your change and the
+  `path:line` that meets it. Then run as much of `pnpm verify` as your sandbox can.
 - Run what you like in your sandbox and record the commands and results in the handoff. Anything that
   needs the Fedora or Windows machine goes under "What I could not check"; never imitate it.
 - Take the conservative reading of a reversible choice within scope, and record it under
@@ -177,6 +184,7 @@ state: working | question | ready_for_claude
 ## Files changed and why
 ## Out-of-scope changes
 ## Defect sweep
+## Forms considered
 ## Commands run and results (sandbox, information only)
 ## What I could not check
 ## Assumptions
@@ -262,9 +270,9 @@ brief:
    ignore rule; new tests sit where the runners find them; no secrets, hostnames, private paths or
    personal data.
 2. A read of the diff, commit by commit, for scope: it does what the brief asks and nothing else, and
-   the handoff's "Defect sweep" covers every finding. A missing sweep goes back to Kiro as the next
-   attempt. The hunt for defects belongs to Kiro before the handoff and to Sol in review. A defect Claude
-   notices joins the next round's brief.
+   the handoff's "Defect sweep" covers every finding and "Forms considered" is filled in. A missing
+   sweep or list goes back to Kiro as the next attempt. The hunt for defects belongs to Kiro before the
+   handoff and to Sol in review. A defect Claude notices joins the next round's brief.
 3. Reverts and privacy fixes, committed by Claude. Claude reverts an out-of-scope or forbidden change
    in its own commit rather than arguing it.
 
@@ -276,8 +284,8 @@ who revokes or rotates it, and any deletion or history rewrite waits for his app
 `AGENTS.md` **Pull requests** governs this part. The order:
 
 1. Claude's intake commits, local only.
-2. Sol's build gate: `pnpm check`, the Linux compile, and `pnpm test:rust` on Windows early. It runs at
-   the same time as the review in step 3.
+2. The build gate. The review script runs `pnpm verify` before each review and starts none on red. Sol
+   runs `pnpm test:rust` on Windows early, at the same time as the review in step 3.
 3. Sol's review loop on the exact head, at the scope `AGENTS.md` **Pull requests** sets. Claude triages
    each round, with the build gate's failures, and routes its fixes as `AGENTS.md` Roles says: by
    default a fix attempt to Kiro (section 1), frozen, imported and read like a first pass (sections 5
@@ -286,8 +294,9 @@ who revokes or rotates it, and any deletion or history rewrite waits for his app
    next brief asks Kiro to sweep all of it. The loop then goes on without waiting for Nicolas, unless
    the diagnosis needs a decision section 1 reserves for him.
 4. Sol merges `origin/main` once. Conflicts go to Claude.
-5. Sol's full verification on that head, on both machines: `pnpm verify` and the machine and package
-   checks the brief names. Sol matches the tests the change adds against the tests that actually ran.
+5. Sol's full verification on that head: `pnpm verify` on Windows, and the machine and package checks the
+   brief names on both machines. The Linux `pnpm verify` runs in step 7, and the pull request body gives
+   its result. Before step 8, Sol matches the tests the change adds against the tests that actually ran.
    A new Rust test marked `#[ignore]` runs by name through `pnpm test:rust`, which passes its
    arguments on to `cargo test`; otherwise Sol records the acceptance it covers as unverified.
    Failures go to Claude, who routes their fixes as in step 3.
