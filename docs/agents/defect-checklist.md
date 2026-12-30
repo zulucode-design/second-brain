@@ -1,42 +1,48 @@
-# Defect checklist
+# Defect guide
 
-The defect classes that keep reaching review in this repo, most frequent first. The author answers
-every item against the diff before asking for review. The reviewer then hunts them again.
+The kinds of all 1,559 past faults, worst first. Read this before you write code; the reviewer uses it too.
+Follow each changed function to its callers and what it calls. Apply every line:
 
-For each changed function, follow its callers and what it calls, and ask:
+- **race**: What can change between check and act: vault switch, rename, second window, cancel, newer request? Recheck after each wait, drop stale results. Replace the open note through `runActiveDocumentMutation`.
+- **half-applied**: Fail each step by error, kill, full disk. Journal multi-file changes (`vault/relocation.rs`), write with `durable::replace`, run every cleanup step through `everyStep`, continue past a bad item.
+- **error-as-answer**: Keep "could not read" apart from absent, empty and done (`search::is_absent`). After an incomplete walk, delete nothing. Report the first real error.
+- **platform**: Windows differs in separators, case, non-UTF-8 names, links, junctions, open files and process trees. Use `vault/path.rs` and `utils/paths.ts`.
+- **deadlock**: Release one `AppState` lock before taking the next. Hold none across slow work. Give external calls a timeout.
+- **library-assumption**: Check a call in the installed version's source. Open data an older version wrote. Build HTTP clients in `tls.rs`.
+- **input-validation**: Read front matter with `parse_frontmatter`; never default an unread field. Name files with `sanitize_filename`.
+- **security**: Check every path from the UI, a server or a journal with `ensure_scoped_path`. Fetch note URLs through `safe_fetch`. Log no note text or secret.
+- **bypassed-guard**: Guard the action, so shortcut, palette, timer, import, bulk operation, startup and the other platform meet it. Delete only what this run made.
+- **contract**: Markdown must survive two save-load cycles, and the last release's settings must load. Decide who owns a value: vault, machine or provider.
+- **lifecycle**: Give each process, listener and timer an owner that ends it. Any window may be gone. Keep one `Editor` across layouts.
+- **spec-miss**: Follow the feature to a control users reach at every size. Enforce a rule where all callers pass. Give each refusal a way out.
+- **two-decoders**: Decode, compare and locate in one place: `is_ignored_by_index` for notes, `canonicalize` for paths, `ConfiguredAiProvider` for providers. Never reopen a file from lossy text.
+- **growth**: Does work now grow with vault size? Scan nothing per item, keystroke or own write (`OwnWrites`). Pause retries.
+- **ui-state**: Refresh every view of a change, the open note too. Reread a note before a row action. Place popups with `clampMenuPosition`.
+- **agent-process**: Stop processes only by a PID you started. Look inside a path before deleting it. Prove the cause before fixing.
+- **build-packaging**: Use `pnpm verify` and `pnpm test:rust`. After a rename, search for the old name; after a dependency change, diff the lockfiles.
+- **test-isolation**: Give the app under test its own profile, keyring names and Ollama port. Restore what else you change, even after a crash.
+- **duplicate-logic**: Search for a helper before writing one. All windows and layouts share one.
+- **weak-test**: Run the production sequence, not a fake without the risky step. Remove the fix: the test must fail. Wait for conditions, not time.
+- **false-claim**: State only what you ran or traced on this commit; else write "unproven". Correct comments you outdated.
+- **ai-output**: Measure score cutoffs with the shipped model.
+- **accessibility**: Use native controls. Name icon buttons.
 
-1. **Races and ordering.** What can change between the check and the act: a vault switch, a rename, a
-   second window, a cancel, a newer request? Can a stale result still be applied? Is a lock held
-   across slow work, or are two locks taken in opposite orders?
-2. **Half-applied state.** Make each step fail in turn, by an error, a kill or a full disk. What is
-   left behind? Do the later, independent cleanup and restore steps still run? Does one bad item stop
-   the batch?
-3. **Errors read as an answer.** Is "could not read" kept apart from "absent", "empty" and "done"? Is
-   the first real error the one reported?
-4. **Bypassed guards.** Which other paths reach the same state: shortcut, palette, timer, import, bulk
-   operation, startup, the other platform's code? Does each one have the guard?
-5. **Two decoders.** Do two code paths decode, compare or locate the same thing differently, such as
-   lossy against strict text, or a raw path against a resolved one?
-6. **Windows against Linux.** Separators, case, non-UTF-8 names, links and junctions, sharing
-   violations, process and task handling.
-7. **Libraries.** Does the changed call do what the code assumes, checked in the installed version's
-   source? What happens to data an older version wrote?
-8. **Tests.** Would the test fail with the fix removed? Does it run the production sequence, or a fake
-   that skips the step at risk? Does it depend on timing?
-9. **Growth.** Does work now grow with vault size where it did not before?
+## Rules for your files
+
+Before you write, run `pnpm guard --guide <paths>` with the files you will change, and follow each
+rule it prints from `docs/agents/defects/forms.json`. Before each commit run `pnpm guard`. It catches only
+what a script can see.
 
 ## Sweep the class
 
 A confirmed defect is a class until a search says otherwise. Before anyone edits:
 
-1. Name the class in one sentence, by what goes wrong rather than where.
-2. Read the whole path the defect sits on, on both platforms, into the body of every function it calls
-   and down to the last step each one runs. List every other site as `path:line` with the sequence that
-   fails.
-3. Drop a site with no concrete sequence. Handle the rest together, inside the shared helper when there
-   is one.
+1. Name the class in one sentence, by what goes wrong, not where.
+2. Read the whole path the defect sits on, on both platforms, into every function it calls and down to
+   the last step. List every other site as `path:line` with the sequence that fails.
+3. Drop a site with no such sequence. Fix the rest together, in the shared helper if there is one.
 
-Make the sweep its own read, apart from the review and from the fix. In #252, "a failed step skips the
-independent steps after it" came back at new sites in review rounds 3, 4 and 5. Rerun on the round 3
-commit, a review told to sweep as it went found none of the later rounds' sites. A separate sweep found
-three of the five defects that rounds 4 to 6 went on to report, in under three minutes.
+Sweep in a read of its own, apart from review and fix. In #252 that found three of five later defects; a
+review told to sweep found none.
+
+This list is a starting point, not a limit.
