@@ -140,7 +140,8 @@ fn a_rescue_that_is_tried_again_publishes_nothing_twice() {
     const STRANDED: &str = "---\nid: id-Lost\n---\nThe text.\n";
     const USERS: &str = "---\nid: id-Lost\n---\nThe texT.\n";
     const STAGING: &str = ".helixnotes/staging/0b5a1f0e-8a57-4a52-9a53-0d4f2a1f7c11";
-    let sites: [(&str, &str, fn(&Vault)); 2] = [
+    type Site = (&'static str, &'static str, fn(&Vault));
+    let sites: [Site; 2] = [
         (
             ".helixnotes/unfiled",
             ".helixnotes/relocation-recovery/def/Lost.md",

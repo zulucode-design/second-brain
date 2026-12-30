@@ -433,13 +433,19 @@ fn recover_moves(vault: &Path, whole: bool) -> Vec<RecoveryFailure> {
                         .to_string(),
                 );
             }
-            let is_marked =
-                |root: &Path| match fs::read_to_string(root.join(&manifest.ownership_marker)) {
-                    Ok(token) => Ok(token == manifest.ownership_token),
-                    Err(error) if is_absent(&error) => Ok(false),
-                    Err(error) => Err(format!("could not read ownership marker: {error}")),
-                };
-            let (root, use_after) = match (is_marked(&source)?, is_marked(&destination)?) {
+            // Not through a link, which leads to a folder that is not the one that was moved.
+            let is_marked = |root: &Path| {
+                let marker = root.join(&manifest.ownership_marker);
+                recorded_file(vault, &marker)?.map_or(Ok(false), |marker| {
+                    fs::read_to_string(marker)
+                        .map(|token| token == manifest.ownership_token)
+                        .map_err(|error| format!("could not read ownership marker: {error}"))
+                })
+            };
+            let (root, use_after) = match (
+                is_marked(&manifest.source)?,
+                is_marked(&manifest.destination)?,
+            ) {
                 (true, false) => (source, false),
                 (false, true) => (destination, true),
                 // The move was finished or taken back, or the user has renamed or deleted the
@@ -467,15 +473,14 @@ fn recover_moves(vault: &Path, whole: bool) -> Vec<RecoveryFailure> {
                     &manifest.ownership_marker,
                     &manifest.ownership_token,
                 )?;
-                validate_relative_path(&rewrite.relative_path)?;
-                let path = root.join(&rewrite.relative_path);
-                if !is_there(&path)? {
+                let Some(path) = recorded_file(&root, &rewrite.relative_path)? else {
                     if whole {
-                        // Deleted or renamed by the user since.
+                        // Deleted, renamed or moved away by the user since.
                         continue;
                     }
+                    let path = root.join(&rewrite.relative_path);
                     return Err(format!("{} could not be put back yet", path.display()));
-                }
+                };
                 rewrite_file(vault, &path, |current| {
                     let target = if use_after {
                         &rewrite.after
@@ -2114,9 +2119,12 @@ mod tests {
         }
     }
 
-    /// What each kind of interrupted operation leaves, and whether it is recovered.
+    /// The name of an interrupted operation, what it leaves, and whether that is recovered.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    fn interrupted() -> [(&'static str, fn(&Path), fn(&Path) -> bool); 6] {
+    type Interrupted = (&'static str, fn(&Path), fn(&Path) -> bool);
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn interrupted() -> [Interrupted; 6] {
         fn is(root: &Path, path: &str, text: &str) -> bool {
             fs::read_to_string(root.join(path)).is_ok_and(|now| now == text)
         }
@@ -2760,6 +2768,59 @@ mod tests {
                 assert_eq!(new, "area");
             }
             fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// A notebook, or a folder in it, that the user has moved away and linked to since is not the
+    /// app's to change, in the vault or outside it.
+    #[test]
+    fn a_notebook_move_is_not_finished_through_a_link() {
+        for folder in ["Areas/Kit/Sub", "Areas/Kit", "Areas"] {
+            for leads_out in [true, false] {
+                let root = vault("linked-notebook-move");
+                fs::create_dir_all(root.join("Projects/Kit/Sub")).unwrap();
+                fs::write(root.join("Projects/Kit/Sub/One.md"), "project").unwrap();
+                fs::write(root.join("Projects/Kit/Two.md"), "project").unwrap();
+                let moved = relocate_directory(
+                    &root,
+                    &root.join("Projects/Kit"),
+                    &root.join("Areas/Kit"),
+                    vec![
+                        directory_rewrite("Sub/One.md", "project", "area"),
+                        directory_rewrite("Two.md", "project", "area"),
+                    ],
+                );
+                drop(moved.unwrap());
+                let (one, two) = (
+                    root.join("Areas/Kit/Sub/One.md"),
+                    root.join("Areas/Kit/Two.md"),
+                );
+                fs::write(&one, "project").unwrap();
+                fs::write(&two, "project").unwrap();
+                let target = if leads_out {
+                    outside("notebook-move")
+                } else {
+                    root.join("Moved")
+                };
+                move_and_link(&root.join(folder), &target);
+
+                let failures = recover_directory_relocations(&root);
+
+                assert!(failures.is_empty(), "{folder}: {failures:?}");
+                assert_eq!(fs::read_to_string(&one).unwrap(), "project", "{folder}");
+                // This one is in the notebook still, when only the folder in it was moved.
+                let expected = if folder == "Areas/Kit/Sub" {
+                    "area"
+                } else {
+                    "project"
+                };
+                assert_eq!(fs::read_to_string(&two).unwrap(), expected, "{folder}");
+                assert_eq!(move_records(&root), 0);
+                fs::remove_dir_all(root).unwrap();
+                if leads_out {
+                    fs::remove_dir_all(target).unwrap();
+                }
+            }
         }
     }
 
