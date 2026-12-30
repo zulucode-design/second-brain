@@ -41,11 +41,15 @@ export function checkForms(files, base, paths) {
 
   const workflows = [...files].filter(([path]) => path.startsWith('.github/workflows/')).map(([, text]) => text).join('\n');
   const bans = new Set(bannedPaths(files));
-  // Whether it runs and passes shows only when it runs: scripts/verify.mjs checks that. Here its file must hold it.
+  // Whether it runs and passes shows only when it runs: scripts/verify.mjs checks that. Here its file must hold it,
+  // and a Node name only once, or one of the two could pass for the other.
   // The part before the last colon may come from a variable, as in `${system}: it holds`.
   const test = (name) => {
     const [file, ...inside] = name.split(' > ');
-    if (inside.length) return files.get(`tests/${file}`)?.replace(/\\(['"`])/g, '$1').includes(inside.at(-1).split(': ').at(-1)) === true;
+    if (inside.length) {
+      const [text, title] = [files.get(file)?.replace(/\\(['"`])/g, '$1') ?? '', inside.at(-1).split(': ').at(-1)];
+      return ['\'', '"', '`'].reduce((times, quote) => times + text.split(title + quote).length - 1, 0) === 1;
+    }
     const parts = name.split('::');
     return parts.some((_, end) => {
       const [mod, rest] = [parts.slice(0, end).join('/'), parts.slice(end, -1)];
@@ -87,7 +91,7 @@ export function checkForms(files, base, paths) {
     if (!['full', 'part', 'none'].includes(state)) complain('block.state must be full, part or none');
     for (const entry of by) {
       const [kind, name] = [entry.slice(0, entry.indexOf(':')), entry.slice(entry.indexOf(':') + 1)];
-      if (!exists[kind]?.(name, form.id)) complain(`"${entry}" ${kind === 'guard' && claimed.has(name) ? 'does not list this form' : 'does not exist'}`);
+      if (!exists[kind]?.(name, form.id)) complain(`"${entry}" ${kind === 'guard' && claimed.has(name) ? 'does not list this form' : 'does not exist, or exists twice'}`);
     }
     if (state === 'none' && !(left && by.some((entry) => entry.startsWith('gate:')))) complain('nothing blocks it, so it must say what is left and name a gate');
     if (state !== 'none' && !by.some((entry) => !entry.startsWith('gate:'))) complain('names no block');

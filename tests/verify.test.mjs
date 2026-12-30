@@ -46,9 +46,10 @@ describe('another', () => { describe('inner', () => { test('it is not registered
 test('it waits', () => {});
 `);
   // Namesakes of tests elsewhere that did not run or were skipped.
-  put('tests/b.test.mjs', "import test from 'node:test';\ntest('shared', () => {});\ntest('it is skipped', () => {});");
+  put('tests/b.test.mjs', "import './nested/a.test.mjs';\nimport test from 'node:test';\ntest('shared', () => {});\ntest('it is skipped', () => {});");
+  put('tests/nested/a.test.mjs', "import test from 'node:test';\ntest('it is not registered', () => {});");
   const cite = (...by) => put(FORMS, JSON.stringify({ forms: [{ id: 'race/a', block: { by } }, { id: 'race/b', merged_into: 'race/a' }] }));
-  cite(HERE + 'a.test.mjs > it holds');
+  cite(HERE + 'tests/a.test.mjs > it holds');
   for (const name of ['verify.mjs', 'passed-tests.mjs']) cpSync(join(repo, 'scripts', name), join(root, 'scripts', name));
   const commit = () => { git('add', '-A'); git('commit', '-qm', 'x'); };
   if (withGit) { git('init', '-q'); commit(); }
@@ -70,7 +71,7 @@ test('a passing run is recorded for the code, and a commit of documents keeps it
   const [record] = records();
   assert.deepEqual(record.steps.map(({ name, exit }) => [name, exit]), [['guard', 0], ['check', 0], ['test', 0], ['test:rust', 0], ['lint:rust', 0], ['build', 0]]);
   assert.deepEqual([record.passed, record.dirty, record.platform], [true, false, process.platform]);
-  assert.deepEqual(record.steps[2].tests, { passed: 6, failed: 0, skipped: 3 });
+  assert.deepEqual(record.steps[2].tests, { passed: 7, failed: 0, skipped: 3 });
   assert.deepEqual(record.steps[3].tests, { passed: 6, failed: 0, skipped: 3 });
   assert.equal(verify(['--has']).status, 0);
 
@@ -153,14 +154,14 @@ test('without git history only CI may leave the guard out, and it says so', (t) 
 
 test('every test the list rests on must pass in the run, and on the system it names', (t) => {
   const { cite, commit, records, verify } = makeProject(t);
-  const good = ['a.test.mjs > it holds', 'a.test.mjs > it waits', 'a.test.mjs > a group > one: it ends', 'a.test.mjs > another > inner > it is not registered', 'b.test.mjs > shared', 'b.test.mjs > it is skipped', 'a::it_is_kept', 'a::it_panics', 'a::twice'].map((name) => HERE + name);
+  const good = ['tests/a.test.mjs > it holds', 'tests/a.test.mjs > it waits', 'tests/a.test.mjs > a group > one: it ends', 'tests/a.test.mjs > another > inner > it is not registered', 'tests/b.test.mjs > shared', 'tests/nested/a.test.mjs > it is not registered', 'tests/b.test.mjs > it is skipped', 'a::it_is_kept', 'a::it_panics', 'a::twice'].map((name) => HERE + name);
   cite(...good, `${ELSEWHERE}it is not here`, 'gate:review');
   commit();
   assert.equal(verify().status, 0);
   assert.equal(verify(['--has']).status, 0);
   // The code is the same, so the record stays, and a later list is held against it.
   const bad = [
-    ...['it is skipped', 'it gives up', 'it is planned', 'it is not registered', 'it ends', 'a group', 'another > it waits', 'shared'].map((name) => `a.test.mjs > ${name}`),
+    ...['it is skipped', 'it gives up', 'it is planned', 'it is not registered', 'it ends', 'a group', 'another > it waits', 'shared'].map((name) => `tests/a.test.mjs > ${name}`),
     'a::it_waits', 'a::shared', 'b::twice', 'b::it_is_kept', 'it holds', 'shared', 'twice', 'it_is_kept',
   ];
   for (const name of bad) {
@@ -180,6 +181,16 @@ test('every test the list rests on must pass in the run, and on the system it na
   const tests = verify(['--tests']);
   assert.equal(tests.status, 0, tests.stdout + tests.stderr);
   assert.doesNotMatch(tests.stdout, /verify: (?:guard|build|recorded)/);
+});
+
+test('a test name that reads like a group stops the run', (t) => {
+  const { put, commit, records, verify } = makeProject(t);
+  put('tests/c.test.mjs', "import test from 'node:test';\ntest('a group > it holds', () => {});");
+  commit();
+  const run = verify();
+  assert.equal(run.status, 2);
+  assert.match(run.stderr, /rename the test \["tests\/c\.test\.mjs","a group > it holds"\]/);
+  assert.deepEqual(records(), []);
 });
 
 test('a run whose tests cannot be read proves nothing', (t) => {
