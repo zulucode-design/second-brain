@@ -1,0 +1,261 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { loadRules, newExceptions, newHits } from '../scripts/guard/check.mjs';
+import { checkForms, guide } from '../scripts/guard/forms.mjs';
+
+const repo = fileURLToPath(new URL('../', import.meta.url));
+const tree = (files) => new Map(Object.entries(files));
+const rules = new Map((await loadRules()).map((rule) => [rule.id, rule]));
+const found = (rule, now, before) => newHits(rules.get(rule), tree(now), tree(before)).map(({ path, line }) => `${path}:${line}`);
+
+const A = 'src-tauri/src/a.rs';
+const B = 'src-tauri/src/b.rs';
+const write = 'fn save(path: &Path) {\n    fs::write(path, "x").unwrap();\n}\n';
+
+test('an old hit passes, also when it moved to another file', () => {
+  assert.deepEqual(found('raw-write', { [A]: write }, { [A]: write }), []);
+  assert.deepEqual(found('raw-write', { [B]: `\n${write}` }, { [A]: write }), []);
+});
+
+test('a copied hit is new', () => {
+  assert.deepEqual(found('raw-write', { [A]: write, [B]: write }, { [A]: write }), [`${B}:2`]);
+  assert.equal(found('raw-write', { [A]: write + write }, { [A]: write }).length, 1);
+});
+
+test('an old hit whose details were edited in place passes, and a second one beside it does not', () => {
+  const edited = write.replace('"x"', 'contents');
+  assert.deepEqual(found('raw-write', { [A]: edited }, { [A]: write }), []);
+  assert.equal(found('raw-write', { [A]: write + edited }, { [A]: write }).length, 1);
+});
+
+test('a lock pair is known by its function, so other edits and moves leave it old', () => {
+  const state = { 'src-tauri/src/state.rs': 'pub struct AppState {\n    pub config: Mutex<C>,\n    pub semantic_index: Mutex<S>,\n}\n' };
+  const body = (name, extra = '') => `fn ${name}(state: &AppState) {\n${extra}    let slot = state.semantic_index.lock();\n    let config = state.config.lock();\n}\n`;
+  assert.deepEqual(found('lock-order', { ...state, [B]: body('open', '    log();\n') }, { ...state, [A]: body('open') }), []);
+  assert.deepEqual(found('lock-order', { ...state, [A]: body('open') + body('rename') }, { ...state, [A]: body('open') }), [`${A}:7`]);
+});
+
+test('guard-allow on the line above excuses a hit, for its own rule and with a reason', () => {
+  const allowed = (comment) => ({ [A]: `fn save(path: &Path) {\n    ${comment}\n    fs::write(path, "x").unwrap();\n}\n` });
+  assert.deepEqual(found('raw-write', allowed('// guard-allow raw-write: the file is new and private to this run'), {}), []);
+  assert.equal(found('raw-write', allowed('// guard-allow raw-write:'), {}).length, 1);
+  assert.equal(found('raw-write', allowed('// guard-allow lock-order: wrong rule'), {}).length, 1);
+  // Taking the comment away makes the old hit new.
+  assert.equal(found('raw-write', { [A]: write }, allowed('// guard-allow raw-write: a reason')).length, 1);
+  const comment = '// guard-allow raw-write: a reason\n';
+  assert.deepEqual(newExceptions(tree({ [A]: comment + comment }), tree({ [B]: comment })), [{ path: A, line: 2, rule: 'raw-write', reason: 'a reason' }]);
+});
+
+const FORMS = 'docs/agents/defects/forms.json';
+const form = (id, more = {}) => ({ id, title: `Title of ${id}`, rule: 'Do the right thing.', signs: '', globs: ['src/**'], helper: '', count: 2, p1: 0, block: { state: 'part', by: ['test:it holds'], left: 'x' }, ...more });
+const listed = (forms, files = {}) => tree({
+  [FORMS]: JSON.stringify({ kinds: [{ id: 'race' }], forms }),
+  'docs/agents/defect-checklist.md': 'Read this first.',
+  'tests/a.test.mjs': "test('it holds', () => {});\ntest(`${system}: it ends`, () => {});",
+  '.github/workflows/verify.yml': 'jobs:\n  guards:\n    runs-on: x\n',
+  [A]: '#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_is_kept() {}\n    fn helper() {}\n    #[test]\n    #[ignore]\n    fn skipped() {}\n}\n',
+  ...files,
+});
+const block = (state, by, left = 'x') => ({ block: { state, by, left } });
+const problems = (forms, before = [], files) => checkForms(listed(forms, files), before ? listed(before) : tree({}));
+
+test('the list may grow, and nothing in it may be lost', () => {
+  const two = [form('race/a', { count: 5, p1: 1 }), form('race/b')];
+  assert.deepEqual(problems([...two, form('race/c')], two), []);
+  assert.match(problems([two[0]], two).join(), /race\/b is gone/);
+  assert.match(problems([{ ...two[0], count: 4 }, two[1]], two).join(), /count fell from 5 to 4/);
+  assert.match(problems([{ ...two[0], p1: 0 }, two[1]], two).join(), /p1 fell/);
+  assert.deepEqual(problems([two[0], { ...two[1], merged_into: 'race/a' }], two), []);
+  assert.match(problems([two[0], { ...two[1], merged_into: 'race/z' }], two).join(), /does not exist/);
+  assert.match(problems([two[1], two[1]]).join(), /listed twice/);
+  assert.match(checkForms(tree({}), listed(two)).join(), /missing/);
+});
+
+test('a block must exist', () => {
+  for (const by of ['test:it holds', 'test:it ends', 'test:it_is_kept', 'ci:guards', 'issue:#294']) assert.deepEqual(problems([form('race/a', block('part', [by]))]), [], by);
+  for (const by of ['test:it', 'test:helper', 'test:skipped', 'ci:verify', 'clippy:std::fs::write', 'issue:294', 'guard:raw-write', 'hope:x']) {
+    assert.match(problems([form('race/a', block('part', [by]))]).join(), /does not exist/, by);
+  }
+  assert.deepEqual(problems([form('race/a', block('part', ['clippy:std::fs::write']))], [], { 'src-tauri/clippy.toml': 'disallowed-methods = ["std::fs::write"]' }), []);
+});
+
+test('a rule and the list name each other', () => {
+  const rule = (more = '') => ({ 'scripts/guard/rules/raw.mjs': `export default {\n  ${more}forms: ['race/a'],\n};` });
+  assert.deepEqual(problems([form('race/a', block('part', ['guard:raw']))], [], rule()), []);
+  assert.match(problems([form('race/a')], [], rule()).join(), /does not name guard:raw/);
+  assert.match(problems([form('race/a', block('part', ['guard:raw'])), form('race/b', block('part', ['guard:raw']))], [], rule()).join(), /race\/b: "guard:raw" does not list this form/);
+  // A rule that only warns blocks nothing.
+  assert.match(problems([form('race/a', block('part', ['guard:raw']))], [], rule('warning: true,\n  ')).join(), /does not exist/);
+});
+
+test('an unblocked form says what is left and names a gate, and one with a P1 fault needs more', () => {
+  assert.deepEqual(problems([form('race/a', block('none', ['gate:evidence']))]), []);
+  assert.match(problems([form('race/a', block('none', []))]).join(), /name a gate/);
+  assert.match(problems([form('race/a', block('none', ['gate:evidence'], ''))]).join(), /what is left/);
+  assert.match(problems([form('race/a', { p1: 1, ...block('none', ['gate:evidence']) })]).join(), /P1 fault/);
+  assert.match(problems([form('race/a', block('part', ['gate:evidence']))]).join(), /names no block/);
+});
+
+test('the guide stays short', () => {
+  assert.match(problems([], [], { 'docs/agents/defect-checklist.md': 'word '.repeat(701) }).join(), /701 words/);
+});
+
+test('--guide picks forms by path and by signs, worst first, within its limit', () => {
+  const files = listed([
+    form('race/minor'),
+    form('race/worst', { p1: 3 }),
+    form('race/elsewhere', { globs: ['src-tauri/src/**'] }),
+    form('race/signs', { signs: 'setContent\\(' }),
+    form('race/full', { block: { state: 'full', by: ['test:it holds'] } }),
+  ], { 'src/lib/a.ts': 'setContent(x)', 'src/lib/b.ts': '' });
+  const ids = (...paths) => [...guide(files, paths).matchAll(/\((race\/\w+)\)/g)].map((match) => match[1]);
+  assert.deepEqual(ids('src/lib/a.ts'), ['race/worst', 'race/minor', 'race/signs', 'race/full']);
+  assert.deepEqual(ids('src/lib/b.ts'), ['race/worst', 'race/minor', 'race/full']);
+  assert.ok(ids('src/lib/new.ts').includes('race/signs'), 'a file that does not exist yet gets every form its path calls for');
+  assert.ok(ids('src/lib').includes('race/signs'), 'a folder stands for its files');
+  assert.doesNotMatch(guide(files, ['src/lib/a.ts']).split('\n').find((line) => line.includes('race/full')), /right thing/);
+  const many = listed(Array.from({ length: 300 }, (_, index) => form(`race/n${index}`)));
+  assert.ok(guide(many, ['src/x.ts']).split(/\s+/).length <= 900);
+  assert.match(guide(many, ['src/x.ts']), /more fit/);
+});
+
+// The commands, run in a small repository that holds this checkout's guard.
+const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
+function makeRepository(t) {
+  const root = mkdtempSync(join(tmpdir(), 'second-brain-guard-test-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const run = (command, args, options = {}) => spawnSync(command, args, { cwd: root, encoding: 'utf8', env: environment, ...options });
+  const git = (...args) => {
+    const result = run('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args]);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const put = (path, text) => {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  };
+  const commit = (message) => { git('add', '-A'); git('commit', '-qm', message); return git('rev-parse', 'HEAD'); };
+  git('init', '-qb', 'main');
+  for (const path of ['scripts/guard.mjs', 'scripts/guard', 'tests/fixtures/guard', '.githooks']) cpSync(join(repo, path), join(root, path), { recursive: true });
+  const ids = [...rules.values()].filter(({ warning }) => !warning).flatMap((rule) => rule.forms.map((id) => [id, `guard:${rule.id}`]));
+  put(FORMS, JSON.stringify({ kinds: [...new Set(ids.map(([id]) => id.split('/')[0]))].map((id) => ({ id })), forms: [...Map.groupBy(ids, ([id]) => id)].map(([id, by]) => form(id, block('part', by.map(([, name]) => name)))) }));
+  put('docs/agents/defect-checklist.md', 'Read this first.');
+  put(A, write);
+  const base = commit('base');
+  git('update-ref', 'refs/remotes/origin/main', base);
+  return { root, run, git, put, commit, base, guard: (...args) => run(process.execPath, ['scripts/guard.mjs', ...args]) };
+}
+
+test('pnpm guard judges commits and the working tree', (t) => {
+  const { git, put, commit, guard } = makeRepository(t);
+  assert.equal(guard().status, 0, guard().stdout + guard().stderr);
+
+  put(B, write);
+  const untracked = guard();
+  assert.equal(untracked.status, 1);
+  assert.match(untracked.stdout, /b\.rs:2 .*fs::write[\s\S]*durable::replace/);
+  assert.equal(guard('--head', 'HEAD').status, 0, '--head leaves the working tree out');
+
+  const bad = commit('copy');
+  assert.equal(guard('--head', bad).status, 1);
+  assert.equal(guard('--base', bad).status, 0);
+  const report = JSON.parse(guard('--json').stdout);
+  assert.deepEqual([report.ok, report.head, report.problems[0].rule, report.problems[0].path], [false, bad, 'raw-write', B]);
+
+  put(B, write.replace('    fs', '    // guard-allow raw-write: a scratch file\n    fs').replaceAll('\n', '\r\n'));
+  assert.equal(guard().status, 0);
+  assert.match(guard('--exceptions').stdout, /b\.rs:2 {2}raw-write: a scratch file/);
+  git('checkout', '-q', '.');
+});
+
+test('pnpm guard fails closed', (t) => {
+  const { root, git, guard } = makeRepository(t);
+  assert.equal(guard('--base', 'no-such-commit').status, 2);
+  assert.equal(guard('--unknown').status, 2);
+  assert.equal(guard('stray').status, 2);
+  assert.equal(guard('--rules-from', 'no-such-commit').status, 2);
+  rmSync(join(root, 'tests/fixtures/guard/raw-write'), { recursive: true });
+  assert.match(guard().stderr, /without a bad and a good sample: raw-write/);
+  assert.equal(guard().status, 2);
+  git('checkout', '-q', '.');
+  git('rm', '-qr', 'src-tauri');
+  assert.match(guard().stderr, /no source file/);
+  git('reset', '-q', '--hard');
+  git('update-ref', '-d', 'refs/remotes/origin/main');
+  assert.equal(guard().status, 2);
+});
+
+test("main's rules bind a branch that loosened its own", (t) => {
+  const { git, put, commit, guard } = makeRepository(t);
+  put('scripts/guard/rules/raw-write.mjs', readFileSync(join(repo, 'scripts/guard/rules/raw-write.mjs'), 'utf8').replace(/scan: .*/, 'scan: () => [],'));
+  put(B, write);
+  commit('loosen');
+  assert.equal(guard().status, 0);
+  const bound = guard('--rules-from', 'origin/main');
+  assert.equal(bound.status, 1);
+  assert.match(bound.stdout, /raw-write/);
+
+  git('rm', '-qr', 'scripts', 'tests');
+  const bare = commit('a commit without the guard');
+  git('checkout', '-q', 'HEAD^');
+  const none = guard('--rules-from', bare);
+  assert.equal(none.status, 0);
+  assert.match(none.stdout, /no rules yet/);
+});
+
+test('the push hook checks each pushed commit and asks review.py for this repository only', { skip: process.platform === 'win32' && 'needs a python3 on PATH' }, (t) => {
+  const { root, run, put, commit, base } = makeRepository(t);
+  const home = join(root, 'home');
+  put('home/sb-sol/review.py', 'import sys, os\nopen(os.environ["ASKED"], "a").write(" ".join(sys.argv[1:]) + "\\n")\nsys.exit(int(os.environ.get("ANSWER", "0")))\n');
+  put('.gitignore', 'home\nasked\n');
+  const asked = join(root, 'asked');
+  const zeros = '0'.repeat(40);
+  const push = (url, sha, answer = '0') => {
+    rmSync(asked, { force: true });
+    const result = run('sh', ['.githooks/pre-push', 'origin', url], { input: `refs/heads/x ${sha} refs/heads/x ${zeros}\n`, env: { ...environment, HOME: home, ASKED: asked, ANSWER: answer } });
+    return [result.status, existsSync(asked) ? readFileSync(asked, 'utf8').trim() : null];
+  };
+  const ours = 'https://github.com/zulucode-design/second-brain.git';
+  assert.deepEqual(push(ours, base), [0, `--may-push ${base} refs/heads/x`]);
+  assert.deepEqual(push('git@github.com:zulucode-design/second-brain', base, '4'), [1, `--may-push ${base} refs/heads/x`]);
+  assert.deepEqual(push('https://github.com/zulucode-design/second-brain-kiro.git', base, '4'), [0, null]);
+  assert.deepEqual(push(ours, zeros, '4'), [0, null], 'deleting a branch pushes no code');
+  put(B, write);
+  assert.deepEqual(push(ours, commit('bad')), [1, null], 'the guard comes first');
+});
+
+test('the commit hook runs the guard, and installing sets it up only at the root of a checkout', (t) => {
+  const { root, run, git, put } = makeRepository(t);
+  const install = (cwd, env = {}) => run(process.execPath, [join(repo, 'scripts/guard/install-hooks.mjs')], { cwd, env: { ...environment, CI: '', ...env } });
+  const hooks = () => run('git', ['config', '--local', 'core.hooksPath']).stdout.trim();
+  assert.equal(install(join(root, 'scripts')).status, 0);
+  assert.equal(install(root, { CI: 'true' }).status, 0);
+  assert.equal(hooks(), '');
+  const outside = mkdtempSync(join(tmpdir(), 'second-brain-guard-test-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  assert.equal(install(outside).status, 0);
+  assert.equal(install(root).status, 0);
+  assert.equal(hooks(), '.githooks');
+
+  put(B, write);
+  git('add', '-A');
+  const refused = run('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'bad']);
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stdout + refused.stderr, /raw-write/);
+});
+
+test('the pull request text names the head and closes no issue by accident', () => {
+  const head = 'a7b5c66b4d77e4e3c7f3fe498968e323fc6e823e';
+  const check = (body, sha = head) => spawnSync(process.execPath, [join(repo, 'scripts/guard/pr-body.mjs')], { encoding: 'utf8', env: { ...process.env, PR_BODY: body, HEAD_SHA: sha } });
+  for (const line of [`Final review: ${head}`, `**Final review:** \`${head}\` (Sol)`, `- Final review: ${head.slice(0, 9)}`]) assert.equal(check(`Text.\r\n\r\n${line}\r\n\r\nCloses #1.`).status, 0, line);
+  assert.match(check('Closes #1.').stderr, /no "Final review/);
+  assert.match(check(`Final review: ${'b'.repeat(40)}`).stderr, /the head is a7b5c66/);
+  assert.equal(check(`Final review: ${head}`, '').status, 1);
+  for (const phrase of ['This PR does not close #137', "It doesn't fully fix #137", 'This will never resolve zulucode-design/second-brain#137']) assert.match(check(`Final review: ${head}\n${phrase}.`).stderr, /still closes/, phrase);
+  assert.equal(check(`Final review: ${head}\nThis does not change the format.\nCloses #137. Part of #138, which is not fixed.`).status, 0);
+});

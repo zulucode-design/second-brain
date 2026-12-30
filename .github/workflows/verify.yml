@@ -9,6 +9,45 @@ permissions:
   contents: read
 
 jobs:
+  # Compares the change with main, so it needs the history that the container of `verify` lacks.
+  guards:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+
+    steps:
+      - name: Check out repository with its history
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Install Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '^22.19.0'
+
+      - name: Look for known mistakes
+        run: node scripts/guard.mjs
+
+      # So a branch cannot loosen a rule and pass by it.
+      - name: Look for known mistakes with main's rules
+        if: success() || failure()
+        run: node scripts/guard.mjs --rules-from origin/main
+
+      # Read now rather than from the event, so that running the job again sees a corrected text.
+      - name: Check the pull request text
+        if: github.event_name == 'pull_request' && (success() || failure())
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          PR_BODY="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.body // ""')"
+          export PR_BODY
+          node scripts/guard/pr-body.mjs
+
   verify:
     runs-on: ubuntu-22.04
     container: registry.fedoraproject.org/fedora:44@sha256:1ccd18224d9b302fe62d3cefd0a9e0724c365ea8ac3bfb017c569540fe76433a
