@@ -2249,6 +2249,26 @@ pub(crate) mod tests {
         fs::remove_dir_all(renamed).unwrap();
     }
 
+    /// Where case makes no difference, as on Windows, the marker is seen under both names.
+    #[test]
+    fn a_notebook_whose_name_only_changes_in_case_is_recovered() {
+        let root = vault("case-recovery");
+        let (kit, renamed) = (root.join("Projects/Kit"), root.join("Projects/KIT"));
+        fs::create_dir(&kit).unwrap();
+        fs::write(kit.join("One.md"), "old").unwrap();
+        let rewrites = vec![directory_rewrite("One.md", "old", "new")];
+        // It dies before it drops the record, and with the rewrite not done.
+        drop(relocate_directory(&root, &kit, &renamed, rewrites).unwrap());
+        fs::write(renamed.join("One.md"), "old").unwrap();
+
+        let failures = recover_directory_relocations(&root);
+
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(fs::read_to_string(renamed.join("One.md")).unwrap(), "new");
+        assert_eq!(move_records(&root), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     /// The app died while it copied a record here from the vault.
     #[test]
     fn an_unfinished_copy_of_a_record_is_not_taken_for_one() {
