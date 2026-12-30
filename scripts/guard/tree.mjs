@@ -1,8 +1,9 @@
 // The text of a commit or of the working tree, as a map from path to content.
 import { spawnSync } from 'node:child_process';
-import { lstatSync, readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
+// Left unread, because their bytes are packed: what stands in a picture or in its metadata is for review.
 const BINARY = /\.(png|ico|icns|gz|zip|jpe?g|gif|webp|onnx|woff2?|ttf|pdf|rpm|exe)$/i;
 // Always read whole, because a rule follows calls through them. Other files are read when they change.
 const WHOLE = /^(?:src-tauri\/(?:src\/|capabilities\/|[^/]+$)|src\/|scripts\/|tests\/|\.github\/|\.?clippy\.toml$|docs\/agents\/|.*\.rs$)/;
@@ -20,8 +21,8 @@ const names = (args) => {
 };
 export const commit = (ref) => git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]).toString().trim();
 
-// Where a rule looks. A link here, or in place of one of these folders, would hide what it stands for.
-const CODE = /^(?:src-tauri|src|scripts|tests|docs|\.github|\.githooks)(?:\/|$)/;
+// A link hides what it stands for, so only a report's evidence may hold one.
+const MAY_LINK = /^docs\//;
 const LINK = 'is a link or a repository of its own, so what it holds cannot be checked';
 
 function blobs(ref) {
@@ -29,7 +30,7 @@ function blobs(ref) {
     const [mode, , id] = entry.split(/[ \t]/);
     return { mode, id, path: entry.slice(entry.indexOf('\t') + 1) };
   });
-  const link = entries.find(({ mode, path }) => !mode.startsWith('100') && CODE.test(path));
+  const link = entries.find(({ mode, path }) => !mode.startsWith('100') && !MAY_LINK.test(path));
   if (link) throw new Error(`${link.path} ${LINK}`);
   return new Map(entries.filter(({ mode }) => mode !== '160000').map(({ id, path }) => [path, id]));
 }
@@ -64,10 +65,12 @@ export function readTrees(base, head) {
     for (const path of names(['-C', root, 'ls-files', '--others', '--exclude-standard', '-z'])) edited.set(path, null);
     for (const path of edited.keys()) {
       now.delete(path);
-      if (BINARY.test(path)) continue;
       const entry = lstatSync(join(root, path), { throwIfNoEntry: false });
-      if (entry && !entry.isFile() && CODE.test(path)) throw new Error(`${path} ${LINK}`);
-      if (entry?.isFile()) edited.set(path, decode(readFileSync(join(root, path))));
+      if (entry && !entry.isFile() && !MAY_LINK.test(path)) throw new Error(`${path} ${LINK}`);
+      if (BINARY.test(path)) continue;
+      // A commit holds the path a link leads to.
+      if (entry?.isSymbolicLink()) edited.set(path, readlinkSync(join(root, path)));
+      else if (entry?.isFile()) edited.set(path, decode(readFileSync(join(root, path))));
     }
   }
   const changed = new Set([...old.keys(), ...now.keys(), ...edited.keys()].filter((path) => old.get(path) !== now.get(path) || edited.has(path)));

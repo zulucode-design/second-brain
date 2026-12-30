@@ -469,7 +469,7 @@ test('no file escapes by its encoding, a rename or a link', { skip: process.plat
   git('rm', '-qf', B);
   commit('no link');
   const clean = git('rev-parse', 'HEAD');
-  for (const folder of ['src', 'src-tauri', 'scripts', 'tests', 'docs', '.github']) {
+  for (const folder of ['src', 'src-tauri', 'scripts', 'tests', 'docs', '.github', '.claude', 'crates', 'worker.rs', 'logo.png']) {
     git('rm', '-rqf', '--ignore-unmatch', folder);
     rmSync(join(root, folder), { recursive: true, force: true });
     symlinkSync('elsewhere', join(root, folder));
@@ -482,6 +482,18 @@ test('no file escapes by its encoding, a rename or a link', { skip: process.plat
     rmSync(join(root, folder));
     git('reset', '-q', '--hard');
   }
+  // Among a report's evidence a link is read as the path it leads to, on every side.
+  put('src/main.ts', 'run();\n');
+  symlinkSync('../elsewhere', join(root, 'docs/link'));
+  assert.equal(guard().status, 0, guard().stderr);
+  git('add', '-A');
+  assert.equal(guard('--staged').status, 0);
+  rmSync(join(root, 'docs/link'));
+  symlinkSync(home, join(root, 'docs/link'));
+  assert.equal(guard().status, 1);
+  git('add', '-A');
+  assert.equal(guard('--staged').status, 1);
+  git('rm', '-qf', 'docs/link');
   assert.equal(run('git', ['init', '-q', 'src/inner']).status, 0);
   put('src/inner/a.ts', 'x');
   assert.match(guard().stderr, /src\/inner\/ is a link or a repository of its own/);
