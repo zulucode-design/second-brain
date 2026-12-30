@@ -6,7 +6,7 @@ use std::path::Path;
 const NOT_WRITTEN: &str = "no sweep written yet";
 const OWN_THREAD: &str = "it works on a thread of its own, and the sweep watches one thread";
 const NETWORK: &str = "it needs a server to talk to, and the sweep has none";
-const SYNCTHING: &str = "it needs Syncthing or the conflict copies that Syncthing makes";
+const SYNCTHING: &str = "it needs Syncthing";
 const WHOLE_VAULT: &str =
     "it repairs the vault; each sweep runs those steps as its next start, but without faults";
 
@@ -23,7 +23,6 @@ const PENDING: &[(&str, &str)] = &[
     ("open_vault", WHOLE_VAULT),
     ("permanent_delete", NOT_WRITTEN),
     ("quick_capture_note", NOT_WRITTEN),
-    ("resolve_sync_conflict", SYNCTHING),
     ("restore_backup", OWN_THREAD),
     ("retry_repairs", WHOLE_VAULT),
     ("set_task_done", NOT_WRITTEN),
@@ -32,7 +31,6 @@ const PENDING: &[(&str, &str)] = &[
     ("sync_now", SYNCTHING),
     ("sync_pair", SYNCTHING),
     ("sync_set_enabled", SYNCTHING),
-    ("trash_orphaned_attachments", NOT_WRITTEN),
 ];
 
 /// Commands that change no file in the vault: they read, or write outside of it.
@@ -176,6 +174,7 @@ fn every_command_that_changes_the_vault_is_swept_or_pending() {
     let cases = include_str!("cases.rs");
     let swept = |name: &str| {
         cases.contains(&format!("commands::{name}("))
+            || cases.contains(&format!("sync_conflicts::{name}("))
             || SWEPT_BELOW
                 .iter()
                 .any(|(command, call)| *command == name && cases.contains(call))

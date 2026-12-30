@@ -426,6 +426,63 @@ fn reorder_quick_access() {
     );
 }
 
+const CONFLICT: &str = "Areas/One.sync-conflict-20260101-000000-ABCDEFG.md";
+
+const AFTERWARDS: &str = "no issue yet: the conflict is resolved, and what failed is reading the \
+                          vault's settings again after it, which is reported as the command's failure";
+
+/// Syncthing has kept the text that lost beside the note.
+fn make_a_conflict(vault: &Vault) {
+    let text = std::fs::read_to_string(vault.at("Areas/One.md")).unwrap();
+    vault.write(CONFLICT, &text.replace("Links", "Linked"));
+}
+
+fn choose(vault: &Vault, choice: &str) -> Result<(), String> {
+    let conflict = vault.at(CONFLICT);
+    crate::sync_conflicts::resolve_sync_conflict(vault.state(), conflict, choice.into())
+}
+
+#[test]
+fn resolve_sync_conflict_with_the_copy() {
+    sweep(
+        "resolve_conflict",
+        make_a_conflict,
+        |vault| choose(vault, "conflict"),
+        &[HALF_DONE, LITTER, Known {
+            fault: "error: it said that it failed, but .helixnotes/trash/<id>_One.md is there, Areas/One.md changed, Areas/One.sync-conflict-20260101-000000-ABCDEFG.md is gone",
+            why: AFTERWARDS,
+        }],
+    );
+}
+
+#[test]
+fn resolve_sync_conflict_with_the_original() {
+    sweep(
+        "resolve_original",
+        make_a_conflict,
+        |vault| choose(vault, "original"),
+        &[LITTER, Known {
+            fault: "error: it said that it failed, but .helixnotes/trash/<id>_One.sync-conflict-20260101-000000-ABCDEFG.md is there, Areas/One.sync-conflict-20260101-000000-ABCDEFG.md is gone",
+            why: AFTERWARDS,
+        }],
+    );
+}
+
+const ORPHAN: &str = "orphan.png";
+
+#[test]
+fn trash_orphaned_attachments() {
+    sweep(
+        "trash_orphans",
+        |vault| vault.write(&format!(".helixnotes/attachments/{ORPHAN}"), "a picture"),
+        |vault| match commands::trash_orphaned_attachments(vault.state(), vec![ORPHAN.into()])? {
+            1 => Ok(()),
+            count => Err(format!("{count} moved")),
+        },
+        &[],
+    );
+}
+
 /// The sweep has to notice what it is for: a note written in place, by a command that takes a
 /// failed read for an empty note.
 #[test]

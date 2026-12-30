@@ -1,3 +1,4 @@
+use crate::durable::rename_new;
 use crate::state::AppState;
 use crate::vault::conflicts::original_for_conflict;
 use serde::Serialize;
@@ -99,7 +100,7 @@ fn resolve_files(vault: &Path, conflict: &Path, choice: ConflictChoice) -> Resul
                     "The current version no longer exists; choose the conflict version".to_string(),
                 );
             }
-            std::fs::rename(conflict, trash_path(vault, conflict)?)
+            rename_new(conflict, &trash_path(vault, conflict)?)
                 .map_err(|error| format!("Could not archive conflict copy: {error}"))?
         }
         ConflictChoice::Conflict => {
@@ -108,14 +109,18 @@ fn resolve_files(vault: &Path, conflict: &Path, choice: ConflictChoice) -> Resul
                 .then(|| trash_path(vault, &original))
                 .transpose()?;
             if let Some(archived) = &archived {
-                std::fs::rename(&original, archived)
+                rename_new(&original, archived)
                     .map_err(|error| format!("Could not preserve original: {error}"))?;
             }
-            if let Err(error) = std::fs::rename(conflict, &original) {
-                if let Some(archived) = archived {
-                    let _ = std::fs::rename(archived, &original);
-                }
-                return Err(format!("Could not choose conflict version: {error}"));
+            if let Err(error) = rename_new(conflict, &original) {
+                let undone = archived.map_or(Ok(()), |archived| {
+                    rename_new(&archived, &original)
+                        .map_err(|undo| format!(". The current version is in Trash: {undo}"))
+                });
+                return Err(format!(
+                    "Could not choose conflict version: {error}{}",
+                    undone.err().unwrap_or_default()
+                ));
             }
         }
     }
