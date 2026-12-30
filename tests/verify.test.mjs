@@ -55,7 +55,7 @@ describe('a group', () => { for (const name of ['one']) test(\`\${name}: it ends
       return [];
     }
   };
-  return { put, cite, commit, records, verify: (args = [], env = {}) => run(process.execPath, ['scripts/verify.mjs', ...args], env) };
+  return { git, put, cite, commit, records, verify: (args = [], env = {}) => run(process.execPath, ['scripts/verify.mjs', ...args], env) };
 }
 
 test('a passing run is recorded for the code, and a commit of documents keeps it', (t) => {
@@ -99,6 +99,42 @@ test('uncommitted code is checked and never recorded, and an uncommitted documen
   put('docs/notes.md', 'x');
   assert.equal(verify().status, 0);
   assert.equal(records().length, 1);
+});
+
+test('nothing is recorded for code that the steps did not see as it is', (t) => {
+  const write = (text) => `node -e "require('fs').writeFileSync('src/a.ts', '${text}')"`;
+  const taken = makeProject(t, { scripts: { check: write('two'), build: write('one') } });
+  assert.match(taken.verify().stdout, /nothing recorded/, 'an edit taken back before the end');
+  assert.deepEqual(taken.records(), []);
+
+  const hidden = makeProject(t);
+  for (const [flag, back] of [['--assume-unchanged', '--no-assume-unchanged'], ['--skip-worktree', '--no-skip-worktree']]) {
+    hidden.git('update-index', flag, 'src/a.ts');
+    hidden.put('src/a.ts', 'two');
+    assert.match(hidden.verify().stdout, /nothing recorded/, flag);
+    hidden.put('src/a.ts', 'one');
+    hidden.git('update-index', back, 'src/a.ts');
+  }
+  assert.deepEqual(hidden.records(), []);
+
+  const packages = makeProject(t);
+  packages.put('.gitignore', 'node_modules\n');
+  packages.put('pnpm-lock.yaml', 'lockfileVersion: 9.0\n');
+  packages.commit();
+  packages.put('node_modules/.pnpm/lock.yaml', 'lockfileVersion: 8.0\n');
+  assert.match(packages.verify().stdout, /nothing recorded, because node_modules/);
+  assert.deepEqual(packages.records(), []);
+});
+
+test('Markdown beside the code and scripts under docs/ count as code', (t) => {
+  const { put, commit, verify } = makeProject(t);
+  assert.equal(verify().status, 0);
+  for (const path of ['tests/fixtures/note.md', 'src-tauri/test-fixtures/a.md', 'docs/reports/evidence/run.mjs']) {
+    put(path, 'x');
+    commit();
+    assert.equal(verify(['--has']).status, 1, path);
+    assert.equal(verify().status, 0);
+  }
 });
 
 test('without git history only CI may leave the guard out, and it says so', (t) => {

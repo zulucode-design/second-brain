@@ -63,7 +63,7 @@ async function run() {
   // The commit hook gets the index of that commit from git, so the tree is the one the commit will hold.
   const head = options.staged ? git(['write-tree']).toString().trim() : options.head && commit(options.head);
   const base = options.base ? commit(options.base) : mergeBase(options.head ? [head] : ['HEAD', ...merging()]);
-  const { files, base: before, changed } = readTrees(base, head);
+  const { files, base: before, changed, paths: all } = readTrees(base, head);
 
   if (options.form) {
     console.log(describe(files, options.form));
@@ -88,7 +88,7 @@ async function run() {
 
   const found = rules.map((rule) => ({ rule, hits: newHits(rule, files, before) })).filter(({ hits }) => hits.length);
   const problems = found.filter(({ rule }) => !rule.warning);
-  const forms = checkForms(files, before);
+  const forms = checkForms(files, before, all);
   const failed = problems.length > 0 || forms.length > 0;
   if (options.json) {
     const list = (groups) => groups.flatMap(({ rule, hits }) => hits.map((hit) => ({ ...hit, forms: rule.forms, say: rule.say })));

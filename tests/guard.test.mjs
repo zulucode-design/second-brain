@@ -206,7 +206,7 @@ test('a rule that lost what it reads says so', () => {
 });
 
 const FORMS = 'docs/agents/defects/forms.json';
-const form = (id, more = {}) => ({ id, title: `Title of ${id}`, rule: 'Do the right thing.', signs: '', globs: ['src/**'], helper: '', count: 2, p1: 0, block: { state: 'part', by: ['test:it holds'], left: 'x' }, ...more });
+const form = (id, more = {}) => ({ id, title: `Title of ${id}`, rule: 'Do the right thing.', signs: '', globs: ['src**'], helper: '', count: 2, p1: 0, block: { state: 'part', by: ['test:it holds'], left: 'x' }, ...more });
 const listed = (forms, files = {}) => tree({
   [FORMS]: JSON.stringify({ kinds: [{ id: 'race' }], forms }),
   'docs/agents/defect-checklist.md': 'Read this first.',
@@ -236,6 +236,13 @@ test('the list may grow, and nothing in it may be lost', () => {
   assert.match(problems([form('race/a', { globs: [] })]).join(), /no guide shows it/);
   assert.match(problems([two[1], two[1]]).join(), /listed twice/);
   assert.match(checkForms(tree({}), listed(two)).join(), /missing/);
+});
+
+test('a form must show in the guide', () => {
+  const lost = (more, paths) => checkForms(listed([form('race/a', more)]), tree({}), paths).join();
+  for (const more of [{ title: '' }, { rule: '' }, { globs: [] }]) assert.match(lost(more), /it needs a title, a rule and the files/);
+  assert.equal(lost({ globs: ['src/lib/**'] }, ['src/lib/a.ts']), '');
+  assert.match(lost({ globs: ['src/lib/**'] }, ['src/library/a.ts']), /no file fits src\/lib\/\*\*/);
 });
 
 test('a block must exist', () => {
@@ -544,7 +551,7 @@ test('the push hook checks each pushed commit and asks review.py for this reposi
   };
   const ours = 'https://github.com/zulucode-design/second-brain.git';
   assert.deepEqual(push(ours, base), [0, `--may-push ${base} refs/heads/x`]);
-  assert.deepEqual(push('git@github.com:zulucode-design/second-brain', base, '4'), [1, `--may-push ${base} refs/heads/x`]);
+  for (const url of ['git@github.com:zulucode-design/second-brain', 'https://github.com/zulucode-design/second-brain/', 'https://github.com/Zulucode-Design/Second-Brain.git']) assert.deepEqual(push(url, base, '4'), [1, `--may-push ${base} refs/heads/x`], url);
   assert.deepEqual(push('https://github.com/zulucode-design/second-brain-kiro.git', base, '4'), [0, null]);
   assert.deepEqual(push(ours, zeros, '4'), [0, null], 'deleting a branch pushes no code');
   put(B, write);

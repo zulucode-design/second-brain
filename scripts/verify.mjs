@@ -7,12 +7,12 @@
 // The list of known mistakes names tests that stop them. Each must pass in this run: a skipped, ignored or
 // unregistered one proves nothing. `test:<name>` must pass on Linux and `test@windows:<name>` on Windows.
 //
-// The record is <git dir>/sb-verify/<codehash>-<platform>.json. Its hash leaves out docs/ and Markdown,
-// so a commit that only changes documents keeps the record of the code under it. The record holds the names
+// The record is <git dir>/sb-verify/<codehash>-<platform>.json. Its hash leaves out what no check reads: docs/ but its
+// scripts, and Markdown outside the source folders. So a commit of documents keeps the record of the code under it. The record holds the names
 // of the tests that passed, and `--has` compares them with the list as HEAD has it.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 
@@ -22,7 +22,7 @@ const FORMS = 'docs/agents/defects/forms.json';
 const CITES = process.platform === 'win32' ? 'test@windows:' : 'test:';
 // The reporter in package.json's `test` writes this file.
 const NODE_TESTS = 'node_modules/.passed-tests.jsonl';
-const isDocument = (path) => path.startsWith('docs/') || path.endsWith('.md');
+const isDocument = (path) => (path.startsWith('docs/') ? !/\.(?:[cm]?[jt]s|svelte)$/.test(path) : path.endsWith('.md') && !/^(?:src|src-tauri|tests|scripts|static)\//.test(path));
 
 function git(...args) {
   const { status, stdout, stderr, error } = spawnSync('git', args, { encoding: 'utf8', maxBuffer: 2 ** 28 });
@@ -30,11 +30,17 @@ function git(...args) {
   return stdout;
 }
 
-/** The commit, the hash of its code and whether the working tree holds other code. */
+/** The commit, the hash of its code and whether the working tree holds other code, also where git was told not to look. */
 function readCode() {
   const tree = git('ls-tree', '-r', '-z', '--full-tree', 'HEAD').split('\0').filter((entry) => entry && !isDocument(entry.slice(entry.indexOf('\t') + 1)));
   const edited = git('status', '--porcelain', '-z', '--untracked-files=all', '--no-renames').split('\0').filter((entry) => entry && !isDocument(entry.slice(3)));
-  return { head: git('rev-parse', 'HEAD').trim(), codehash: createHash('sha256').update(tree.join('\n')).digest('hex').slice(0, 32), dirty: edited.length > 0 };
+  return { head: git('rev-parse', 'HEAD').trim(), codehash: createHash('sha256').update(tree.join('\n')).digest('hex').slice(0, 32), dirty: edited.length > 0 || /^(?!H )/m.test(git('ls-files', '-v').trim()) };
+}
+
+/** Whether node_modules was installed from another lockfile than this one. */
+function otherPackages() {
+  const installed = 'node_modules/.pnpm/lock.yaml';
+  return git('ls-files', 'pnpm-lock.yaml') !== '' && (!existsSync(installed) || readFileSync(installed, 'utf8') !== readFileSync('pnpm-lock.yaml', 'utf8').replace(/\r\n/g, '\n'));
 }
 const recordPath = (codehash) => join(resolve(git('rev-parse', '--git-common-dir').trim()), 'sb-verify', `${codehash}-${process.platform}.json`);
 
@@ -99,14 +105,18 @@ async function verify(testsOnly) {
   const noHistory = !testsOnly && process.env.CI && spawnSync('git', ['rev-parse', '--git-dir']).status !== 0;
   if (noHistory) console.log('verify: guard skipped and nothing recorded, because this CI checkout has no git history. The CI job `guards` runs it.');
   const code = noHistory || testsOnly ? null : readCode();
+  const stale = code && otherPackages();
   const steps = [];
   const tests = [];
+  let changed = false;
   rmSync(NODE_TESTS, { force: true });
   for (const name of testsOnly ? ['test', 'test:rust'] : STEPS) {
     if (name === 'guard' && noHistory) continue;
     console.log(`\nverify: ${name}`);
     const { step, output } = await runStep(name);
     steps.push(step);
+    // An edit that is taken back before the end was still in what the steps saw.
+    if (code) { const now = readCode(); changed ||= now.dirty || now.codehash !== code.codehash; }
     if (step.exit !== 0) break;
     if (name.startsWith('test')) tests.push(...passedTests(name, output));
   }
@@ -115,8 +125,11 @@ async function verify(testsOnly) {
   const exit = passed && !unproven(readFileSync(FORMS, 'utf8'), tests) ? 0 : 1;
   if (!code) return exit;
 
-  const after = readCode();
-  if (code.dirty || after.dirty || after.codehash !== code.codehash) {
+  if (stale) {
+    console.log('verify: nothing recorded, because node_modules does not hold the packages of pnpm-lock.yaml. Run `pnpm install` and then this again.');
+    return exit;
+  }
+  if (code.dirty || changed) {
     console.log('verify: nothing recorded, because the working tree holds code that HEAD does not. Commit it and run again.');
     return exit;
   }

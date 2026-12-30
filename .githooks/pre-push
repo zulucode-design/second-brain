@@ -1,6 +1,7 @@
 #!/bin/sh
 # git passes the remote's name and URL, and one line on stdin for each ref it pushes.
-url=$2
+# GitHub takes the address in any case and with a slash at its end.
+url=$(printf %s "${2%/}" | tr '[:upper:]' '[:lower:]')
 review="$HOME/sb-sol/review.py"
 while read -r _ sha ref _; do
   # An id of zeros deletes the remote ref.

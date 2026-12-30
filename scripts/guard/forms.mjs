@@ -22,8 +22,8 @@ function stands(form, byId) {
   return form !== undefined && form.merged_into === undefined;
 }
 
-/** What is wrong with the list, as sentences. */
-export function checkForms(files, base) {
+/** What is wrong with the list, as sentences. `paths` names every file, also those that were not read. */
+export function checkForms(files, base, paths) {
   const problems = [];
   if (!files.has(FORMS)) return base.has(FORMS) || files.has('scripts/guard.mjs') ? [`${FORMS} is missing`] : [];
   const { kinds, forms } = JSON.parse(files.get(FORMS));
@@ -71,7 +71,8 @@ export function checkForms(files, base) {
       if (!stands(form, byId)) complain(`merged into ${form.merged_into}, which leads to no form that still stands, so its rule would be lost`);
       continue;
     }
-    if (!form.rule || !form.globs?.length) complain('it needs a rule and the files it is for, or no guide shows it');
+    if (!form.title || !form.rule || !form.globs?.length) complain('it needs a title, a rule and the files it is for, or no guide shows it');
+    else if (paths && !form.globs.some((pattern) => paths.some((path) => glob(pattern).test(path)))) complain(`no file fits ${form.globs.join(', ')}, so no guide shows it`);
     const { state, by = [], left } = form.block ?? {};
     if (!['full', 'part', 'none'].includes(state)) complain('block.state must be full, part or none');
     for (const entry of by) {
