@@ -1594,7 +1594,8 @@ enum Found {
 /// stale, the user can have moved or deleted the note since, so an empty place proves nothing.
 ///
 /// A note in the vault is the same one by its ID, or by its text when it has none. In the trash only
-/// the same text counts: an older text with this ID can be there from a sync conflict.
+/// the same text counts: an older text with this ID can be there from a sync conflict. It must be in
+/// a file and not behind a link, because this is the one answer on which the staged copy is deleted.
 fn find_note_of(vault: &Path, staged: &Path) -> Result<Found, String> {
     let read = |path: &Path| {
         fs::read(path).map_err(|error| format!("could not read {}: {error}", path.display()))
@@ -1620,8 +1621,9 @@ fn find_note_of(vault: &Path, staged: &Path) -> Result<Found, String> {
             }
             // What a link shows of the staging area is no copy of its own.
             if entry.path_is_symlink()
-                && crate::vault::path::canonicalize(entry.path(), "note link")?
-                    .starts_with(&staging)
+                && (!by_id
+                    || crate::vault::path::canonicalize(entry.path(), "note link")?
+                        .starts_with(&staging))
             {
                 continue;
             }
@@ -3071,11 +3073,22 @@ pub(crate) mod tests {
                     (staged, copy)
                 };
                 fs::create_dir_all(root.join(folder)).unwrap();
-                std::os::unix::fs::symlink(copy, root.join(folder).join("Link.md")).unwrap();
+                let link = std::os::unix::fs::symlink::<&Path, PathBuf>;
+                link(&copy, root.join(folder).join("Link.md")).unwrap();
+                // This one leaves the vault again, through a link that goes with the staged copy.
+                let outside = root.with_extension("outside");
+                if folder != "Areas" {
+                    fs::create_dir_all(&outside).unwrap();
+                    fs::write(outside.join("Plan.md"), text).unwrap();
+                    link(&outside, staged.join("bridge")).unwrap();
+                    let through = staged.join("bridge/Plan.md");
+                    link(&through, root.join(folder).join("Chain.md")).unwrap();
+                }
                 assert_eq!(sweep_staging(&root), 1, "{folder} {nested} {origin:?}");
                 let note = fs::read_to_string(root.join("Projects/Plan.md")).unwrap();
                 assert_eq!(note, text);
                 assert!(!staged.exists());
+                let _ = fs::remove_dir_all(outside);
                 fs::remove_dir_all(root).unwrap();
             }
         }
