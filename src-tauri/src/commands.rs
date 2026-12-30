@@ -3801,22 +3801,13 @@ pub(crate) fn restore_and_reconcile(
 }
 
 pub(crate) fn reconcile_bulk_projections(state: &AppState, vault_path: &str) -> Result<(), String> {
-    let settings_and_search = reconcile_settings_and_search(state, vault_path);
-    // Even when a step above fails: until it is reconciled, the semantic index can miss notes the
-    // change wrote, and deferred similarity checks would run against it (#216).
-    let semantic = match state
-        .semantic_index
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone())
-    {
-        Some(semantic) => semantic.reconcile_from_notes(Path::new(vault_path)),
-        None => Ok(()),
-    };
-    settings_and_search.and(semantic)
+    let settings = reconcile_settings(state, vault_path);
+    // Even when that fails, for the reason in `reconcile_indexes`.
+    let indexes = reconcile_indexes(state, vault_path);
+    settings.and(indexes)
 }
 
-fn reconcile_settings_and_search(state: &AppState, vault_path: &str) -> Result<(), String> {
+fn reconcile_settings(state: &AppState, vault_path: &str) -> Result<(), String> {
     let legacy_max_versions = state
         .config
         .lock()
@@ -3830,6 +3821,27 @@ fn reconcile_settings_and_search(state: &AppState, vault_path: &str) -> Result<(
             save_app_config(&config)?;
         }
     }
+    Ok(())
+}
+
+/// Bring both indexes up to date with the notes. Each even when the other fails: until it is
+/// reconciled, search misses what the change wrote, and deferred similarity checks would run
+/// against a semantic index that does (#216).
+pub(crate) fn reconcile_indexes(state: &AppState, vault_path: &str) -> Result<(), String> {
+    let search = reconcile_search(state, vault_path);
+    let semantic = match state
+        .semantic_index
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+    {
+        Some(semantic) => semantic.reconcile_from_notes(Path::new(vault_path)),
+        None => Ok(()),
+    };
+    search.and(semantic)
+}
+
+fn reconcile_search(state: &AppState, vault_path: &str) -> Result<(), String> {
     if let Some(search) = state
         .search_index
         .lock()

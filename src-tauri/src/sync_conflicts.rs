@@ -155,7 +155,12 @@ pub fn resolve_sync_conflict(
         &conflict,
         ConflictChoice::try_from(choice.as_str())?,
     )?;
-    crate::commands::reconcile_bulk_projections(&state, &vault_string)
+    // The conflict is resolved, so nothing may be reported as failed. A search index that is behind
+    // has its own repair warning.
+    if let Err(error) = crate::commands::reconcile_indexes(&state, &vault_string) {
+        log::error!("Could not index the resolved conflict: {error}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

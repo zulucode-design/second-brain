@@ -3942,6 +3942,46 @@ mod tests {
     }
 
     #[test]
+    fn a_resolved_conflict_is_not_called_failed_when_it_cannot_be_indexed() {
+        use tauri::Manager;
+        let root = scratch("conflict-index-fails");
+        let index = Arc::new(
+            SemanticIndex::open_at(&root.join("semantic.sqlite3"), Arc::new(MeaningBackend))
+                .unwrap(),
+        );
+        index
+            .database
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE notes")
+            .unwrap();
+        assert!(index.reconcile_from_notes(&root).is_err());
+        let state = AppState::new(AppConfig {
+            active_vault: Some(root.to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        *state.semantic_index.lock().unwrap() = Some(index.clone());
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let conflict = root.join("Plan.sync-conflict-20260913-142233-ABCDEF.md");
+        std::fs::write(root.join("Plan.md"), "current").unwrap();
+        std::fs::write(&conflict, "conflict").unwrap();
+
+        let said = crate::sync_conflicts::resolve_sync_conflict(
+            app.state(),
+            conflict.to_string_lossy().into_owned(),
+            "conflict".into(),
+        );
+
+        assert_eq!(said, Ok(()));
+        let plan = std::fs::read_to_string(root.join("Plan.md")).unwrap();
+        assert_eq!(plan, "conflict");
+        drop(app);
+        drop(index);
+        cleanup(root);
+    }
+
+    #[test]
     fn overlapping_fills_hold_the_rerun_until_one_completes_alone() {
         let root = scratch("caught-up-overlapping-fills");
         let index =
