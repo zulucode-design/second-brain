@@ -1,8 +1,11 @@
 // The list of known mistakes: the check that nothing in it is lost, and the guide made from it.
-import { bannedPaths, closing, mask, rustFiles, splitArguments } from './source.mjs';
+import { bannedPaths } from './source.mjs';
+import { runningTests } from './tests.mjs';
 
 export const FORMS = 'docs/agents/defects/forms.json';
 export const CHECKLIST = 'docs/agents/defect-checklist.md';
+// What stops a mistake outside this script: a record of verify, a reviewer, the push hook, the proof that a fix has a test.
+const GATES = new Set(['evidence', 'review', 'push', 'fix-proof']);
 const words = (text) => text.split(/\s+/).filter(Boolean).length;
 
 /** The rules of this tree and the forms each one claims to block. A rule that only warns blocks nothing. */
@@ -12,38 +15,6 @@ function claims(files) {
     if (!rule || /^\s*warning: true/m.test(text)) return [];
     return [[rule, [...(text.match(/^\s*forms: \[([^\]]*)\]/m)?.[1] ?? '').matchAll(/'([^']+)'/g)].map((match) => match[1])]];
   }));
-}
-
-/** The parts between the commas of `code` from one offset to another, each as [start, end]. */
-function partsOf(code, start, end) {
-  let at = start;
-  return splitArguments(code.slice(start, end)).map((part) => {
-    const from = at + (part.search(/\S/) + 1 || 1) - 1;
-    at += part.length + 1;
-    return [from, from + part.trim().length];
-  }).filter(([from, to]) => to > from);
-}
-
-/** The names of the tests in a script that run somewhere. A condition that skips a test skips it only there. */
-function testNames(path, text) {
-  const code = mask(path, text);
-  const calls = [...code.matchAll(/(?<![\w$])(test|it|describe|suite)(\.\w+)?\s*\(/g)].map((match) => {
-    const open = match.index + match[0].length - 1;
-    const end = closing(code, open);
-    const parts = partsOf(code, open + 1, end - 1);
-    const [first, second] = parts;
-    const skips = second && code[second[0]] === '{' && partsOf(code, second[0] + 1, second[1] - 1).some(([from, to]) => {
-      const key = text.slice(from, to).match(/^(['"]?)(?:skip|todo)\1\s*:\s*/);
-      if (!key) return false;
-      const value = text.slice(from + key[0].length, to);
-      // Without a name in it the value is the same everywhere.
-      const fixed = !/[\w$]/.test(code.slice(from + key[0].length, to).replace(/\b(?:true|false|null|undefined|\d+)\b/g, ''));
-      return fixed && !/^(?:false|null|undefined|0|''|""|``)$/.test(value);
-    });
-    const body = parts.length > 1 && /^(?:async\s*)?(?:function\s*\w*\s*)?\(?\s*\w*\s*\)?\s*(?:=>)?\s*\{\s*(?:return\s+)?\w+\.(?:skip|todo)\(/.test(code.slice(...parts.at(-1)));
-    return { kind: match[1], start: match.index, end, never: /^\.(?:skip|todo)$/.test(match[2]) || skips || body, name: parts.length > 1 && text.slice(...first).match(/^(['"`])([^]*)\1$/)?.[2] };
-  });
-  return calls.filter(({ kind, name, start }) => kind === 'test' && name && !calls.some((outer) => outer.never && outer.start <= start && start < outer.end)).map(({ name }) => name);
 }
 
 /** What is wrong with the list, as sentences. */
@@ -65,14 +36,7 @@ export function checkForms(files, base) {
 
   const workflows = [...files].filter(([path]) => path.startsWith('.github/workflows/')).map(([, text]) => text).join('\n');
   const bans = new Set(bannedPaths(files));
-  // Only a test that runs counts: not one in a comment or a text, and not a skipped one.
-  const tests = new Set([
-    ...[...files].filter(([path]) => /^tests\/.*\.mjs$/.test(path)).flatMap(([path, text]) => testNames(path, text))
-      // `${platform}: it holds` runs once per platform, so its fixed part is the name to cite.
-      .flatMap((name) => name.replace(/\\(.)/g, '$1').split(/\$\{[^}]*\}/).map((part) => part.replace(/^[:\s]+/, ''))),
-    ...rustFiles(files).flatMap(({ tests: code }) => [...code.matchAll(/((?:#\[[^\]]*\]\s*)+)(?:async )?fn (\w+)/g)])
-      .filter(([, attributes]) => /#\[(?:tokio::)?test\b/.test(attributes) && !/#\[ignore\b/.test(attributes)).map((match) => match[2]),
-  ]);
+  const tests = runningTests(files);
   const claimed = claims(files);
   for (const [rule, ids] of claimed) {
     for (const id of ids) if (!byId.get(id)?.block?.by?.includes(`guard:${rule}`)) problems.push(`${id}: the rule ${rule} says it blocks this form, and the list does not name guard:${rule}`);
@@ -82,6 +46,8 @@ export function checkForms(files, base) {
     test: (name) => tests.has(name),
     ci: (name) => new RegExp(`^  ${name}:`, 'm').test(workflows),
     clippy: (name) => bans.has(name),
+    gate: (name) => GATES.has(name),
+    issue: (name) => /^#\d+$/.test(name),
   };
   for (const form of forms) {
     const complain = (what) => problems.push(`${form.id}: ${what}`);
@@ -100,7 +66,7 @@ export function checkForms(files, base) {
     if (!['full', 'part', 'none'].includes(state)) complain('block.state must be full, part or none');
     for (const entry of by) {
       const [kind, name] = [entry.slice(0, entry.indexOf(':')), entry.slice(entry.indexOf(':') + 1)];
-      if (kind === 'issue' ? !/^#\d+$/.test(name) : kind !== 'gate' && !exists[kind]?.(name, form.id)) complain(`"${entry}" ${kind === 'guard' && claimed.has(name) ? 'does not list this form' : 'does not exist'}`);
+      if (!exists[kind]?.(name, form.id)) complain(`"${entry}" ${kind === 'guard' && claimed.has(name) ? 'does not list this form' : `does not exist${kind === 'test' ? ', or is not known to run' : ''}`}`);
     }
     if (state === 'none' && !(left && by.some((entry) => entry.startsWith('gate:')))) complain('nothing blocks it, so it must say what is left and name a gate');
     if (state !== 'none' && !by.some((entry) => !entry.startsWith('gate:'))) complain('names no block');

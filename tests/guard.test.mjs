@@ -225,18 +225,44 @@ test('the list may grow, and nothing in it may be lost', () => {
 
 test('a block must exist', () => {
   for (const by of ['test:it holds', 'test:it ends', 'test:it_is_kept', 'ci:guards', 'issue:#294']) assert.deepEqual(problems([form('race/a', block('part', [by]))]), [], by);
-  for (const by of ['test:it', 'test:helper', 'test:skipped', 'ci:verify', 'clippy:std::fs::write', 'issue:294', 'guard:raw-write', 'hope:x']) {
+  for (const by of ['test:it', 'test:helper', 'test:skipped', 'ci:verify', 'clippy:std::fs::write', 'issue:294', 'guard:raw-write', 'hope:x', 'gate:hope']) {
     assert.match(problems([form('race/a', block('part', [by]))]).join(), /does not exist/, by);
   }
   const clippy = (text) => problems([form('race/a', block('part', ['clippy:std::fs::write']))], [], { 'src-tauri/clippy.toml': text }).length;
   assert.equal(clippy('disallowed-methods = [{ reason = "see #294", path = "std::fs::write" }]'), 0);
   assert.equal(clippy('disallowed-methods = [ # "std::fs::write",\n]'), 1);
-  const cites = (name, files) => problems([form('race/a', block('part', [`test:${name}`]))], [], files).length;
-  const never = ['{skip:true}', '{ timeout: 100, skip: true }', "{skip:'not available'}", "{ 'skip': 1 }", '{ todo: true }', '{ skip: `later` }', '{ timeout: f({ a: 1 }), todo: "x" }'].map((options) => `test('gone', ${options}, () => {});`);
-  for (const text of ["// test('gone', () => {});", "const code = `test('gone', f)`;", ...never, "test('gone');", "test.skip('gone', f);", "test.todo('gone', f);", "test('gone', (t) => { t.skip('x'); });",
-    "describe('a', { skip: true }, () => { test('gone', f); });", "describe.skip('a', () => { test('gone', f); });"]) assert.equal(cites('gone', { 'tests/b.test.mjs': text }), 1, text);
-  for (const options of ["{ skip: process.platform === 'win32' && 'no links' }", '{ skip: false }', "{ skip: on ? false : 'x' }", '{ timeout: 5 }', '{ skip: reason }', "{ name: 'skip: true' }"]) assert.equal(cites('gone', { 'tests/b.test.mjs': `test('gone', ${options}, f);` }), 0, options);
-  for (const text of ['// #[test]\n// fn gone() {}', '#[ignore]\n#[test]\nfn gone() {}', '/*\n#[test]\nfn gone() {}\n*/']) assert.equal(cites('gone', { [B]: text }), 1, text);
+});
+
+test('a test blocks something only when it is known to run', () => {
+  const cites = (path, text) => problems([form('race/a', block('part', ['test:gone']))], [], { [path]: text }).length === 0;
+  const script = (text) => cites('tests/b.test.mjs', text);
+  const windows = "process.platform === 'win32'";
+  for (const text of [
+    "test('gone', () => {});", "test('gone', async (t) => { t.after(stop); helper(t); });", "test('gone', function () {});", "test('gone', { timeout: 5, name: 'skip: true' }, () => {});",
+    `test('gone', { skip: ${windows} && 'no links' }, () => {});`, `const onWindows = ${windows};\nconst no = onWindows && 'x';\ntest('gone', { 'skip': no }, () => {});`, `const skip = ${windows};\ntest('gone', { skip }, () => {});`,
+    `test('gone', (t) => { const a = 1; if (${windows} || other) return t.skip('x'); });`, `test('gone', (t) => { if (${windows}) { t.skip(); return; } });`,
+    "for (const a of [1]) test('gone', () => {});", "for (const { a } of all) {\n  a();\n  test('gone', () => {});\n}", "[1].forEach((a) => {\n  test('gone', () => {});\n});", "describe('a', () => {\n  test('gone', () => {});\n});",
+    `if (${windows}) {\n  test('gone', () => {});\n}`, "test('outer', async (t) => {\n  await t.test('gone', () => {});\n});",
+  ]) assert.ok(script(text), text);
+  const never = ['skip:true', 'timeout: 100, skip: true', "skip:'no'", "'skip': 1", 'todo: true', 'skip: 1e0', 'skip: 0x1', 'skip: !true', 'skip: false', 'skip: reason', "skip: on ? false : 'x'", '...options', '[key]: true', `todo: ${windows}`, 'get skip() { return 1; }']
+    .map((options) => `test('gone', { ${options} }, () => {});`);
+  for (const text of [...never, "// test('gone', () => {});", "const code = `test('gone', () => {})`;", "test('gone');", "test('gone', body);", "test('gone', options, () => {});",
+    "test.skip('gone', () => {});", "test.todo('gone', () => {});", "test['skip']('gone', () => {});",
+    "test('gone', (t) => { t.skip('x'); });", "test('gone', (t) => { const setup=1; t.skip('always'); });", "test('gone', (t) => { if (missing) return t.skip('x'); });", "test('gone', (t) => { t['skip'](); });", "test('gone', ({ skip }) => { skip(); });", "test('gone', (t) => t.todo());",
+    "const needs = (t) => t.skip('x');\ntest('gone', (t) => { needs(t); });",
+    "describe('a', { skip: true }, () => { test('gone', () => {}); });", "describe.skip('a', () => { test('gone', () => {}); });", "test('outer', { skip: true }, (t) => { t.test('gone', () => {}); });",
+    "if (ready) {\n  test('gone', () => {});\n}", "ready && test('gone', () => {});", "if (ready) test('gone', () => {});", "function later() {\n  test('gone', () => {});\n}",
+  ]) assert.ok(!script(text), text);
+
+  const rust = (text) => cites(B, `#[cfg(test)]\nmod tests {\n${text}\n}\n`);
+  for (const attributes of ['#[test]', '#[tokio::test(flavor = "current_thread")]', '#[cfg(unix)]\n#[test]', '#[test]\n#[should_panic(expected = "x")]', '#[test]\n#[cfg_attr(windows, ignore = "needs links")]', '#[cfg(all(test, not(target_os = "macos")))]\n#[test]']) {
+    assert.ok(rust(`${attributes}\nfn gone() {}`), attributes);
+  }
+  for (const attributes of ['', '#[test]\n#[ignore]', '#[ignore = "x"]\n#[test]', '#[test]\n#[cfg_attr(test, ignore)]', '#[test]\n#[cfg_attr(all(), ignore)]', '#[cfg(feature = "slow")]\n#[test]', '#[cfg(any())]\n#[test]', '#[test]\n#[later::skip]', '// #[test]', '/* #[test] */']) {
+    assert.ok(!rust(`${attributes}\nfn gone() {}`), attributes);
+  }
+  assert.ok(!rust('#[cfg(feature = "slow")]\nmod slow {\n#[test]\nfn gone() {}\n}'));
+  assert.ok(!cites(B, '#![cfg(feature = "slow")]\n#[cfg(test)]\nmod tests {\n#[test]\nfn gone() {}\n}'));
 });
 
 test('a rule and the list name each other', () => {
