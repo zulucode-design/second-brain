@@ -59,7 +59,7 @@ function testRanges(code) {
 }
 
 const RUST_ROOT = 'src-tauri/src/';
-const isTestFile = (path) => /tests?\.rs$/.test(path);
+const isTestFile = (path) => /(?:^|[/_])tests?\.rs$/.test(path);
 const parsed = new Map();
 
 /** One Rust file: `code` is what ships and `tests` what only test builds compile, both masked. */

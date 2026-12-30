@@ -1,6 +1,6 @@
 // The text of a commit or of the working tree, as a map from path to content.
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const BINARY = /\.(png|ico|icns|gz|zip|jpe?g|gif|webp|onnx|woff2?|ttf|pdf|rpm|exe)$/i;
@@ -15,9 +15,18 @@ export function git(args, input) {
 const names = (args) => git(args).toString().split('\0').filter(Boolean);
 export const commit = (ref) => git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]).toString().trim();
 
+// Where a rule looks for code. A link here would hide the code it stands for.
+const CODE = /^(?:src-tauri|src|scripts|tests|\.github|\.githooks)\//;
+const LINK = 'is a link or a repository of its own, so its code cannot be checked';
+
 function blobs(ref) {
-  return new Map(names(['ls-tree', '-r', '-z', '--full-tree', ref]).filter((entry) => entry.includes(' blob '))
-    .map((entry) => [entry.slice(entry.indexOf('\t') + 1), entry.split(/[ \t]/)[2]]));
+  const entries = names(['ls-tree', '-r', '-z', '--full-tree', ref]).map((entry) => {
+    const [mode, , id] = entry.split(/[ \t]/);
+    return { mode, id, path: entry.slice(entry.indexOf('\t') + 1) };
+  });
+  const link = entries.find(({ mode, path }) => !mode.startsWith('100') && CODE.test(path));
+  if (link) throw new Error(`${link.path} ${LINK}`);
+  return new Map(entries.filter(({ mode }) => mode !== '160000').map(({ id, path }) => [path, id]));
 }
 
 function read(ids) {
@@ -36,10 +45,11 @@ function read(ids) {
   return texts;
 }
 
-// Line endings are dropped, because Git for Windows may check files out with CRLF.
-const decode = (bytes) => (bytes.subarray(0, 8000).includes(0) ? '' : bytes.toString('utf8').replace(/\r\n/g, '\n'));
+// Git for Windows may check files out with CRLF. PowerShell writes UTF-16, which without its zeros
+// reads as text; that also shows what a binary file holds in the clear.
+const decode = (bytes) => bytes.toString('utf8').replace(/\0/g, '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
 
-/** The base commit and what is checked: the commit `head`, or HEAD with the working tree on top. */
+/** The base commit and what is checked: the commit or tree `head`, or HEAD with the working tree on top. */
 export function readTrees(base, head) {
   const [old, now] = [blobs(base), blobs(head ?? 'HEAD')];
   const root = git(['rev-parse', '--show-toplevel']).toString().trim();
@@ -50,11 +60,9 @@ export function readTrees(base, head) {
     for (const path of edited.keys()) {
       now.delete(path);
       if (BINARY.test(path)) continue;
-      try {
-        edited.set(path, decode(readFileSync(join(root, path))));
-      } catch (error) {
-        if (!['ENOENT', 'EISDIR'].includes(error.code)) throw error;
-      }
+      const entry = lstatSync(join(root, path), { throwIfNoEntry: false });
+      if (entry && !entry.isFile() && CODE.test(path)) throw new Error(`${path} ${LINK}`);
+      if (entry?.isFile()) edited.set(path, decode(readFileSync(join(root, path))));
     }
   }
   const changed = new Set([...old.keys(), ...now.keys(), ...edited.keys()].filter((path) => old.get(path) !== now.get(path) || edited.has(path)));

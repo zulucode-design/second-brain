@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -226,6 +226,63 @@ test('a merge being committed answers only for its own side', (t) => {
   put('src-tauri/src/c.rs', write);
   git('add', '-A');
   assert.equal(guard('--staged').status, 1);
+});
+
+test('no file escapes by its encoding, a rename or a link', { skip: process.platform === 'win32' && 'needs symbolic links' }, (t) => {
+  const { root, run, git, put, commit, base, guard } = makeRepository(t);
+  const home = '/home/' + 'somebody/x';
+  const reds = {
+    'docs/run.log': Buffer.from(`\uFEFFin ${home}\r\n`, 'utf16le'),
+    'docs/no-mark.log': Buffer.from(`in ${home}\r\n`, 'utf16le'),
+    'docs/data.db': Buffer.concat([Buffer.from([0, 1, 255, 0]), Buffer.from(home), Buffer.from([0])]),
+    'docs/latin.txt': Buffer.concat([Buffer.from([0xe9, 0x20]), Buffer.from(home)]),
+    'src-tauri/src/zero.rs': Buffer.from(`// \0\r\n${write.replaceAll('\n', '\r\n')}`),
+    'src-tauri/src/mark.rs': Buffer.from(`\uFEFF${write}`),
+    'src-tauri/src/latest.rs': write,
+    'src-tauri/src/large.rs': `${'// filler\n'.repeat(100000)}${write}`,
+  };
+  for (const [path, bytes] of Object.entries(reds)) {
+    put(path, bytes);
+    assert.equal(guard().status, 1, path);
+    git('add', '-A');
+    assert.equal(guard('--staged').status, 1, path);
+    assert.match(guard('--staged').stdout, new RegExp(path.replaceAll('.', '\\.')));
+    git('rm', '-qf', path);
+  }
+
+  git('mv', A, 'src-tauri/src/renamed.rs');
+  assert.equal(guard('--staged').status, 0);
+  put(A, write);
+  git('add', '-A');
+  assert.equal(guard('--staged').status, 1, 'the renamed file and a new one under its old name');
+  git('rm', '-qf', A, 'src-tauri/src/renamed.rs');
+  commit('deleted');
+  put(A, write + write);
+  assert.equal(guard().stdout.match(/a\.rs:/g).length, 1, 'a file that comes back keeps its old hit');
+  rmSync(join(root, A));
+
+  put('elsewhere/a.rs', write);
+  symlinkSync('../../elsewhere/a.rs', join(root, B));
+  const linked = (...args) => {
+    assert.match(guard(...args).stderr, /b\.rs is a link/, args.join(' '));
+    assert.equal(guard(...args).status, 2);
+  };
+  linked();
+  git('add', '-A');
+  linked('--staged');
+  commit('link');
+  linked('--head', 'HEAD');
+  git('rm', '-qf', B);
+  commit('no link');
+  assert.equal(run('git', ['init', '-q', 'src/inner']).status, 0);
+  put('src/inner/a.ts', 'x');
+  assert.match(guard().stderr, /src\/inner\/ is a link or a repository of its own/);
+
+  git('branch', 'old', base);
+  const shallow = join(root, 'shallow');
+  git('clone', '-q', '--depth', '1', '--no-single-branch', `file://${root}`, shallow);
+  git('-C', shallow, 'update-ref', 'refs/remotes/origin/main', 'refs/remotes/origin/old');
+  assert.equal(run(process.execPath, ['scripts/guard.mjs'], { cwd: shallow }).status, 2, 'a history without the merge base');
 });
 
 test('pnpm guard fails closed', (t) => {
