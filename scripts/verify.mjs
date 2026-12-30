@@ -13,7 +13,8 @@
 // of the tests that passed, and `--has` compares them with the list as HEAD has it.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 
@@ -21,8 +22,6 @@ const STEPS = ['guard', 'check', 'test', 'test:rust', 'lint:rust', 'build'];
 // Everything else counts as code.
 const FORMS = 'docs/agents/defects/forms.json';
 const CITES = process.platform === 'win32' ? 'test@windows:' : 'test:';
-// The reporter in package.json's `test` writes this file.
-const NODE_TESTS = 'node_modules/.passed-tests.jsonl';
 const isDocument = (path) => (path.startsWith('docs/') ? !/\.(?:[cm]?[jt]s|svelte)$/.test(path) : path.endsWith('.md') && !/^(?:src|src-tauri|tests|scripts|static)\//.test(path));
 
 function git(...args) {
@@ -63,9 +62,9 @@ function joined(parts) {
 }
 
 /** The names of the tests that passed. One that was also skipped somewhere does not count. */
-function passedTests(step, output) {
+function passedTests(step, output, listed) {
   const results = step === 'test'
-    ? readFileSync(NODE_TESTS, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)).map(({ name, passed }) => ({ name: joined(name), passed }))
+    ? readFileSync(listed, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)).map(({ name, passed }) => ({ name: joined(name), passed }))
     : [...stripVTControlCharacters(output).matchAll(/^test ([\w:]+)(?: - should panic)? \.\.\. (ok|ignored)\b/gm)].map(([, name, result]) => ({ name, passed: result === 'ok' }));
   const missed = new Set(results.filter(({ passed }) => !passed).map(({ name }) => name));
   const names = [...new Set(results.map(({ name }) => name))].filter((name) => !missed.has(name));
@@ -81,11 +80,11 @@ function unproven(list, tests) {
   return missing.length > 0;
 }
 
-function runStep(name) {
+function runStep(name, listed) {
   const started = Date.now();
   return new Promise((done) => {
     // On Windows pnpm is a `.cmd` shim, which only a shell can start.
-    const child = spawn(`pnpm run ${name}`, { shell: true, stdio: ['inherit', 'pipe', 'pipe'] });
+    const child = spawn(`pnpm run ${name}`, { shell: true, stdio: ['inherit', 'pipe', 'pipe'], env: { ...process.env, SB_PASSED_TESTS: listed } });
     let output = '';
     child.stdout.on('data', (chunk) => { process.stdout.write(chunk); output += chunk; });
     child.stderr.on('data', (chunk) => process.stderr.write(chunk));
@@ -116,16 +115,19 @@ async function verify(testsOnly) {
   const steps = [];
   const tests = [];
   let changed = false;
-  rmSync(NODE_TESTS, { force: true });
+  // The reporter in package.json's `test` writes here, a file of this run alone.
+  const own = mkdtempSync(join(tmpdir(), 'sb-verify-'));
+  process.on('exit', () => rmSync(own, { recursive: true, force: true }));
+  const listed = join(own, 'passed-tests.jsonl');
   for (const name of testsOnly ? ['test', 'test:rust'] : STEPS) {
     if (name === 'guard' && noHistory) continue;
     console.log(`\nverify: ${name}`);
-    const { step, output } = await runStep(name);
+    const { step, output } = await runStep(name, listed);
     steps.push(step);
     // An edit that is taken back before the end was still in what the steps saw.
     if (code) { const now = readCode(); changed ||= now.dirty || now.codehash !== code.codehash; }
     if (step.exit !== 0) break;
-    if (name.startsWith('test')) tests.push(...passedTests(name, output));
+    if (name.startsWith('test')) tests.push(...passedTests(name, output, listed));
   }
   const passed = steps.every(({ exit }) => exit === 0);
   console.log(`\nverify: ${passed ? 'passed' : `failed at ${steps.at(-1).name}`}`);

@@ -9,12 +9,15 @@ while read -r _ sha ref _; do
   node scripts/guard.mjs --head "$sha" </dev/null || exit 1
   case $url in
     *[:/]zulucode-design/second-brain | *[:/]zulucode-design/second-brain.git)
-      if [ -f "$review" ]; then
-        python3 "$review" --may-push "$sha" "$ref" </dev/null || {
-          echo "pre-push: review.py does not allow $sha on $ref" >&2
-          exit 1
-        }
-      fi
+      # Only review.py knows whether main or a pull request may get this commit, so without it nothing goes there.
+      [ -f "$review" ] || {
+        echo "pre-push: $review is missing, so the final review of $sha cannot be checked" >&2
+        exit 1
+      }
+      python3 "$review" --may-push "$sha" "$ref" </dev/null || {
+        echo "pre-push: review.py does not allow $sha on $ref" >&2
+        exit 1
+      }
       ;;
   esac
 done

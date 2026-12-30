@@ -33,18 +33,29 @@ function stands(form, byId) {
   return form !== undefined && form.merged_into === undefined;
 }
 
-/** What is wrong with the list, as sentences. `paths` names every file, also those that were not read. */
-export function checkForms(files, base, paths) {
+/**
+ * What is wrong with the list, as sentences. `paths` names every file, also those that were not read.
+ * `past` holds the list as each commit of the branch left it, so what one of them added cannot leave either.
+ */
+export function checkForms(files, base, paths, past = []) {
   const problems = [];
-  if (!files.has(FORMS)) return base.has(FORMS) || files.has('scripts/guard.mjs') ? [`${FORMS} is missing`] : [];
+  if (!files.has(FORMS)) return base.has(FORMS) || past.length || files.has('scripts/guard.mjs') ? [`${FORMS} is missing`] : [];
   const { kinds, forms } = JSON.parse(files.get(FORMS));
   const byId = new Map(forms.map((form) => [form.id, form]));
   const kindIds = new Set(kinds.map(({ id }) => id));
   if (byId.size < forms.length) problems.push(`an id is listed twice: ${forms.map(({ id }) => id).filter((id, index, all) => all.indexOf(id) !== index).join(', ')}`);
 
-  const before = base.has(FORMS) ? JSON.parse(base.get(FORMS)) : { kinds: [], forms: [] };
-  for (const { id } of before.kinds) if (!kindIds.has(id)) problems.push(`the kind ${id} is gone. Keep every id`);
-  for (const old of before.forms) {
+  const before = { kinds: new Set(), forms: new Map() };
+  for (const text of base.has(FORMS) ? [base.get(FORMS), ...past] : past) {
+    const old = JSON.parse(text);
+    for (const { id } of old.kinds) before.kinds.add(id);
+    for (const { id, count, p1 } of old.forms) {
+      const known = before.forms.get(id);
+      before.forms.set(id, { id, count: Math.max(count, known?.count ?? 0), p1: Math.max(p1, known?.p1 ?? 0) });
+    }
+  }
+  for (const id of before.kinds) if (!kindIds.has(id)) problems.push(`the kind ${id} is gone. Keep every id`);
+  for (const old of before.forms.values()) {
     const form = byId.get(old.id);
     if (!form) problems.push(`${old.id} is gone. Keep the entry; use merged_into when another one covers it`);
     else for (const count of ['count', 'p1']) if (form[count] < old[count]) problems.push(`${old.id}: ${count} fell from ${old[count]} to ${form[count]}`);

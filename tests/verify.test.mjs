@@ -106,6 +106,25 @@ test('uncommitted code is checked and never recorded, and an uncommitted documen
   assert.equal(records().length, 1);
 });
 
+test('a run beside this one cannot answer for its tests', (t) => {
+  // While the first run is between its tests and the look at their names, another one passes the test that it skipped.
+  const command = JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8')).scripts.test;
+  const { put, cite, commit, verify } = makeProject(t, { scripts: { test: `${command} && node beside.mjs` } });
+  put('tests/a.test.mjs', "import test from 'node:test';\ntest('it runs', () => {});\ntest('it holds', { skip: !process.env.BESIDE }, () => {});");
+  put('beside.mjs', `import { spawnSync } from 'node:child_process';
+if (process.env.BESIDE) process.exit();
+const env = { ...process.env, BESIDE: '1' };
+delete env.SB_PASSED_TESTS;
+const { status } = spawnSync(process.execPath, ['scripts/verify.mjs', '--tests'], { env });
+const plain = spawnSync('pnpm run test', { shell: true, env });
+process.exit(status || plain.status);`);
+  cite(HERE + 'tests/a.test.mjs > it holds');
+  commit();
+  const run = verify();
+  assert.equal(run.status, 1, run.stdout + run.stderr);
+  assert.match(run.stdout, /rests on tests that did not pass here:\n {2}race\/a/);
+});
+
 test('nothing is recorded for code that the steps did not see as it is', (t) => {
   const write = (text) => `node -e "require('fs').writeFileSync('src/a.ts', '${text}')"`;
   const taken = makeProject(t, { scripts: { check: write('two'), build: write('one') } });

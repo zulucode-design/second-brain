@@ -20,7 +20,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 import { SAMPLES, loadRules, newExceptions, newHits, samples } from './guard/check.mjs';
-import { checkForms, describe, guide } from './guard/forms.mjs';
+import { FORMS, checkForms, describe, guide } from './guard/forms.mjs';
 import { commit, git, readTrees } from './guard/tree.mjs';
 
 function runRulesOf(ref, options) {
@@ -51,6 +51,10 @@ const merging = () => {
     return [];
   }
 };
+
+/** The list of known mistakes as each commit after `base` left it. */
+const pastLists = (base, tip) => git(['log', '--format=%H', '--full-history', `${base}..${tip}`, '--', `:/${FORMS}`]).toString().split('\n')
+  .filter((sha) => sha && git(['ls-tree', '--full-tree', sha, FORMS]).length).map((sha) => git(['show', `${sha}:${FORMS}`]).toString());
 
 async function run() {
   const { values: options, positionals } = parseArgs({
@@ -88,7 +92,7 @@ async function run() {
 
   const found = rules.map((rule) => ({ rule, hits: newHits(rule, files, before) })).filter(({ hits }) => hits.length);
   const problems = found.filter(({ rule }) => !rule.warning);
-  const forms = checkForms(files, before, all);
+  const forms = checkForms(files, before, all, pastLists(base, options.head ? head : 'HEAD'));
   const failed = problems.length > 0 || forms.length > 0;
   if (options.json) {
     const list = (groups) => groups.flatMap(({ rule, hits }) => hits.map((hit) => ({ ...hit, forms: rule.forms, say: rule.say })));

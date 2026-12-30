@@ -255,6 +255,36 @@ test('the list may grow, and nothing in it may be lost', () => {
   assert.match(checkForms(tree({}), listed(two)).join(), /missing/);
 });
 
+test('what a commit of the branch added to the list stays too', (t) => {
+  const { git, put, commit, guard } = makeRepository(t);
+  const list = JSON.parse(git('show', `HEAD:${FORMS}`));
+  const save = ({ kinds = [], forms = [] }) => put(FORMS, JSON.stringify({ kinds: [...list.kinds, ...kinds], forms: [...list.forms, ...forms] }));
+  const added = { kinds: [{ id: 'new-kind' }], forms: [form('new-kind/a', { count: 5, ...block('none', ['gate:review']) })] };
+  save(added);
+  commit('add');
+  const says = (args, expected) => {
+    const { status, stdout, stderr } = guard(...args);
+    assert.equal(status, expected ? 1 : 0, stdout + stderr);
+    if (expected) assert.match(stdout, expected);
+  };
+  says([]);
+  save({ kinds: added.kinds });
+  says([], /new-kind\/a is gone/);
+  git('add', '-A');
+  says(['--staged'], /new-kind\/a is gone/);
+  save({ kinds: added.kinds, forms: [{ ...added.forms[0], count: 4 }] });
+  says([], /count fell from 5 to 4/);
+  save({});
+  // Also when it is committed, and more came after it.
+  const removed = commit('remove');
+  put('docs/a.md', 'x');
+  commit('more');
+  says([], /the kind new-kind is gone/);
+  says(['--head', removed], /new-kind\/a is gone/);
+  rmSync(join(git('rev-parse', '--show-toplevel'), FORMS));
+  says([], /forms\.json is missing/);
+});
+
 test('a form must show in the guide', () => {
   const lost = (more, paths) => checkForms(listed([form('race/a', more)]), tree({}), paths).join();
   for (const more of [{ title: '' }, { rule: '' }, { globs: [] }]) assert.match(lost(more), /it needs a title, a rule and the files/);
@@ -573,6 +603,9 @@ test('the push hook checks each pushed commit and asks review.py for this reposi
   assert.deepEqual(push(ours, zeros, '4'), [0, null], 'deleting a branch pushes no code');
   put(B, write);
   assert.deepEqual(push(ours, commit('bad')), [1, null], 'the guard comes first');
+  rmSync(join(home, 'sb-sol/review.py'));
+  assert.deepEqual(push(ours, base), [1, null], 'without the review script nothing says that the commit was reviewed');
+  assert.deepEqual(push('https://github.com/zulucode-design/second-brain-kiro.git', base), [0, null]);
 });
 
 test('the commit hook runs the guard, and installing sets it up only at the root of a checkout', (t) => {
