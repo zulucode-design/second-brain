@@ -208,7 +208,7 @@ fn prune_versions(dir: &Path, max: u32) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{force_snapshot, get_version, list_versions, maybe_snapshot};
+    use super::{force_snapshot, get_version, list_versions};
     use std::fs;
     use uuid::Uuid;
 
@@ -263,7 +263,7 @@ mod tests {
         let vault =
             std::env::temp_dir().join(format!("helixnotes-history-test-{}", Uuid::new_v4()));
         let vault_path = vault.to_string_lossy();
-        maybe_snapshot(&vault_path, "one", "text", 0);
+        super::maybe_snapshot(&vault_path, "one", "text", 0);
         force_snapshot(&vault_path, "two", "text", 0).unwrap();
         let files: Vec<_> = walkdir::WalkDir::new(&vault)
             .into_iter()
