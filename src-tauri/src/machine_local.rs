@@ -562,8 +562,7 @@ fn move_path(source: &Path, destination: &Path) -> Result<(), String> {
         let _ = remove_any(source);
         return Ok(());
     }
-    #[expect(clippy::disallowed_methods, reason = "the name was free just above")]
-    if std::fs::rename(source, destination).is_ok() {
+    if crate::durable::rename_new(source, destination).is_ok() {
         return Ok(());
     }
     move_by_copy(source, destination)
@@ -571,14 +570,10 @@ fn move_path(source: &Path, destination: &Path) -> Result<(), String> {
 
 /// The destination gets its name once all of it is there: `move_path` takes one that exists for a
 /// finished move, and deletes the source.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the caller has looked that the name is free"
-)]
 fn move_by_copy(source: &Path, destination: &Path) -> Result<(), String> {
     let copy = destination.with_file_name(crate::durable::temporary_name());
     copy_recursively(source, &copy)
-        .and_then(|()| std::fs::rename(&copy, destination))
+        .and_then(|()| crate::durable::rename_new(&copy, destination))
         .inspect_err(|_| {
             let _ = remove_any(&copy);
         })
@@ -614,6 +609,37 @@ fn copy_recursively(source: &Path, destination: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another window of the app has moved it after this one has looked.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn state_that_appears_meanwhile_is_not_replaced() {
+        use crate::fault_sweep::libc_hooks::{watch, Fault};
+        let act = |step: &str| {
+            let Some((from, to)) = step.split_once(" -> ") else {
+                return;
+            };
+            if ["rename ", "publish "]
+                .iter()
+                .any(|how| from.starts_with(how))
+            {
+                std::fs::write(to, "theirs").unwrap();
+            }
+        };
+        for move_it in [move_path, move_by_copy] {
+            let folder =
+                std::env::temp_dir().join(format!("machine-taken-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&folder).unwrap();
+            let (old, new) = (folder.join("old.json"), folder.join("new.json"));
+            std::fs::write(&old, "ours").unwrap();
+            let roots = std::slice::from_ref(&folder);
+            let result = watch(roots, Fault::Meanwhile(act), false, || move_it(&old, &new)).result;
+            assert_eq!(std::fs::read_to_string(&new).unwrap(), "theirs");
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), "ours");
+            assert!(result.is_err());
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+    }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
