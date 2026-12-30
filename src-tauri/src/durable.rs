@@ -141,12 +141,19 @@ fn move_file(source: &Path, destination: &Path, flags: u32) -> std::io::Result<(
         fn MoveFileExW(existing_filename: *const u16, new_filename: *const u16, flags: u32) -> i32;
     }
 
-    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-    let destination: Vec<u16> = destination
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    // `std::fs` lifts the 260-character limit by itself, but this call is not made through it. Only
+    // the `\\?\` form that `canonicalize` returns is free of the limit.
+    const LONG_PATH: usize = 248;
+    let wide = |path: &Path| -> Vec<u16> {
+        let long = path.as_os_str().encode_wide().count() >= LONG_PATH;
+        let folder = path.parent().filter(|_| long);
+        let path = match (folder.map(Path::canonicalize), path.file_name()) {
+            (Some(Ok(folder)), Some(name)) => folder.join(name),
+            _ => path.to_path_buf(),
+        };
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    };
+    let (source, destination) = (wide(source), wide(destination));
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_SHARING_VIOLATION: i32 = 32;
 
@@ -226,6 +233,22 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read(&free).unwrap(), b"new");
         assert!(!source.exists());
         assert_eq!(entries(&dir), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_path_over_the_windows_limit_is_no_obstacle() {
+        let dir = scratch();
+        let deep = dir.join("d".repeat(150)).join("e".repeat(150));
+        std::fs::create_dir_all(&deep).unwrap();
+        let (copy, note) = (deep.join("copy"), deep.join("note.md"));
+        std::fs::write(&copy, b"old").unwrap();
+
+        publish_new(&copy, &note).unwrap();
+        assert_eq!(std::fs::read(&note).unwrap(), b"old");
+        replace(&note, b"new", Mode::Shared).unwrap();
+        assert_eq!(std::fs::read(&note).unwrap(), b"new");
+        assert_eq!(entries(&deep), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
