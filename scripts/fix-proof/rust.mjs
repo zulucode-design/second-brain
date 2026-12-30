@@ -34,13 +34,33 @@ export function split(text) {
 
 const tagged = (body) => body.map(({ line, holder: inTest }) => `${inTest === undefined ? 'P' : 'T'}${line}\n`).join('');
 
+/** Tells whether some lines, added in one piece, are whole items at the top level and not a part of an older one. */
+function itemFinder(text) {
+  let depth = 0;
+  const depths = maskRust(text).split('\n').map((line) => {
+    const start = depth;
+    let least = depth;
+    for (const char of line) {
+      if (char === '{') depth += 1;
+      else if (char === '}') least = Math.min(least, depth -= 1);
+    }
+    return { start, least, end: depth };
+  });
+  return (lines) => {
+    const range = lines.map(({ number }) => depths[number]);
+    return range.length > 0 && range[0].start === range.at(-1).end && Math.min(...range.map(({ least }) => least)) === 0;
+  };
+}
+
 /**
  * The body of `now` with the shipped code of `old`. `diff` gives the hunks between two texts as
  * [oldStart, oldCount, newStart, newCount]. A test hook stays when the block that holds it was there before.
+ * With `keepItems` the functions, types and other items that `now` added stay too, used by nothing old.
  */
-export function oldBody(now, old, diff) {
+export function oldBody(now, old, diff, keepItems) {
   const [after, before] = [split(now).body, split(old).body];
   const hunks = diff(tagged(before), tagged(after));
+  const isItem = itemFinder(now);
   const added = new Set(hunks.flatMap(([, , start, count]) => after.slice(start, start + count).map(({ number }) => number)));
   const lines = [];
   let from = 0;
@@ -48,9 +68,13 @@ export function oldBody(now, old, diff) {
     lines.push(...before.slice(from, start).map(({ line }) => line));
     const shipped = before.slice(start, start + count).filter((entry) => entry.holder === undefined).map(({ line }) => line);
     const arrived = after.slice(newStart, newStart + newCount);
+    from = start + count;
+    if (keepItems && !count && isItem(arrived)) {
+      lines.push(...arrived.map(({ line }) => line));
+      continue;
+    }
     const hooks = arrived.filter((entry) => entry.holder !== undefined && !added.has(entry.holder)).map(({ line }) => line);
     lines.push(...(arrived[0]?.holder === undefined ? [...shipped, ...hooks] : [...hooks, ...shipped]));
-    from = start + count;
   }
   return [...lines, ...before.slice(from).map(({ line }) => line)].join('\n');
 }

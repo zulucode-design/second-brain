@@ -11,7 +11,8 @@
 //
 // Each fix is checked out in a temporary folder, twice. The tests its commit changed must pass there, and one of
 // those must fail on an assertion once every file that is not a test is as it was before the fix. In Rust a panic
-// of the old code counts too. Rust builds go to CARGO_TARGET_DIR or src-tauri/target, as those of `pnpm test:rust`.
+// of the old code counts too. When the tests need something the fix added, they run once more with the new files and
+// items in place but unused, so that a fix is proven by the code that was there before. Rust builds go to CARGO_TARGET_DIR or src-tauri/target, as those of `pnpm test:rust`.
 //
 // A fix without such a test says why in a trailer, `Fix-Proof: none, <reason>`. Published commits cannot change, so
 // a later commit may carry `Fix-Proof-For: <sha> none, <reason>`, or `Fix-Proof-For: <sha>` when its own tests prove
@@ -22,17 +23,20 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Checkout, run, wasInterrupted } from './fix-proof/checkout.mjs';
 import { bodyOf, buildErrors, changedTests, oldBody, readResults, testFunctions, withTests, withoutBroken } from './fix-proof/rust.mjs';
+import { missingImport, withoutImport } from './fix-proof/script.mjs';
 import { isTestFile } from './guard/source.mjs';
 import { commit, git } from './guard/tree.mjs';
 
 const MINUTE = 60_000;
 const own = (path) => fileURLToPath(new URL(path, import.meta.url));
-const TOOL = ['fix-proof.mjs', 'fix-proof/checkout.mjs', 'fix-proof/reporter.mjs', 'fix-proof/rust.mjs', 'guard/source.mjs', 'guard/tree.mjs', 'test-rust.mjs'];
+const TOOL = createHash('sha256');
+for (const name of ['fix-proof.mjs', 'fix-proof/checkout.mjs', 'fix-proof/reporter.mjs', 'fix-proof/rust.mjs', 'fix-proof/script.mjs', 'guard/source.mjs', 'guard/tree.mjs', 'test-rust.mjs']) TOOL.update(readFileSync(own(name))).update('\0');
+const VERSION = TOOL.digest('hex').slice(0, 16);
 
 const isDocument = (path) => path.startsWith('docs/') || path.endsWith('.md');
 const isRust = (path) => path.startsWith('src-tauri/src/') && path.endsWith('.rs');
@@ -126,12 +130,15 @@ function merge(folder, now, from, to) {
   return status === 0 ? stdout : null;
 }
 
-/** The changes a fix made to files that are not tests, each with the content it had before, tests kept. */
-function shippedChanges(folder, changes) {
-  return changes.filter(({ path }) => !isTest(path) && !isDocument(path)).map((change) => {
+/**
+ * The changes a fix made to files that are not tests, each with the content it had before, tests kept.
+ * With `keepNew` the files and the Rust items it added stay, so that only what was there before goes back.
+ */
+function shippedChanges(folder, changes, keepNew) {
+  return changes.filter(({ path, old }) => !isTest(path) && !isDocument(path) && !(keepNew && old === null)).map((change) => {
     if (!isRust(change.path) || !change.old || !change.now) return { ...change, differs: true };
     const now = lf(change.now);
-    const body = oldBody(now, lf(change.old), diffIn(folder));
+    const body = oldBody(now, lf(change.old), diffIn(folder), keepNew);
     return { ...change, body, differs: body !== bodyOf(now) };
   }).filter(({ differs }) => differs);
 }
@@ -173,7 +180,32 @@ function testEnvironment(root) {
   return { ...env, CARGO_TARGET_DIR: resolve(process.env.CARGO_TARGET_DIR || join(root, 'src-tauri/target')), CARGO_TERM_COLOR: 'never', RUST_BACKTRACE: '0' };
 }
 
+/** Runs test files of the checkout. `broken` tells of a file that could not be loaded, and `errors` why. */
+async function runFiles(checkout, files, env) {
+  const { output, timeout } = await run(process.execPath, ['--test', `--test-reporter=${pathToFileURL(own('fix-proof/reporter.mjs'))}`, '--test-reporter-destination=stdout', ...files], { cwd: checkout.tree, env, limit: 5 * MINUTE });
+  if (timeout) return { stopped: 'timeout', detail: 'the run took longer than 5 minutes' };
+  const lines = output.split('\n').filter((line) => line.startsWith('{"')).map((line) => JSON.parse(line));
+  const errors = lines.filter(({ stderr }) => stderr).map(({ stderr }) => stderr).join('');
+  const results = lines.filter(({ result, file }) => result && !file);
+  const broken = lines.some(({ file, result }) => file && result === 'failed');
+  const detail = firstLine(errors.match(/^(?:\w*Error\b.*|error: .*)$/m)?.[0] ?? (errors || output));
+  if (/ERR_MODULE_NOT_FOUND.*Cannot find package/.test(errors)) return { stopped: 'packages', detail };
+  return { ...(!results.length && broken ? { stopped: 'import' } : { results }), broken, detail, errors };
+}
+
+/** Takes an import out of the test files of the checkout, and tells whether any had it. */
+function dropImports(checkout, files, missing) {
+  return missing && files.map((path) => {
+    const target = join(checkout.tree, path);
+    const text = readFileSync(target, 'utf8');
+    const kept = withoutImport(text, missing);
+    writeFileSync(target, kept);
+    return kept !== text;
+  }).some(Boolean);
+}
+
 // Both runners return { results } with one entry for each test, or { stopped, detail } when no test could run.
+// With `narrow` they take the tests that need what is missing out of the checkout, and run the others.
 const runners = {
   node: {
     select: (changes, prover) => {
@@ -182,27 +214,28 @@ const runners = {
       const paths = shared ? git(['ls-tree', '--full-tree', '--name-only', '-z', prover, 'tests/']).toString().split('\0') : changes.filter(({ now }) => now !== null).map(({ path }) => path);
       return paths.filter(isNodeTest);
     },
-    async run(checkout, files, env) {
-      const { output, timeout } = await run(process.execPath, ['--test', `--test-reporter=${pathToFileURL(own('fix-proof/reporter.mjs'))}`, '--test-reporter-destination=stdout', ...files], { cwd: checkout.tree, env, limit: 5 * MINUTE });
-      if (timeout) return { stopped: 'timeout', detail: 'the run took longer than 5 minutes' };
-      const lines = output.split('\n').filter((line) => line.startsWith('{"')).map((line) => JSON.parse(line));
-      const errors = lines.filter(({ stderr }) => stderr).map(({ stderr }) => stderr).join('');
-      const results = lines.filter(({ result, file }) => result && !file);
-      const broken = lines.some(({ file, result }) => file && result === 'failed');
-      const detail = firstLine(errors.match(/^(?:\w*Error\b.*|error: .*)$/m)?.[0] ?? (errors || output));
-      if (/ERR_MODULE_NOT_FOUND.*Cannot find package/.test(errors)) return { stopped: 'packages', detail };
-      if (!results.length && broken) return { stopped: 'import', detail };
-      return { results, broken: broken && detail };
+    async run(checkout, files, env, narrow) {
+      let result = await runFiles(checkout, files, env);
+      let hidden;
+      for (let round = 0; narrow && result.broken && round < 5; round += 1) {
+        if (!dropImports(checkout, files, missingImport(result.errors))) break;
+        hidden ??= result.detail;
+        result = await runFiles(checkout, files, env);
+      }
+      if (!hidden) return result;
+      if (result.stopped) return { ...result, detail: hidden };
+      // `assert.throws` with a pattern reports the ReferenceError of a name taken out as a failed assertion.
+      return { hidden, kind: 'import', results: result.results.map((entry) => ({ ...entry, assertion: entry.assertion && !/ is not defined/.test(entry.message) })) };
     },
   },
   rust: {
     select: (changes) => changes.filter(({ path, now }) => isRust(path) && now !== null).flatMap(({ path, now, old }) => changedTests(path, lf(now), old ? lf(old) : '')),
-    async run(checkout, names, env, fixIsOut) {
+    async run(checkout, names, env, narrow) {
       const cargo = (args, limit) => run(process.execPath, [own('test-rust.mjs'), ...(process.platform === 'win32' ? [] : ['--lib']), '--offline', ...args], { cwd: checkout.tree, env, limit });
       let build = await cargo(['--no-run'], 25 * MINUTE);
       let hidden;
       // Each stage of the compiler can bring new errors, so this takes a few rounds at most.
-      for (let round = 0; fixIsOut && build.code > 0 && !build.timeout && round < 5; round += 1) {
+      for (let round = 0; narrow && build.code > 0 && !build.timeout && round < 5; round += 1) {
         const left = dropBroken(checkout, names, buildErrors(build.output));
         if (!left.length) break;
         hidden ??= firstError(build.output);
@@ -221,7 +254,7 @@ const runners = {
       // The tests were built on the old code, so what they lack is ruled out, and a panic in the app or in a crate
       // it calls is the old code's own: many a fix here is for such a panic. Only a returned error is no proof.
       const results = readResults(output).map((result) => ({ ...result, assertion: result.should || Boolean(result.at) }));
-      return code !== 0 && !results.some(({ result }) => result === 'failed') ? { stopped: 'died', detail: firstLine(output.match(/^error: test failed.*|^.*\(signal: .*$/m)?.[0] ?? output) } : { results, hidden };
+      return code !== 0 && !results.some(({ result }) => result === 'failed') ? { stopped: 'died', detail: firstLine(output.match(/^error: test failed.*|^.*\(signal: .*$/m)?.[0] ?? output) } : { results, hidden, kind: 'compile' };
     },
   },
 };
@@ -261,16 +294,34 @@ const ADVICE = {
   none: 'Add a test that fails without the fix.',
   'not-run': 'If the test is for another system, say in the reason where it was seen to fail without the fix.',
   passes: 'The test does not reach the defect. Start it from the state that broke, through the code the app runs. If the fix acts on another system only, say in the reason where the test was seen to fail.',
+  'new-only': 'So the test reaches only the new helper, and nothing shows that the app uses it. Test through code that was there before: the command, worker or controller.',
   broken: 'Make the tests of the commit pass first.',
   error: 'That is an accident or a missing function, not an assertion. Test through code that was there before. Where the old code throws and must not, assert that with `assert.doesNotThrow` or `assert.doesNotReject`. In Rust, `unwrap` what the test returns now.',
   covered: 'Take the fix out by hand and see the test fail, then say so in the reason.',
 };
 
+const no = (kind, reason) => ({ kind, reason });
+
+/** What a run without the fix shows. `passed` holds the tests that pass with it. */
+function judge(without, passed, keepNew) {
+  if (without.stopped) {
+    const kind = without.stopped === 'packages' ? 'import' : without.stopped;
+    return no(kind, `without the fix, ${STOPPED[kind](without.detail)}`);
+  }
+  const failed = without.results.filter(({ key, result }) => result === 'failed' && passed.has(key));
+  const red = failed.find(({ assertion }) => assertion);
+  if (red) return { proven: true, test: red.name, message: `${firstLine(red.message)}${red.at ? ` (${red.at})` : ''}` };
+  if (without.hidden) return no(without.kind, `some of its tests need something the fix added (${without.hidden}), and no other test fails on an assertion without it`);
+  if (failed.length) return no(failed[0].timeout ? 'timeout' : 'error', `without the fix, "${failed[0].name}" fails: ${firstLine(failed[0].message)}`);
+  if (without.broken) return no('import', `without the fix, ${STOPPED.import(without.detail)}`);
+  if (keepNew) return no('new-only', 'its tests need something the fix added, and pass while the code that was there before is as it was');
+  return no('passes', `the tests it changed also pass without the fix (${without.results.length} run)`);
+}
+
 /** Whether the tests that `prover` changed fail without the fix `sha`. */
 async function prove(checkout, sha, prover, env) {
   const changes = readChanges(prover);
-  const shipped = shippedChanges(checkout.folder, readChanges(sha));
-  const no = (kind, reason) => ({ kind, reason });
+  const fix = readChanges(sha);
   const misses = [];
   for (const [language, { select, run: runTests }] of Object.entries(runners)) {
     const tests = select(changes, prover);
@@ -289,29 +340,27 @@ async function prove(checkout, sha, prover, env) {
         : kept.results.length ? no('skipped', 'each test it changed is skipped') : no('not-run', `none of the tests it changed runs on ${process.platform}`));
       continue;
     }
-    const obstacle = takeOut(checkout, shipped, prover);
-    if (obstacle) return no('covered', `the fix cannot be taken out, because ${obstacle}`);
-    const without = await runTests(checkout, tests, env, true);
-    if (without.stopped) {
-      misses.push(no(without.stopped === 'packages' ? 'import' : without.stopped, `without the fix, ${STOPPED[without.stopped === 'packages' ? 'import' : without.stopped](without.detail)}`));
-      continue;
+    // First everything goes back. When the tests then need what the fix added, new files and items stay, unused
+    // by the old code, which tells a test of the app from one that only reaches the new helper. Those may lean on
+    // code that went back, so at last they go as well.
+    let miss;
+    for (const { keepNew, narrow } of [{}, { keepNew: true, narrow: true }, { narrow: true }]) {
+      if (narrow) checkout.fill(prover);
+      const obstacle = takeOut(checkout, shippedChanges(checkout.folder, fix, keepNew), prover);
+      if (obstacle) return no('covered', `the fix cannot be taken out, because ${obstacle}`);
+      const result = judge(await runTests(checkout, tests, env, narrow), passed, keepNew);
+      if (result.proven) return { ...result, language };
+      miss = result.kind === 'new-only' || !miss ? result : miss;
+      if (!['compile', 'import'].includes(result.kind)) break;
     }
-    const failed = without.results.filter(({ key, result }) => result === 'failed' && passed.has(key));
-    const red = failed.find(({ assertion }) => assertion);
-    if (red) return { proven: true, language, test: red.name, message: `${firstLine(red.message)}${red.at ? ` (${red.at})` : ''}` };
-    if (failed.length) misses.push(no(failed[0].timeout ? 'timeout' : 'error', `without the fix, "${failed[0].name}" fails: ${firstLine(failed[0].message)}`));
-    else if (without.hidden) misses.push(no('compile', `without the fix, some of its tests do not build (${without.hidden}) and the others pass`));
-    else if (without.broken) misses.push(no('import', `without the fix, ${STOPPED.import(without.broken)}`));
-    else misses.push(no('passes', `the tests it changed also pass without the fix (${without.results.length} run)`));
+    misses.push(miss);
   }
   return misses[0] ? { ...misses[0], reason: misses.map(({ reason }) => reason).join('; ') } : no('none', 'it changes no test');
 }
 
 function proofFile(sha, prover) {
-  const tool = createHash('sha256');
-  for (const name of TOOL) tool.update(readFileSync(own(name))).update('\0');
   const folder = join(resolve(git(['rev-parse', '--git-common-dir']).toString().trim()), 'sb-fix-proof');
-  return join(folder, `${sha}${prover === sha ? '' : `-by-${prover}`}-${process.platform}-${tool.digest('hex').slice(0, 16)}.json`);
+  return join(folder, `${sha}${prover === sha ? '' : `-by-${prover}`}-${process.platform}-${VERSION}.json`);
 }
 function readProof(path) {
   try {
@@ -381,6 +430,9 @@ async function main() {
           if (wasInterrupted()) throw error;
           result = { unchecked: true, reason: `could not check: ${error.message}` };
         }
+        // The folder is gone after the run, and its path says nothing.
+        const plain = (text) => text.replaceAll(join(work().tree, sep), '');
+        for (const key of ['reason', 'message']) if (result[key]) result[key] = plain(result[key]);
         if (result.proven) {
           keepProof(path, result);
           proof = { ...result, by: prover === sha ? undefined : prover };

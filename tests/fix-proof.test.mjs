@@ -93,7 +93,7 @@ test('a test that passes without the fix, a skipped one and none at all prove no
   assert.deepEqual(verdicts, ['passes', 'skipped', 'none', 'broken']);
 });
 
-test('a missing export, a missing file and an error that is no assertion prove nothing', (t) => {
+test('a missing export, a test of a new file only and an error that is no assertion prove nothing', (t) => {
   const { commit, prove } = makeRepo(t);
   commit('fix: new export', { 'src/add.mjs': `${RIGHT}export const sum = add;\n`, 'tests/add.test.mjs': testOf('sum(1, 2)', 3).replace('{ add }', '{ sum }') });
   commit('fix: new file', { 'src/add.mjs': `${WRONG}export const sum = add;\n`, 'src/two.mjs': RIGHT, 'tests/two.test.mjs': testOf('add(1, 2)', 3).replace('add.mjs', 'two.mjs') });
@@ -101,9 +101,21 @@ test('a missing export, a missing file and an error that is no assertion prove n
   commit('fix: throws', { 'src/two.mjs': 'export const add = (a, b) => b?.length;\n', 'tests/two.test.mjs': testOf('add(1)', 'undefined').replace('add.mjs', 'two.mjs') });
   const { status, report, verdicts } = prove();
   assert.equal(status, 1);
-  assert.deepEqual(verdicts, ['import', 'import', 'proven', 'error']);
+  assert.deepEqual(verdicts, ['import', 'new-only', 'proven', 'error']);
   assert.match(report.commits[0].reason, /does not provide an export named 'sum'/);
   assert.match(report.commits[0].advice, /`refactor`/);
+});
+
+test('tests of what the fix added do not hide the test beside them, nor count as proof', (t) => {
+  const { commit, prove } = makeRepo(t);
+  const beside = (call, imports) => testOf(call, 3).replace("import { add } from '../src/add.mjs';", imports).replace('it adds', 'the sum');
+  const both = "import {\n  add,\n  sum,\n} from '../src/add.mjs';\nimport { two } from '../src/two.mjs';";
+  const added = "test('sum', () => assert.throws(() => sum(two), /no second/));\n";
+  commit('fix: beside', { 'src/add.mjs': `${RIGHT}export const sum = () => { throw new Error('no second'); };\n`, 'src/two.mjs': 'export const two = 2;\n', 'tests/add.test.mjs': beside('add(1, 2)', both) + added });
+  commit('fix: only an export', { 'src/two.mjs': 'export const two = 2;\nexport const four = () => { throw new Error("no second"); };\n', 'tests/four.test.mjs': beside('add(3, 0)', "import { add } from '../src/add.mjs';\nimport { four } from '../src/two.mjs';") + added.replace('sum(two)', 'four()') });
+  const { report, verdicts } = prove();
+  assert.deepEqual(verdicts, ['proven', 'import'], JSON.stringify(report.commits, null, 1));
+  assert.equal(report.commits[0].test, 'the sum');
 });
 
 test('a changed sample counts for the tests that read it', (t) => {
@@ -230,15 +242,22 @@ test('a Rust fix is taken out from under the tests in its own file', (t) => {
   commit('fix: helper', crate(`${added}pub fn sum(a: i32, b: i32) -> i32 {\n    add(a, b)\n}\n`, zero + three + rustTest('six', 'assert_eq!(sum(3, 3), 6);')));
   commit('fix: ignored', crate(added, zero + three + rustTest('seven', 'assert_eq!(add(3, 4), 7);').replace('#[test]', '#[test]\n    #[ignore]')));
   // The test of a new helper does not build without the fix, and does not hide the test beside it.
-  const beside = `    use super::twice as double;\n${rustTest('eight', 'assert_eq!(add(4, 4), double(4));')}${rustTest('nine', 'assert_eq!(add(1, 1), 0, "add is off");')}`;
-  commit('fix: beside', crate(`${added.replace('a + b', 'a - b')}pub fn twice(a: i32) -> i32 {\n    a * 2\n}\n`, beside.replace('double(4)', 'double(0)')));
+  const beside = `    use super::twice as double;\n${rustTest('eight', 'assert_eq!(add(4, 4), double(0));')}${rustTest('nine', 'assert_eq!(add(1, 1), 0);')}`;
+  commit('fix: beside', crate(`${added.replace('a + b', 'a - b')}pub fn twice(a: i32) -> i32 {\n    a * 2\n}\n`, beside));
+  // The test uses a constant the fix added, and the code around it is the old code.
+  commit('fix: constant', crate(`const LIMIT: i32 = 7;\n\n${added.replace('a + b', '(a - b).min(LIMIT)')}`, rustTest('limit', 'assert_eq!(add(20, 1), LIMIT);')));
   commit('fix: panic', crate('pub fn add(a: i32, b: i32) -> i32 {\n    a.saturating_add(b)\n}\n', rustTest('ten', 'add(i32::MIN, 1);')));
+  commit('fix: signature', crate(added.replace('b: i32)', 'b: i32, c: i32)').replace('a + b', 'a + b + c'), rustTest('three', 'assert_eq!(add(1, 1, 1), 3);')));
+  // Its changed signature stops one test from building, and the other still shows the fix.
+  const half = (body) => `pub fn half(a: i32) -> i32 {\n    ${body}\n}\n`;
+  commit('feat: half', crate(added + half('a'), rustTest('three', 'assert_eq!(add(1, 2), 3);')));
+  commit('fix: half', crate(added.replace('b: i32)', 'b: i32, c: i32)').replace('a + b', 'a + b + c') + half('a / 2'), rustTest('three', 'assert_eq!(add(1, 1, 1), 3);') + rustTest('halves', 'assert_eq!(half(4), 2);')));
   const { status, report, verdicts } = prove();
   assert.equal(status, 1);
-  assert.deepEqual(verdicts, ['proven', 'passes', 'compile', 'skipped', 'proven', 'proven'], JSON.stringify(report.commits, null, 1));
-  assert.match(report.commits[4].message, /add is off/);
+  assert.deepEqual(verdicts, ['proven', 'passes', 'new-only', 'skipped', 'proven', 'proven', 'proven', 'compile', 'proven'], JSON.stringify(report.commits, null, 1));
+  assert.equal(report.commits[8].test, 'tests::halves');
   assert.equal(report.commits[0].test, 'tests::three');
-  assert.match(report.commits[2].reason, /cannot find function `sum`/);
+  assert.match(report.commits[7].reason, /this function takes 2 arguments but 3/);
 });
 
 test('what this machine cannot build is reported apart from what is unproven', (t) => {
