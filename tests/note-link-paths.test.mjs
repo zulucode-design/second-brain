@@ -15,7 +15,10 @@ const { code } = await transformWithEsbuild(source, 'paths.ts', {
 const {
   assetSourceToMarkdown,
   assetUrlToLocalPath,
+  followFolder,
+  followFolderKeys,
   isExternalNotePath,
+  movedFolder,
   normalizeLocalAssetPath,
   resolvePathFromFile,
   resolveVaultFilePath,
@@ -144,4 +147,44 @@ test('a renamed note keeps the file name the backend gave it, not its title (#21
   assert.equal(withRenamedFile('Areas/Old.md', 'C:\\Vault\\Areas\\a-b.md'), 'Areas/a-b.md');
   // `$&` in a name is text, not a replacement pattern.
   assert.equal(withRenamedFile('Old.md', '/vault/Price $& tax.md'), 'Price $& tax.md');
+});
+
+test('a renamed notebook is followed in what is kept by path, and nothing else is (#307)', () => {
+  for (const [from, to, sep] of [
+    ['/v/Projects/Kit', '/v/Projects/A longer name', '/'],
+    ['C:\\v\\Projects\\Kit', 'C:\\v\\Projects\\Set', '\\']
+  ]) {
+    assert.equal(followFolder(from, from, to), to);
+    assert.equal(followFolder(`${from}${sep}Deep${sep}One.md`, from, to), `${to}${sep}Deep${sep}One.md`);
+    // Its name only starts the same.
+    assert.equal(followFolder(`${from}chen${sep}One.md`, from, to), `${from}chen${sep}One.md`);
+    assert.deepEqual(
+      followFolderKeys({ [`${from}${sep}One.md`]: 0, [`${from}.md`]: 1, [from]: 2 }, from, to),
+      { [`${to}${sep}One.md`]: 0, [`${from}.md`]: 1, [to]: 2 }
+    );
+    const deep = `${sep}Deep${sep}One.md`;
+    assert.equal(movedFolder(from, from + deep, to + deep), to);
+  }
+});
+
+test('the sidebar follows a notebook that is renamed as it does one that is moved (#307)', async () => {
+  const sidebar = await readFile(new URL('../src/lib/components/Sidebar.svelte', import.meta.url), 'utf8');
+  const body = (name) => {
+    const start = sidebar.indexOf(`function ${name}(`);
+    return start < 0 ? '' : sidebar.slice(start, sidebar.indexOf('\n\t}\n', start));
+  };
+  const follow = body('followNotebook');
+  assert.match(follow, /\$collapsedNotebooks = \$collapsedNotebooks\.map\(p => followFolder\(p, oldPath, newPath\)\)/);
+  assert.match(follow, /\$notebookOrder = followFolderKeys\(\$notebookOrder, oldPath, newPath\)/);
+  assert.match(follow, /\$noteOrder = followFolderKeys\(\$noteOrder, oldPath, newPath\)/);
+  assert.match(follow, /\$activeNotebook\.path\) selectAllNotes\(\)/);
+
+  // After the rename has worked, and before the list is read again.
+  const rename = body('handleRename');
+  const steps = ['await renameNotebook(', 'followNotebook(nb.path, renamedPath)', 'await refresh()'].map((step) => rename.indexOf(step));
+  assert.ok(steps[0] > 0 && steps[1] > steps[0] && steps[2] > steps[1], `steps at ${steps}`);
+  assert.match(rename, /movedFolder\(nb\.path, activePath!, newNotePath\)/);
+  for (const move of ['nestNotebook', 'handleNotebookReorder']) {
+    assert.match(body(move), /followNotebook\(srcPath, \w+\)/);
+  }
 });

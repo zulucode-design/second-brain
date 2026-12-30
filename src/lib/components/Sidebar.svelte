@@ -23,6 +23,7 @@
 		noteOrder,
 		unfiledNotes
 	} from '$lib/stores/app';
+	import { followFolder, followFolderKeys, isDescendant, movedFolder } from '$lib/utils/paths';
 	import { getNotebooks, getAllTags, createNotebook, deleteNotebook, renameNotebook, moveNotebook, getNotebookIcons, setNotebookIcon, saveAttachment, getQuickAccess, addQuickAccess, removeQuickAccess, emptyTrash, moveNote, countRootNotes } from '$lib/api';
 	import { open as openDialog } from '@tauri-apps/plugin-dialog';
 	import { readFile } from '@tauri-apps/plugin-fs';
@@ -84,7 +85,6 @@
 	const parentOf = (p: string) => { const i = lastSep(p); return i < 0 ? '' : p.slice(0, i); };
 	const baseOf = (p: string) => p.slice(lastSep(p) + 1);
 	const joinPath = (parent: string, name: string) => parent + (parent.includes('\\') ? '\\' : '/') + name;
-	const isDescendant = (child: string, anc: string) => child.startsWith(anc + '/') || child.startsWith(anc + '\\');
 	const relativeOf = (path: string) => {
 		const normalizedPath = norm(path);
 		const vault = norm($appConfig?.active_vault ?? '');
@@ -329,12 +329,10 @@
 
 	/** Follow a notebook that now has another path, in what the sidebar keeps by path. */
 	function followNotebook(oldPath: string, newPath: string) {
-		const follow = (p: string) => p === oldPath || isDescendant(p, oldPath) ? newPath + p.slice(oldPath.length) : p;
-		$collapsedNotebooks = $collapsedNotebooks.map(follow);
-		const followKeys = (order: Record<string, number>) => Object.fromEntries(Object.entries(order).map(([p, position]) => [follow(p), position]));
-		$notebookOrder = followKeys($notebookOrder);
-		$noteOrder = followKeys($noteOrder);
-		if ($activeNotebook && follow($activeNotebook.path) !== $activeNotebook.path) selectAllNotes();
+		$collapsedNotebooks = $collapsedNotebooks.map(p => followFolder(p, oldPath, newPath));
+		$notebookOrder = followFolderKeys($notebookOrder, oldPath, newPath);
+		$noteOrder = followFolderKeys($noteOrder, oldPath, newPath);
+		if ($activeNotebook && followFolder($activeNotebook.path, oldPath, newPath) !== $activeNotebook.path) selectAllNotes();
 	}
 
 	async function handleRename(nb: NotebookEntry) {
@@ -353,7 +351,7 @@
 					'Renaming the notebook',
 					() => renameNotebook(nb.path, editValue.trim(), activePath),
 				);
-				renamedPath = newNotePath && newNotePath.slice(0, nb.path.length - activePath!.length);
+				renamedPath = newNotePath && movedFolder(nb.path, activePath!, newNotePath);
 			} else {
 				renamedPath = (await renameNotebook(nb.path, editValue.trim())).path;
 			}
