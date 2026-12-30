@@ -29,14 +29,6 @@ fn after_a_kill<T: AsRef<str>>(kind: &str, files: &[T], why: &'static str) -> Ve
         .collect()
 }
 
-fn twice(title: &str, changed: &str) -> Vec<Known> {
-    after_a_kill(
-        &format!("{title} is there twice: "),
-        &[changed],
-        "#285: the move has made the new file and not yet taken the old one",
-    )
-}
-
 fn half_done<T: AsRef<str>>(changed: &[T]) -> Vec<Known> {
     after_a_kill(
         "the operation is half done: ",
@@ -80,7 +72,6 @@ pub fn rename_note_with(more: &[Known]) {
             ("Two", &[("[[Projects/Plan|Plan]]", "[[Projects/Scheme|Scheme]]")]),
         ],
         &[
-            twice("Plan", "Projects/Scheme.md is new"),
             half_done(&[
                 "Projects/Plan.md is gone, Projects/Scheme.md is new",
                 "Areas/One.md is new, Projects/Plan.md is gone, Projects/Scheme.md is new",
@@ -138,6 +129,27 @@ fn move_note() {
     move_note_with(&[]);
 }
 
+/// Without a rename that never replaces, the note has both its names for a moment.
+#[test]
+fn move_note_by_link() {
+    let first_name = Known {
+        fault: "error: it said that it worked, but Resources/.<id>.tmp is there".into(),
+        why: "#302: the note is published, and its hidden first name could not be removed",
+    };
+    super::libc_hooks::without(&["publish"], || move_note_with(&[first_name]));
+}
+
+/// On a mount with neither that rename nor hard links.
+#[test]
+fn notes_move_where_the_filesystem_cannot_promise_to_replace_nothing() {
+    super::libc_hooks::without(&["publish", "link"], || {
+        move_note();
+        rename_note();
+        delete_note();
+        restore_note();
+    });
+}
+
 /// `more` is what else it leaves behind where a rename to another folder can fail.
 pub fn move_note_with(more: &[Known]) {
     sweep(
@@ -157,7 +169,6 @@ pub fn move_note_with(more: &[Known]) {
             ("Two", &[("[[Projects/Plan|Plan]]", "[[Resources/Plan|Plan]]")]),
         ],
         &[
-            twice("Plan", "Resources/Plan.md is new"),
             half_done(&[
                 "Projects/Plan.md is gone, Resources/Plan.md is new",
                 "Areas/One.md is new, Projects/Plan.md is gone, Resources/Plan.md is new",
@@ -298,10 +309,6 @@ pub fn delete_note_with(more: &[Known]) {
         |vault| commands::delete_note(vault.state(), vault.at("Projects/Plan.md")),
         &[],
         &[
-            twice(
-                "Plan",
-                ".helixnotes/notion/id-Plan.json is new, .helixnotes/quick_access.json is new, .helixnotes/trash/<id>_Plan.md is new",
-            ),
             half_done(&[
                 ".helixnotes/notion/id-Plan.json is new",
                 ".helixnotes/notion/id-Plan.json is new, .helixnotes/quick_access.json is new",
@@ -341,7 +348,6 @@ pub fn restore_note_with(more: &[Known]) {
         |vault| commands::restore_note(vault.state(), vault.at(TRASHED)).map(|_| ()),
         &[],
         &[
-            twice("Plan", ".helixnotes/notion/id-Plan.json is new, Projects/Plan.md is new"),
             half_done(&[
                 ".helixnotes/notion/id-Plan.json is new",
                 ".helixnotes/notion/id-Plan.json is new, .helixnotes/trash/<id>_Plan.md is gone, Projects/Plan.md is new",

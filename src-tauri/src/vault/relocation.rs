@@ -32,6 +32,23 @@ pub(crate) const DIRECTORY_MANIFEST: &str = "directory-move.json";
 /// Private name used until a directory-move manifest is complete and durable.
 const DIRECTORY_MANIFEST_TEMP: &str = "directory-move.json.tmp";
 
+/// How the name of a [`NoteMove`] begins, beside the folders of the directory moves.
+const NOTE_MOVE: &str = "note-move-";
+
+/// Written before a moved note gets its name in its new folder, and removed when its old file is
+/// gone: a start that finds this and both files, each as they were then, takes the move back.
+///
+/// Only on this machine, as the manifests are. On another one the old file may be about to go.
+#[derive(Serialize, Deserialize)]
+struct NoteMove {
+    source: OsString,
+    destination: OsString,
+    /// The hidden name that the finished copy has until it is published.
+    staged: OsString,
+    source_hash: [u8; 32],
+    copy_hash: [u8; 32],
+}
+
 #[derive(Clone)]
 pub struct DirectoryRewrite {
     pub relative_path: PathBuf,
@@ -298,7 +315,8 @@ pub fn relocate_directory(
     Ok(transaction)
 }
 
-/// Complete directory moves that were interrupted after their durable manifest was written.
+/// Complete directory moves that were interrupted after their durable manifest was written, and
+/// take back note moves that left the note in both places.
 pub fn recover_directory_relocations(vault_root: &Path) -> Vec<DirectoryRecoveryFailure> {
     let Ok(vault) = canonical_directory(vault_root, "vault path") else {
         return vec![DirectoryRecoveryFailure {
@@ -331,6 +349,16 @@ pub fn recover_directory_relocations(vault_root: &Path) -> Vec<DirectoryRecovery
             }
         };
         let transaction_dir = entry.path();
+        if entry.file_name().to_string_lossy().starts_with(NOTE_MOVE) {
+            if let Err(error) = recover_note_move(&vault, &transaction_dir) {
+                let path = transaction_dir.to_string_lossy().to_string();
+                failures.push(DirectoryRecoveryFailure {
+                    message: format!("{path}: {error}"),
+                    paths: vec![path],
+                });
+            }
+            continue;
+        }
         let manifest_path = transaction_dir.join(DIRECTORY_MANIFEST);
         if !manifest_path.is_file() {
             // Killed after reserving the directory but before the manifest became durable,
@@ -712,38 +740,65 @@ where
     // Written in full before it gets its name: a note under its own name is never half written,
     // whatever stops the app.
     let transaction_dir = create_staging_dir(&vault)?;
-    let published = write_beside(&destination_dir, &output, source_metadata.permissions())
-        .map_err(|error| format!("Could not publish relocated note: {error}"))
-        .and_then(|(staged, identity)| {
-            let destination = move_to_free_name(&staged, &destination_dir, preferred_name)
-                .inspect_err(|_| {
-                    let _ = fs::remove_file(&staged);
-                })?;
-            Ok((destination, identity))
-        });
-    let (destination, destination_identity) = match published {
+    let record = crate::machine_local::relocation_dir(&vault)
+        .map(|folder| folder.join(format!("{NOTE_MOVE}{}.json", uuid::Uuid::new_v4())));
+    let published = record.and_then(|record| {
+        let (staged, identity) =
+            write_beside(&destination_dir, &output, source_metadata.permissions())
+                .map_err(|error| format!("Could not publish relocated note: {error}"))?;
+        let copy_hash = digest(&output);
+        let destination =
+            publish_under_free_name(&staged, &destination_dir, preferred_name, |destination| {
+                let relative =
+                    |path: &Path| path.strip_prefix(&vault).unwrap_or(path).as_os_str().into();
+                write_note_move(
+                    &record,
+                    &NoteMove {
+                        source: relative(&source),
+                        destination: relative(destination),
+                        staged: relative(&staged),
+                        source_hash,
+                        copy_hash,
+                    },
+                )
+            })
+            .map_err(|error| {
+                if fs::remove_file(&staged).is_ok() {
+                    let _ = fs::remove_file(&record);
+                }
+                format!("Could not reserve relocation destination: {error}")
+            })?;
+        Ok((destination, identity, record))
+    });
+    let (destination, destination_identity, record) = match published {
         Ok(published) => published,
         Err(error) => {
             let _ = fs::remove_dir_all(&transaction_dir);
             return Err(error);
         }
     };
-    if let Err(error) = sync_directory(&destination_dir) {
-        return cleanup_before_claim_error(
-            &destination,
-            &destination_identity,
-            &transaction_dir,
-            format!("Could not sync relocation destination: {error}"),
-        );
-    }
-
-    if let Err(error) = before_source_claim(&source) {
-        return cleanup_before_claim_error(
+    // The next start needs the record as long as the copy is there beside the source.
+    let forget_if_taken_back = || {
+        if matches!(destination.try_exists(), Ok(false)) {
+            let _ = fs::remove_file(&record);
+        }
+    };
+    let take_back = |error| {
+        let result = cleanup_before_claim_error(
             &destination,
             &destination_identity,
             &transaction_dir,
             error,
         );
+        forget_if_taken_back();
+        result
+    };
+    if let Err(error) = sync_directory(&destination_dir) {
+        return take_back(format!("Could not sync relocation destination: {error}"));
+    }
+
+    if let Err(error) = before_source_claim(&source) {
+        return take_back(error);
     }
 
     let mut recovery_source = transaction_dir.join(
@@ -758,12 +813,7 @@ where
         claimed = fs::rename(&source, &recovery_source);
     }
     if let Err(error) = claimed {
-        return cleanup_before_claim_error(
-            &destination,
-            &destination_identity,
-            &transaction_dir,
-            format!("Could not claim relocation source: {error}"),
-        );
+        return take_back(format!("Could not claim relocation source: {error}"));
     }
     let verified = source
         .parent()
@@ -782,6 +832,7 @@ where
             Ok(()) => remove_owned_file(&destination, &destination_identity),
             Err(_) => Err("skipped, because the source was not recovered".to_string()),
         };
+        forget_if_taken_back();
         let _ = fs::remove_dir(&transaction_dir);
         return match (restore, cleanup) {
             (Ok(()), Ok(())) => Err(format!("{error}; the current source was preserved")),
@@ -798,6 +849,9 @@ where
     // sweeps away when it cannot be removed here.
     if let Err(error) = remove_redundant_file(&recovery_source) {
         log::warn!("Could not remove the old copy of a relocated note: {error}");
+    }
+    if let Err(error) = fs::remove_file(&record) {
+        log::warn!("Could not remove the record of a finished note move: {error}");
     }
     let _ = fs::remove_dir(&transaction_dir);
     Ok(destination)
@@ -911,13 +965,14 @@ fn write_beside(
     }
 }
 
-/// Move a whole file into a directory under its preferred name, or the first numbered one that is
-/// free. From another filesystem it is copied, and only removed there once the copy has its name.
-pub(crate) fn move_to_free_name(
+/// Move a whole file into a directory on the same filesystem, under its preferred name or the first
+/// numbered one that is free. `before` is told each name before it is tried.
+fn publish_under_free_name(
     source: &Path,
     destination_dir: &Path,
     preferred_name: &OsStr,
-) -> Result<PathBuf, String> {
+    mut before: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
     let preferred = Path::new(preferred_name);
     let stem = preferred.file_stem().unwrap_or_else(|| OsStr::new("note"));
     let extension = preferred.extension();
@@ -934,32 +989,167 @@ pub(crate) fn move_to_free_name(
             value
         };
         let destination = destination_dir.join(filename);
+        if destination.try_exists()? {
+            continue;
+        }
+        before(&destination)?;
         match crate::durable::publish_new(source, &destination) {
             Ok(()) => return Ok(destination),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error)
-                if error.kind() == io::ErrorKind::CrossesDevices
-                    && source.parent() != Some(destination_dir) =>
-            {
-                let copy = fs::metadata(source)
-                    .and_then(|metadata| {
-                        write_beside(destination_dir, &fs::read(source)?, metadata.permissions())
-                    })
-                    .map_err(|error| format!("Could not copy a note to its folder: {error}"))?
-                    .0;
-                let destination = move_to_free_name(&copy, destination_dir, preferred_name)
-                    .inspect_err(|_| {
-                        let _ = fs::remove_file(&copy);
-                    })?;
-                sync_directory(destination_dir)
-                    .map_err(|error| format!("Could not sync relocation destination: {error}"))?;
-                remove_redundant_file(source)?;
-                return Ok(destination);
-            }
-            Err(error) => return Err(format!("Could not reserve relocation destination: {error}")),
+            Err(error) => return Err(error),
         }
     }
     unreachable!("the filename suffix space is effectively unbounded")
+}
+
+/// Whether `publish_under_free_name` can give a file this name.
+fn is_name_for(name: &OsStr, preferred_name: &OsStr) -> bool {
+    let (name, preferred) = (Path::new(name), Path::new(preferred_name));
+    let stem = |path: &Path| {
+        path.file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+    };
+    let (Some(stem), Some(preferred_stem)) = (stem(name), stem(preferred)) else {
+        return false;
+    };
+    let number = stem.strip_prefix(&preferred_stem);
+    name.extension() == preferred.extension()
+        && number.is_some_and(|number| {
+            let digits = number.strip_prefix(' ');
+            number.is_empty()
+                || digits.is_some_and(|digits| {
+                    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        })
+}
+
+/// Whether a directory has a file with these bytes under a name that they could have been given.
+fn is_published(bytes: &[u8], directory: &Path, preferred_name: &OsStr) -> io::Result<bool> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if is_name_for(&entry.file_name(), preferred_name)
+            // Not of what a symlink leads to, which may be the stranded file.
+            && entry.file_type()?.is_file()
+            && entry.metadata()?.len() == bytes.len() as u64
+            && fs::read(entry.path())? == bytes
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Put a note that an interrupted operation left behind into a directory, under its preferred name
+/// or the first numbered one that is free.
+///
+/// An attempt that was cut short may have put it there and not removed it here. Then only that is
+/// left to do, because another copy would be a second note with the same id.
+pub(crate) fn rescue_note(
+    source: &Path,
+    destination_dir: &Path,
+    preferred_name: &OsStr,
+) -> Result<(), String> {
+    let bytes =
+        fs::read(source).map_err(|error| format!("Could not read a stranded note: {error}"))?;
+    if is_published(&bytes, destination_dir, preferred_name)
+        .map_err(|error| format!("Could not look for a rescued note: {error}"))?
+    {
+        return finish_rescue(source, destination_dir);
+    }
+    let reserve_error = |error| format!("Could not reserve relocation destination: {error}");
+    match publish_under_free_name(source, destination_dir, preferred_name, |_| Ok(())) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {}
+        Err(error) => return Err(reserve_error(error)),
+    }
+    let (copy, identity) = fs::metadata(source)
+        .and_then(|metadata| write_beside(destination_dir, &bytes, metadata.permissions()))
+        .map_err(|error| format!("Could not copy a note to its folder: {error}"))?;
+    let destination = publish_under_free_name(&copy, destination_dir, preferred_name, |_| Ok(()))
+        .map_err(|error| {
+        let _ = fs::remove_file(&copy);
+        reserve_error(error)
+    })?;
+    finish_rescue(source, destination_dir).map_err(|error| {
+        // Only while the note is still where it came from: its copy may be all there is.
+        let taken_back = same_bytes(source, &destination)
+            .and_then(|same| {
+                same.then_some(())
+                    .ok_or("the two are not the same".to_string())
+            })
+            .and_then(|_| ensure_unchanged(&destination, &identity, &digest(&bytes)))
+            .and_then(|_| remove_redundant_file(&destination));
+        match taken_back {
+            Ok(()) => error,
+            Err(cleanup) => format!(
+                "{error}; its copy remains at {} because it could not be taken back: {cleanup}",
+                destination.display()
+            ),
+        }
+    })
+}
+
+/// Remove a stranded note once its published copy is sure to stay.
+fn finish_rescue(source: &Path, destination_dir: &Path) -> Result<(), String> {
+    sync_directory(destination_dir)
+        .map_err(|error| format!("Could not sync relocation destination: {error}"))?;
+    remove_redundant_file(source)
+        .map_err(|error| format!("Could not remove {}: {error}", source.display()))
+}
+
+/// Replace the record, which nothing needs while the note does not have the name in it.
+fn write_note_move(path: &Path, record: &NoteMove) -> io::Result<()> {
+    if path.try_exists()? {
+        fs::remove_file(path)?;
+    }
+    let mut file = crate::durable::create_private(path)?;
+    file.write_all(&serde_json::to_vec(record)?)?;
+    file.sync_all()?;
+    path.parent().map_or(Ok(()), sync_directory)
+}
+
+/// Take back a move that the app died in while the note had both its files. A file that is not as
+/// the move left it is the user's: then both stay.
+fn recover_note_move(vault: &Path, record_path: &Path) -> Result<(), String> {
+    let bytes = fs::read(record_path).map_err(|error| format!("could not read it: {error}"))?;
+    // It is whole before the note gets its name, so one that is cut short stands for nothing.
+    if let Ok(record) = serde_json::from_slice::<NoteMove>(&bytes) {
+        let in_vault = |path: &OsStr| {
+            validate_relative_path(Path::new(path))?;
+            Ok::<_, String>(vault.join(path))
+        };
+        let source = in_vault(&record.source)?;
+        let destination = in_vault(&record.destination)?;
+        let staged = in_vault(&record.staged)?;
+        let mut published = true;
+        if is_there(&staged)? {
+            // Without a rename that never replaces, it has both names for a moment.
+            published = is_there(&destination)?
+                && same_file::is_same_file(&staged, &destination)
+                    .map_err(|error| format!("could not compare its files: {error}"))?;
+            remove_redundant_file(&staged)?;
+        }
+        if published
+            && is_as_written(&source, &record.source_hash)?
+            && is_as_written(&destination, &record.copy_hash)?
+        {
+            remove_redundant_file(&destination)?;
+            destination
+                .parent()
+                .map_or(Ok(()), sync_directory)
+                .map_err(|error| format!("could not sync the folder of its copy: {error}"))?;
+        }
+    }
+    fs::remove_file(record_path).map_err(|error| format!("could not remove it: {error}"))
+}
+
+fn is_as_written(path: &Path, hash: &[u8; 32]) -> Result<bool, String> {
+    if !is_there(path)? {
+        return Ok(false);
+    }
+    let bytes =
+        fs::read(path).map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    Ok(&digest(&bytes) == hash)
 }
 
 /// Staging area for note bytes on their way into the vault. Stays *inside* the vault
@@ -1136,7 +1326,7 @@ fn restore_staged_note(vault_root: &Path, transaction_dir: &Path) -> Result<bool
         return Err(format!("{parent:?} is outside the vault"));
     }
     // Beside whatever has taken its place since.
-    move_to_free_name(&staged, &parent, name)?;
+    rescue_note(&staged, &parent, name)?;
     let _ = sync_directory(&parent);
     Ok(true)
 }
@@ -1613,6 +1803,103 @@ mod tests {
         assert_eq!(fs::read_to_string(&note).unwrap(), "original body");
         assert_eq!(fs::read_dir(root.join("Projects")).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A move that dies while the note has both its files, and what the user may do to them before
+    /// the next start.
+    #[test]
+    fn a_note_move_that_dies_is_taken_back_unless_a_file_was_changed_since() {
+        type Change = fn(&Path, &Path);
+        let cases: [(&str, Change, Option<&str>, Option<&str>); 5] = [
+            ("as it was", |_, _| {}, Some("old"), None),
+            (
+                "the old one edited",
+                |old, _| fs::write(old, "mine").unwrap(),
+                Some("mine"),
+                Some("new"),
+            ),
+            (
+                "the new one edited",
+                |_, new| fs::write(new, "mine").unwrap(),
+                Some("old"),
+                Some("mine"),
+            ),
+            (
+                "the old one deleted",
+                |old, _| fs::remove_file(old).unwrap(),
+                None,
+                Some("new"),
+            ),
+            (
+                "the new one deleted",
+                |_, new| fs::remove_file(new).unwrap(),
+                Some("old"),
+                None,
+            ),
+        ];
+        for (name, change, old_text, new_text) in cases {
+            let root = vault("dead-note-move");
+            let (projects, areas) = (root.join("Projects"), root.join("Areas"));
+            fs::create_dir_all(&projects).unwrap();
+            fs::create_dir_all(&areas).unwrap();
+            let (old, new) = (projects.join("Plan.md"), areas.join("Plan 1.md"));
+            fs::write(&old, "old").unwrap();
+            // Its text is that of the copy, but it was there before.
+            fs::write(areas.join("Plan.md"), "new").unwrap();
+            let died = std::panic::catch_unwind(|| {
+                relocate_file_with_hook(
+                    &root,
+                    &old,
+                    &areas,
+                    OsStr::new("Plan.md"),
+                    |_| Ok(b"new".to_vec()),
+                    |_| panic!("the app dies here"),
+                )
+            });
+            assert!(died.is_err());
+            assert!(old.is_file() && new.is_file(), "{name}: both are there");
+            change(&old, &new);
+
+            for start in ["first", "second"] {
+                let failures = recover_directory_relocations(&root);
+                assert!(failures.is_empty(), "{name}: {failures:?}");
+                let text = |path: &Path| fs::read_to_string(path).ok();
+                assert_eq!(text(&old).as_deref(), old_text, "{name}, {start} start");
+                assert_eq!(text(&new).as_deref(), new_text, "{name}, {start} start");
+                assert_eq!(text(&areas.join("Plan.md")).as_deref(), Some("new"));
+            }
+            let canonical = canonical_directory(&root, "vault").unwrap();
+            let records = crate::machine_local::relocation_dir(&canonical).unwrap();
+            assert_eq!(fs::read_dir(records).unwrap().count(), 0, "{name}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_rescue_finishes_an_earlier_one_and_takes_no_other_note_for_it() {
+        for (there, published) in [
+            ("Plan.md", false),
+            ("Plan 1.md", false),
+            ("Plan 12.md", false),
+            ("Planet.md", true),
+            ("Plan x.md", true),
+            ("Plan .md", true),
+            ("Plan 1.txt", true),
+        ] {
+            let root = vault("rescue-again");
+            let folder = root.join("Projects");
+            fs::create_dir_all(&folder).unwrap();
+            let stranded = root.join(".helixnotes").join("Plan.md");
+            fs::write(&stranded, "text").unwrap();
+            fs::write(folder.join(there), "text").unwrap();
+            fs::write(folder.join("Plan 2.md"), "texT").unwrap();
+            rescue_note(&stranded, &folder, OsStr::new("Plan.md")).unwrap();
+            assert!(!stranded.exists());
+            let count = fs::read_dir(&folder).unwrap().count();
+            assert_eq!(count, if published { 3 } else { 2 }, "{there}");
+            assert_eq!(fs::read(folder.join("Plan 2.md")).unwrap(), b"texT");
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     /// A transaction staged by a binary built before #31 has no `claimed/` subdirectory.

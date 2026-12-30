@@ -507,7 +507,7 @@ fn rescue_legacy_staged_notes(legacy_relocation: &Path, metadata_dir: &Path) -> 
                 .map_err(|error| format!("Could not create the holding area: {error}"))?;
             // Through relocation so a rescued `Plan.md` lands beside an existing one as
             // `Plan 1.md`: the vault's own collision policy.
-            crate::vault::relocation::move_to_free_name(&path, &holding, &name)?;
+            crate::vault::relocation::rescue_note(&path, &holding, &name)?;
         }
     }
     Ok(())
@@ -1111,6 +1111,7 @@ mod tests {
                     .into_iter()
                     .filter_map(|path| std::fs::read(path).ok())
                     .collect();
+                // The next rescue removes the one that it came from.
                 if folder == copied && !finished {
                     kept.dedup();
                 }
