@@ -1,5 +1,5 @@
 // The list of known mistakes: the check that nothing in it is lost, and the guide made from it.
-import { bannedPaths } from './source.mjs';
+import { bannedPaths, mask } from './source.mjs';
 
 export const FORMS = 'docs/agents/defects/forms.json';
 export const CHECKLIST = 'docs/agents/defect-checklist.md';
@@ -16,10 +16,15 @@ function claims(files) {
   }));
 }
 
-/** The titles of the tests in a Node test file, as patterns: `${system}: it holds` stands for any system. */
-const titles = (text) => [...text.matchAll(/\b(?:test|it)(?:\.\w+)?\(\s*(?:'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)"|`((?:\\.|[^`\\])*)`)/g)].map(([, single, double, template]) => {
+const TITLE = /\s*(?:'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)"|`((?:\\.|[^`\\])*)`)/y;
+
+/** The titles of the tests that a Node test file calls, as patterns: `${system}: it holds` stands for any system. */
+const titles = (path, text) => [...mask(path, text).matchAll(/\b(?:test|it)(?:\.\w+)?\(/g)].flatMap((call) => {
+  TITLE.lastIndex = call.index + call[0].length;
+  const [, single, double, template] = TITLE.exec(text) ?? [];
+  if ((single ?? double ?? template) === undefined) return [];
   const parts = template === undefined ? [single ?? double] : template.split(/\$\{[^}]*\}/);
-  return new RegExp(`^${parts.map((part) => part.replace(/\\(.)/g, '$1').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.+')}$`, 's');
+  return [new RegExp(`^${parts.map((part) => part.replace(/\\(.)/g, '$1').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.+')}$`, 's')];
 });
 
 /** Whether the form, or the one it was merged into at the end, still stands in the guide. */
@@ -51,13 +56,13 @@ export function checkForms(files, base, paths) {
   // and a Node title only once, whatever its group, or one of the two could pass for the other.
   const test = (name) => {
     const [file, ...inside] = name.split(' > ');
-    if (inside.length) return titles(files.get(file) ?? '').filter((title) => title.test(inside.at(-1))).length === 1;
+    if (inside.length) return titles(file, files.get(file) ?? '').filter((title) => title.test(inside.at(-1))).length === 1;
     const parts = name.split('::');
     return parts.some((_, end) => {
       const [mod, rest] = [parts.slice(0, end).join('/'), parts.slice(end, -1)];
       return (mod ? [`${mod}.rs`, `${mod}/mod.rs`] : ['lib.rs', 'main.rs']).some((path) => {
-        const text = files.get(`src-tauri/src/${path}`) ?? '';
-        return new RegExp(`\\bfn ${parts.at(-1)}\\b`).test(text) && rest.every((one) => new RegExp(`\\bmod ${one}\\b`).test(text));
+        const code = mask(path, files.get(`src-tauri/src/${path}`) ?? '');
+        return new RegExp(`\\bfn ${parts.at(-1)}\\b`).test(code) && rest.every((one) => new RegExp(`\\bmod ${one}\\b`).test(code));
       });
     });
   };

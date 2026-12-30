@@ -210,9 +210,9 @@ const form = (id, more = {}) => ({ id, title: `Title of ${id}`, rule: 'Do the ri
 const listed = (forms, files = {}) => tree({
   [FORMS]: JSON.stringify({ kinds: [{ id: 'race' }], forms }),
   'docs/agents/defect-checklist.md': 'Read this first.',
-  'tests/a.test.mjs': "test('it holds', () => {});\ntest(`${system}: it ends`, () => {});\ntest('it holds in the end', () => {});\ntest(\"before it holds\", () => {});\ntest('Linux: it holds', () => {});\ntest('Windows: it holds', () => {});\ntest('it doesn\\'t (yet)', () => {});\n// it is only named 'here'\ntest('it is there twice', () => {});\ntest('it is there twice', { skip: true }, () => {});",
+  'tests/a.test.mjs': "test('it holds', () => {});\ntest(`${system}: it ends`, () => {});\ntest('it holds in the end', () => {});\ntest(\"before it holds\", () => {});\ntest('Linux: it holds', () => {});\ntest('Windows: it holds', () => {});\ntest('it doesn\\'t (yet)', () => {});\n// it is only named 'here'\n// test('it holds', () => {});\n/* test('it is off', () => {}); */\nconst fixture = \"test('it holds', () => {})\" + `it('it holds')`;\ntest('it is there twice', () => {});\ntest('it is there twice', { skip: true }, () => {});",
   '.github/workflows/verify.yml': 'jobs:\n  guards:\n    runs-on: x\n',
-  [A]: '#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_is_kept() {}\n}\n',
+  [A]: '#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_is_kept() {}\n    // fn it_is_off() {}\n}\n',
   ...files,
 });
 const block = (state, by, left = 'x') => ({ block: { state, by, left } });
@@ -248,7 +248,7 @@ test('a form must show in the guide', () => {
 test('a block must exist', () => {
   // That a test runs and passes is for scripts/verify.mjs to see.
   for (const by of ['test:tests/a.test.mjs > it holds', 'test:tests/a.test.mjs > a group > linux: it ends', 'test:tests/a.test.mjs > before it holds', 'test:tests/a.test.mjs > Linux: it holds', "test:tests/a.test.mjs > it doesn't (yet)", 'test:a::tests::it_is_kept', 'test@windows:a::tests::it_is_kept', 'ci:guards', 'issue:#294']) assert.deepEqual(problems([form('race/a', block('part', [by]))]), [], by);
-  for (const by of ['test:tests/a.test.mjs > it was', 'test@windows:a::tests::it_was', 'test@macos:tests/a.test.mjs > it holds', 'test:it holds', 'test:tests/a.test.mjs > it is there twice', 'test:a.test.mjs > it holds', 'test:tests/a.test.mjs > here', 'test:tests/a.test.mjs > : it ends', 'test:tests/a.test.mjs > macOS: it holds', 'test:tests/b.test.mjs > it holds', 'test:it_is_kept', 'test:tests::it_is_kept', 'test:b::tests::it_is_kept', 'test:a::it::it_is_kept', 'test:a::tests::it_is', 'ci:verify', 'clippy:std::fs::write', 'issue:294', 'guard:raw-write', 'hope:x', 'gate:hope']) {
+  for (const by of ['test:tests/a.test.mjs > it was', 'test@windows:a::tests::it_was', 'test@macos:tests/a.test.mjs > it holds', 'test:it holds', 'test:tests/a.test.mjs > it is there twice', 'test:a.test.mjs > it holds', 'test:tests/a.test.mjs > here', 'test:tests/a.test.mjs > it is off', 'test:tests/a.test.mjs > : it ends', 'test:tests/a.test.mjs > macOS: it holds', 'test:tests/b.test.mjs > it holds', 'test:it_is_kept', 'test:tests::it_is_kept', 'test:b::tests::it_is_kept', 'test:a::it::it_is_kept', 'test:a::tests::it_is', 'test:a::tests::it_is_off', 'ci:verify', 'clippy:std::fs::write', 'issue:294', 'guard:raw-write', 'hope:x', 'gate:hope']) {
     assert.match(problems([form('race/a', block('part', [by]))]).join(), /does not exist/, by);
   }
   const clippy = (text) => problems([form('race/a', block('part', ['clippy:std::fs::write']))], [], { 'src-tauri/clippy.toml': text }).length;
