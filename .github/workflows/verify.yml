@@ -136,6 +136,17 @@ jobs:
 
       - name: Install Rust 1.90
         uses: dtolnay/rust-toolchain@1.90.0
+        with:
+          components: clippy, rustfmt
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Node tests
+        run: pnpm test
+
+      - name: Lint Windows Rust
+        run: pnpm lint:rust
 
       - name: Run Windows Rust tests
         run: pnpm test:rust

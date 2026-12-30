@@ -20,7 +20,7 @@
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
     "test": "node --test tests/*.test.mjs",
     "test:rust": "node scripts/test-rust.mjs",
-    "lint:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml --check && cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
+    "lint:rust": "node scripts/lint-rust.mjs",
     "guard": "node scripts/guard.mjs",
     "verify": "node scripts/verify.mjs",
     "sidecar:prepare": "node scripts/prepare-syncthing.mjs",
