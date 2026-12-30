@@ -1090,9 +1090,7 @@ pub(crate) fn content_sha256(content: &[u8]) -> String {
 
 /// Create a file that nobody ever sees a part of. Fails with `AlreadyExists` if there is one.
 fn write_new_file_durable(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    // Sync ignores hidden `.tmp` files. Without the note's name in it, which may be as long as the
-    // filesystem allows.
-    let temporary = path.with_file_name(format!(".{}.tmp", Uuid::new_v4()));
+    let temporary = path.with_file_name(crate::durable::temporary_name());
     let written = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -3823,6 +3821,35 @@ mod tests {
 
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(fs::read_to_string(&real).unwrap(), "See [[Renamed]].");
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn links_change_in_notes_with_any_name_the_filesystem_takes() {
+        let vault = scaffolded_vault("rename-backlink-names");
+        let vault_str = vault.to_string_lossy().to_string();
+        let target = create_note(&vault_str, Some("Projects"), "Target").unwrap();
+        #[cfg_attr(any(windows, target_os = "macos"), allow(unused_mut))]
+        let mut linked = vec![vault.join("Areas").join("n".repeat(251) + ".md")];
+        // macOS refuses such a name itself.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            linked.push(
+                vault
+                    .join("Areas")
+                    .join(std::ffi::OsStr::from_bytes(b"caf\xe9.md")),
+            );
+        }
+        for path in &linked {
+            fs::write(path, "See [[Target]].").unwrap();
+        }
+
+        super::rename_note(&target.path, "Renamed", &vault_str).unwrap();
+
+        for path in &linked {
+            assert_eq!(fs::read_to_string(path).unwrap(), "See [[Renamed]].");
+        }
         fs::remove_dir_all(vault).unwrap();
     }
 

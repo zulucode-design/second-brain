@@ -32,11 +32,10 @@ pub fn replace(path: &Path, data: &[u8], mode: Mode) -> Result<(), String> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("{} has no valid filename", path.display()))?;
-    let temporary = parent.join(format!(".{filename}.{}.tmp", uuid::Uuid::new_v4()));
+    if path.file_name().is_none() {
+        return Err(format!("{} has no filename", path.display()));
+    }
+    let temporary = parent.join(temporary_name());
 
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
@@ -85,6 +84,12 @@ pub fn replace(path: &Path, data: &[u8], mode: Mode) -> Result<(), String> {
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+/// A name for a file that is not finished yet. Sync ignores hidden `.tmp` files. Not made from the
+/// name of the finished file, which may be as long as the filesystem allows, or not be UTF-8.
+pub fn temporary_name() -> String {
+    format!(".{}.tmp", uuid::Uuid::new_v4())
 }
 
 /// Move a finished file to `destination` in one step, so that nobody sees a part of it there, and
@@ -311,6 +316,26 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn replace_takes_every_name_the_filesystem_takes() {
+        let dir = scratch();
+        #[cfg_attr(any(windows, target_os = "macos"), allow(unused_mut))]
+        let mut names = vec![std::ffi::OsString::from("n".repeat(251) + ".md")];
+        // macOS refuses such a name itself.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            names.push(std::ffi::OsStr::from_bytes(b"caf\xe9.md").to_owned());
+        }
+        for name in names {
+            let path = dir.join(name);
+            std::fs::write(&path, b"old").unwrap();
+            replace(&path, b"new", Mode::Shared).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
