@@ -183,6 +183,13 @@ test('a guard counts as held where the scan cannot tell, however it is written',
   const texts = taker.replace('LockResult<MutexGuard<\'_, S>>', 'Result<MutexGuard<\'_, S>, String>');
   assert.ok(hits(`let kept = take_index(state).map(|g| g.len()); ${config}`, wrapped) > 0);
   assert.equal(hits(`let kept = take_index(state).map(|g| g.len()); ${config}`, texts), 0);
+  for (const inner of ['HashMap<String, String>', "HashMap<String, &'static str>", '(u8, String)']) {
+    for (const [helper, wanted] of [[taker, true], [wrapped, true], [texts, false]]) {
+      for (const kept of ['take_index(state).map(|g| g.len())', 'take_index(state).and_then(|g| check(g.len()))', 'match take_index(state) { Ok(g) => Ok(g.len()), Err(e) => Err(e) }']) {
+        if (wanted || !kept.startsWith('match')) assert.equal(hits(`let kept = ${kept}; ${config}`, helper.replace(', S>', `, ${inner}>`)) > 0, wanted, `${inner} ${kept} ${helper}`);
+      }
+    }
+  }
   for (const lock of ['take_index(state)', 'state.semantic_index.lock()']) {
     for (const rest of ['.map(|g| g.len())', '.and_then(|g| check(g.len()))', '.map_err(Failure::Poisoned).map(|g| g.len())', '.map_err(|error| Failure::Poisoned(error)).map(|g| g.len())', '.map_err(|e| e.into_inner()).map(|g| g.len())', '.map(|g| g.len()).map_err(|e| e.into_inner())', '.map_err(Failure).map_err(|e| e.0).and_then(|g| check(g.len()))']) assert.ok(hits(`let kept = ${lock}${rest}; ${config}`, taker) > 0, lock + rest);
     for (const error of ['e', 'e.into_inner()', 'e.0']) assert.ok(hits(`let kept = match ${lock} { Ok(g) => Ok(g.len()), Err(e) => Err(${error}) }; ${config}`, taker) > 0, lock + error);

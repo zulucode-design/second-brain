@@ -151,7 +151,7 @@ export function lockPairs(files, locks) {
       const taken = [...new Set([...given, ...call.targets.flatMap((target) => [...facts.get(target).taken])])];
       const guard = call.targets.length ? call.targets.some(returnsGuard) : given.length > 0;
       const held = guard ? [...new Set([...given, ...call.targets.flatMap((target) => [...facts.get(target).returned])])] : [];
-      if (taken.length || held.length) events.push({ start: call.start, end: call.end, locks: held, takes: taken, waits: true, guard: held.length > 0, via: call.name, result: !call.targets.length || call.targets.some(({ returns }) => /\b(?:\w*Result|Option)\b/.test(returns)), poison: call.targets.some(({ returns }) => /Result\b/.test(returns) && !/,(?:String|&'static str)>/.test(returns)) });
+      if (taken.length || held.length) events.push({ start: call.start, end: call.end, locks: held, takes: taken, waits: true, guard: held.length > 0, via: call.name, result: !call.targets.length || call.targets.some(({ returns }) => /\b(?:\w*Result|Option)\b/.test(returns)), poison: call.targets.some(({ returns }) => /Result\b/.test(returns) && !failsWithText(returns)) });
     }
     // A closure or an async block kept under a name may run wherever the name stands.
     for (const match of code.slice(fn.body, fn.end).matchAll(/\blet (\w+)[^=;]*=(?=(?:async|move)\b|\|)/g)) {
@@ -205,6 +205,9 @@ export function lockPairs(files, locks) {
 
 /** Whether code reads through a name only, so that nothing it makes can hold what the name stands for. */
 const onlyReads = (name, code) => !new RegExp(`(?<![*&.\\w])\\b${name}\\b(?![.[])`).test(code);
+
+/** Whether the error of the outermost `Result` is text. An alias or another type of result may hold a guard in its error. */
+const failsWithText = (returns) => /^(?:String|&'static str)$/.test(splitArguments(returns.match(/^->(?:(?:std|core)::result::)?Result<([^]*)>$/)?.[1] ?? '', true)[1] ?? '');
 
 /** Whether all that code does with a lock's error is to make text of it. Anything else may keep the guard in it. */
 const onlyText = (name, code) => !new RegExp(`\\b${name}\\b(?!\\.to_string\\(\\))`).test(code);
