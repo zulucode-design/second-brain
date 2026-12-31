@@ -404,9 +404,49 @@ export function hitAt({ path, text, from }, start, end, more = {}) {
 /** Every place in the files that matches. */
 export const matchHits = (files, pattern) => files.flatMap((file) => [...file.code.matchAll(pattern)].map((match) => hitAt(file, match.index, match.index + match[0].length)));
 
+/** The file without the given parts of its code. */
+function without({ code, from, ...file }, parts) {
+  const kept = [];
+  let at = 0;
+  for (const [start, end] of parts) { kept.push([at, start]); at = Math.max(at, end); }
+  kept.push([at, code.length]);
+  return { ...file, code: kept.map(([start, end]) => code.slice(start, end)).join(''), from: kept.flatMap(([start, end]) => Array.from(from.slice(start, end))) };
+}
+
+// A block of one expression where a value stands: after `|`, `=`, `(` and `,`, alone in another block, or read on with
+// `.` or `?`.
+const VALUE = /(?:(?<=\{)\{([^;{}]+)\}(?=\})|(?<=[|=(,])(?:unsafe ?)?\{([^;{}]+)\}|(?<=[|=(,;{}]|^)(?:async(?: move)? ?\{([^;{}]+)\}\.await\b|(?:unsafe ?)?\{([^;{}]+)\}(?=[.?])))/g;
+
+/** The file with such blocks written as the expression alone. */
+function plain(file) {
+  const parts = [...file.code.matchAll(VALUE)].flatMap((match) => {
+    const open = match.index + match[0].indexOf('{');
+    const close = match.index + match[0].lastIndexOf('}');
+    return [[match.index, open + 1], [close, match.index + match[0].length]];
+  });
+  return parts.length ? plain(without(file, parts)) : file;
+}
+
+/** The file without the bodies of its closures, so that the chain around one is a statement of its own. */
+function chains(file) {
+  const parts = [];
+  for (const match of file.code.matchAll(/(?<=\|(?:->[\w:<>&', ]+)?)\{/g)) if (match.index >= (parts.at(-1)?.[1] ?? 0)) parts.push([match.index, closing(file.code, match.index)]);
+  return parts.length ? without(file, parts) : undefined;
+}
+
 /** The statements that match, each once. */
-export const statementHits = (files, pattern) => files.flatMap((file) => [...file.code.matchAll(/[^;{}]+[;{}]?/g)]
-  .filter(([statement]) => pattern.test(statement)).map((match) => hitAt(file, match.index, match.index + match[0].length)));
+export const statementHits = (files, pattern) => files.flatMap((file) => {
+  const alone = plain(file);
+  const found = new Map();
+  for (const form of [alone, chains(alone)].filter(Boolean)) {
+    for (const match of form.code.matchAll(/[^;{}]+[;{}]?/g)) {
+      const hit = pattern.test(match[0]) && hitAt(form, match.index, match.index + match[0].length);
+      // What stands in a closure is no part of the chain's own mistake, so an edit there leaves it the old one.
+      if (hit && !found.has(hit.at)) found.set(hit.at, form === alone ? hit : { ...hit, key: match[0] });
+    }
+  }
+  return [...found.values()].sort((a, b) => a.at - b.at);
+});
 
 /** A rule's scan over shipped Rust, one statement at a time. */
 export const rustStatements = (pattern, skip = () => false) => (files) => statementHits(rustFiles(files).filter(({ path }) => !skip(path)), pattern);

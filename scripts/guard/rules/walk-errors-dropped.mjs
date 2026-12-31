@@ -2,7 +2,7 @@
 // `filter_map` with `ok`, `map_while`, `if let Ok` or a default, and a failed entry or folder that leads straight to
 // `continue` or `return`.
 // Does not see an error that is only logged before the loop goes on, or a walk that comes back from a helper.
-import { matchHits, rustFiles, statementHits } from '../source.mjs';
+import { closing, hitAt, matchHits, rustFiles, statementHits } from '../source.mjs';
 
 const WALK = String.raw`(?:\bWalkDir::new\(|\bread_dir\()`;
 const DROPS = String.raw`\.(?:flatten\(\)|flat_map\(|map_while\(Result::ok\)|filter_map\((?:Result::ok|\|[^|]*\|[^;]*?\.ok\(\))|filter\(\|\w+\|\w+\.is_ok\(\)\))`;
@@ -17,6 +17,8 @@ function patterns(code) {
   const read = String.raw`[\w:.]*\bread_dir\([^;{}]*`;
   const one = String.raw`${entry}(?:\.\w+\(\))*`;
   return {
+    // A closure of several statements that leaves out what cannot be read.
+    closure: new RegExp(String.raw`${walk}[^;{}]*\.(?:filter_map|flat_map|map_while)\(\|(\w+)\|\{`, 'g'),
     statement: new RegExp(String.raw`\.filter_map\((?:\|\w+\|\w+\.ok\(\)|Result::ok)\)|${walk}[^;]*${DROPS}|\bread_dir\([^;]*(?:\.ok\(\);|\.unwrap_or(?:_default)?\()|\b(?:if|while) let (?:Some\()?Ok\((?:\w+|Some\(\w+\))\)+=(?:${read}|${one}\{|\w+\.next(?:_entry)?\(\))`),
     givesUp: new RegExp(String.raw`\blet Ok\(\w+\)=(?:${read}|${one}) ?else\{(?:continue|return(?! Err\b))|\bmatch (?:${read}|${one})\{[^{}]*\bErr\(_\w*\)=>\{?(?:continue|return(?! Err\b))`, 'g'),
   };
@@ -26,7 +28,13 @@ export default {
   forms: ['error-as-answer/incomplete-walk-taken-as-whole'],
   say: 'Keep the errors of the walk and tell the caller that it is incomplete. A walk that skipped a folder must not pass for the whole vault.',
   scan: (files) => rustFiles(files).flatMap((file) => {
-    const { statement, givesUp } = patterns(file.code);
-    return [...statementHits([file], statement), ...matchHits([file], givesUp)];
+    const { closure, statement, givesUp } = patterns(file.code);
+    const leavesOut = [...file.code.matchAll(closure)].flatMap((match) => {
+      const end = closing(file.code, match.index + match[0].length - 1);
+      const body = file.code.slice(match.index + match[0].length, end);
+      return body.includes(';') && new RegExp(String.raw`(?<![.\w])${match[1]}\.ok\(\)|\bErr\(_\w*\)=>(?:None|return None)\b`).test(body) ? [hitAt(file, match.index, end)] : [];
+    });
+    const hits = [...statementHits([file], statement), ...matchHits([file], givesUp)];
+    return [...hits, ...leavesOut.filter(({ line }) => !hits.some((hit) => hit.line === line))];
   }),
 };
