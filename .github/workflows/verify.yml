@@ -54,7 +54,10 @@ jobs:
   fix-proof:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-22.04
-    container: registry.fedoraproject.org/fedora:44@sha256:1ccd18224d9b302fe62d3cefd0a9e0724c365ea8ac3bfb017c569540fe76433a
+    container:
+      image: registry.fedoraproject.org/fedora:44@sha256:1ccd18224d9b302fe62d3cefd0a9e0724c365ea8ac3bfb017c569540fe76433a
+      # The tests ask whether a program has ended, and without an init process a killed one stays listed.
+      options: --init
     timeout-minutes: 75
 
     steps:
@@ -131,7 +134,10 @@ jobs:
 
   verify:
     runs-on: ubuntu-22.04
-    container: registry.fedoraproject.org/fedora:44@sha256:1ccd18224d9b302fe62d3cefd0a9e0724c365ea8ac3bfb017c569540fe76433a
+    container:
+      image: registry.fedoraproject.org/fedora:44@sha256:1ccd18224d9b302fe62d3cefd0a9e0724c365ea8ac3bfb017c569540fe76433a
+      # The tests ask whether a program has ended, and without an init process a killed one stays listed.
+      options: --init
     timeout-minutes: 60
 
     steps:
