@@ -1402,13 +1402,13 @@ mod tests {
     fn a_backup_does_not_have_a_part_of_itself_in_it() {
         let (root, vault, _, _) = restore_fixture("backup-in-vault");
         let backups = vault.join("Backups");
-        let mut opened = vec![vault.clone()];
         #[cfg(unix)]
-        {
-            opened.push(root.join("link"));
-            std::os::unix::fs::symlink(&vault, &opened[1]).unwrap();
-        }
-        for vault in opened {
+        std::os::unix::fs::symlink(&vault, root.join("link")).unwrap();
+        for vault in [
+            &vault,
+            #[cfg(unix)]
+            &root.join("link"),
+        ] {
             let backup = create_backup(vault.to_str().unwrap(), &backups, true).unwrap();
             let archive = ZipArchive::new(fs::File::open(&backup.path).unwrap()).unwrap();
             let itself: Vec<_> = archive
