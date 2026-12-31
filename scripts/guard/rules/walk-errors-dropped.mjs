@@ -5,7 +5,7 @@
 import { closing, hitAt, matchHits, rustFiles, statementHits } from '../source.mjs';
 
 const WALK = String.raw`(?:\bWalkDir::new\(|\bread_dir\()`;
-const DROPS = String.raw`\.(?:flatten\(\)|flat_map\(|map_while\(Result::ok\)|filter_map\((?:Result::ok|\|[^|]*\|[^;]*?\.ok\(\))|filter\(\|\w+\|\w+\.is_ok\(\)\))`;
+const DROPS = String.raw`\.(?:flatten\(\)|flat_map\(|(?:filter_map|map_while)\((?:Result::ok|\|[^|]*\|[^;]*?\.ok\(\))|filter\(\|[^|]*\|\w+\.is_ok\(\)\))`;
 const names = (code, pattern) => [...new Set([...code.matchAll(pattern)].map((match) => match[1]))];
 
 /** The two patterns for one file, with the names it gives to walks and to their entries. */
@@ -18,7 +18,7 @@ function patterns(code) {
   const one = String.raw`${entry}(?:\.\w+\(\))*`;
   return {
     // A closure of several statements that leaves out what cannot be read.
-    closure: /\.(?:filter_map|flat_map|map_while)\(\|(?:mut )?(\w+)\|\{/g,
+    closure: /\.(?:filter_map|flat_map|map_while)\((?:move ?)?\|([^|]*)\|\{/g,
     walk: new RegExp(walk),
     statement: new RegExp(String.raw`\.filter_map\((?:\|\w+\|\w+\.ok\(\)|Result::ok)\)|${walk}[^;]*${DROPS}|\bread_dir\([^;]*(?:\.ok\(\);|\.unwrap_or(?:_default)?\()|\b(?:if|while) let (?:Some\()?Ok\((?:\w+|Some\(\w+\))\)+=(?:${read}|${one}\{|\w+\.next(?:_entry)?\(\))`),
     givesUp: new RegExp(String.raw`\blet Ok\(\w+\)=(?:${read}|${one}) ?else\{(?:continue|return(?! Err\b))|\bmatch (?:${read}|${one})\{[^{}]*\bErr\(_\w*\)=>\{?(?:continue|return(?! Err\b))`, 'g'),
@@ -46,7 +46,7 @@ export default {
       const end = closing(file.code, match.index + match[0].length - 1);
       const body = file.code.slice(match.index + match[0].length, end);
       const start = chainStart(file.code, match.index);
-      return body.includes(';') && walk.test(file.code.slice(start, match.index)) && new RegExp(String.raw`(?<![.\w])${match[1]}\.ok\(\)|\bErr\(_\w*\)=>(?:None|return None)\b`).test(body) ? [hitAt(file, start, end)] : [];
+      return body.includes(';') && walk.test(file.code.slice(start, match.index)) && new RegExp(String.raw`(?<![.\w])(?:${(match[1].match(/\w+/g) ?? ['_']).join('|')})\.ok\(\)|\bErr\(_\w*\)=>(?:None|return None)\b`).test(body) ? [hitAt(file, start, end)] : [];
     });
     const hits = [...statementHits([file], statement), ...matchHits([file], givesUp)];
     return [...hits, ...leavesOut.filter(({ line }) => !hits.some((hit) => hit.line === line))];

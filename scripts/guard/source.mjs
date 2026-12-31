@@ -411,12 +411,13 @@ function without({ code, from, ...file }, parts) {
 }
 
 // A block of one expression where a value stands: after `|`, `=`, `(` and `,`, alone in another block, or read on with
-// `.` or `?`.
-const VALUE = /(?:(?<=\{)\{([^;{}]+)\}(?=\})|(?<=[|=(,])(?:unsafe ?)?\{([^;{}]+)\}|(?<=[|=(,;{}]|^)(?:async(?: move)? ?\{([^;{}]+)\}\.await\b|(?:unsafe ?)?\{([^;{}]+)\}(?=[.?])))/g;
+// `.` or `?`. And the `move` of a closure, which says nothing about what the closure does.
+const VALUE = /(?:\bmove ?(?=\|)|(?<=\{)\{([^;{}]+)\}(?=\})|(?<=[|=(,])(?:unsafe ?)?\{([^;{}]+)\}|(?<=[|=(,;{}]|^)(?:async(?: move)? ?\{([^;{}]+)\}\.await\b|(?:unsafe ?)?\{([^;{}]+)\}(?=[.?])))/g;
 
 /** The file with such blocks written as the expression alone. */
 function plain(file) {
   const parts = [...file.code.matchAll(VALUE)].flatMap((match) => {
+    if (match[0].startsWith('move')) return [[match.index, match.index + match[0].length]];
     const open = match.index + match[0].indexOf('{');
     const close = match.index + match[0].lastIndexOf('}');
     return [[match.index, open + 1], [close, match.index + match[0].length]];
@@ -425,10 +426,10 @@ function plain(file) {
 }
 
 /**
- * The file without the blocks that stand inside a call or a closure, so that the chain around one is a statement of its
- * own, and the inside of each block likewise.
+ * The file in parts that hold no block inside a call or a closure: what is around those blocks, so that a chain is one
+ * statement, and the inside of each, read the same way.
  */
-function chains(file) {
+function readings(file) {
   const { code } = file;
   const parts = [];
   const open = [];
@@ -440,30 +441,21 @@ function chains(file) {
       } else open.push(code[at]);
     } else if (')]}'.includes(code[at])) open.pop();
   }
-  return parts.length ? [without(file, parts), ...parts.flatMap(([start, end]) => chains(without(file, [[0, start + 1], [end - 1, code.length]])))] : [];
+  return [without(file, parts), ...parts.flatMap(([start, end]) => readings(without(file, [[0, start + 1], [end - 1, code.length]])))];
 }
 
-/** What `find` finds in each reading of the files, each place once: `find` gets a reading and gives [start, end] pairs. */
-export const hitsIn = (files, find) => files.flatMap((file) => {
-  const alone = plain(file);
-  const found = new Map();
-  for (const form of [alone, ...chains(alone)]) {
-    for (const [start, end] of find(form)) {
-      const hit = hitAt(form, start, end);
-      // What stands in such a block is no part of the chain's own mistake, so an edit there leaves it the old one.
-      if (!found.has(hit.at)) found.set(hit.at, form === alone ? hit : { ...hit, key: form.code.slice(start, end) });
-    }
-  }
-  return [...found.values()].sort((a, b) => a.at - b.at);
-});
+/** What `find` finds in the files: it gets the code of each reading and gives [start, end] pairs. */
+const hitsIn = (files, find) => files.flatMap((file) => readings(plain(file)).flatMap((reading) => find(reading.code)
+  // An edit in a block inside the hit is no part of the hit's own mistake, so the hit stays the old one.
+  .map(([start, end]) => hitAt(reading, start, end, { key: reading.code.slice(start, end) }))).sort((a, b) => a.at - b.at));
 
 const ends = (match) => [match.index, match.index + match[0].length];
 
-/** Every place in the files that matches. */
-export const matchHits = (files, pattern) => hitsIn(files, ({ code }) => [...code.matchAll(pattern)].map(ends));
+/** Every place in the files that matches, and that `keep` agrees to. */
+export const matchHits = (files, pattern, keep = () => true) => hitsIn(files, (code) => [...code.matchAll(pattern)].map(ends).filter(([, end]) => keep(code, end)));
 
 /** The statements that match, each once. */
-export const statementHits = (files, pattern) => hitsIn(files, ({ code }) => [...code.matchAll(/[^;{}]+[;{}]?/g)].filter(([statement]) => pattern.test(statement)).map(ends));
+export const statementHits = (files, pattern) => hitsIn(files, (code) => [...code.matchAll(/[^;{}]+[;{}]?/g)].filter(([statement]) => pattern.test(statement)).map(ends));
 
 /** A rule's scan over shipped Rust, one statement at a time. */
 export const rustStatements = (pattern, skip = () => false) => (files) => statementHits(rustFiles(files).filter(({ path }) => !skip(path)), pattern);

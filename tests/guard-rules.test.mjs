@@ -221,6 +221,8 @@ test('a chain is read whole around blocks, at any depth of closures', () => {
     ['walk-errors-dropped', 'let all = WalkDir::new(path).into_iter().filter_entry(|e| { let name = e.file_name(); shown(name) }).flatten();'],
     ['walk-errors-dropped', 'let all = WalkDir::new(path).into_iter().filter_map(|e| { let e = e.ok()?; Some(e.into_path()) });'],
     ['walk-errors-dropped', 'let all = WalkDir::new(path).into_iter().filter_entry(|e| { let name = e.file_name(); shown(name) }).filter_map(|e| { let e = e.ok()?; Some(e.into_path()) });'],
+    ...['WalkDir::new(path).into_iter()', 'fs::read_dir(path)?'].flatMap((walk) => ['filter_map', 'map_while'].flatMap((step) => ['move |e|', '|mut e|', '|e: io::Result<Entry>|'].flatMap((head) => [`${head} { let e = e.ok()?; Some(e.path()) }`, `${head} e.ok()`]
+      .concat('|(_i, e)| { let e = e.ok()?; Some(e.path()) }', 'move |(_i, e)| e.ok()')).map((closure) => ['walk-errors-dropped', `let all = ${walk}${closure.includes('_i') ? '.enumerate()' : ''}.${step}(${closure});`]))),
     ['walk-errors-dropped', 'keep(WalkDir::new(path).into_iter().filter_map(|mut e| { let e = e.ok()?; Some(e.into_path()) }));'],
     ['dropped-error', 'fs::rename(path, to).map(|_| { let done = (); done }).unwrap_or_default();'],
     ['dropped-error', 'fs::rename(path, to).map(|_| { let done = (); done }).ok();'],
@@ -241,6 +243,18 @@ test('a chain is read whole around blocks, at any depth of closures', () => {
       each({ [A]: `fn run() {\n    ${body}\n}\n` }, (files, how) => assert.equal(count(rule, files), 1, `${depth}: ${how}`));
       body = `let first = 1; items.iter().for_each(|item| { let one = item; ${body} last(|x| { a(x); b(x) }); });`;
     }
+  }
+});
+
+test('a block inside a call is not the body of the `if` around it', () => {
+  const calls = ['fs::rename(path, to).map(|_| { let done = (); done })', 'fs::write(path, json(&Config { a: 1 }))', 'fs::write(path, json(&Config {}))'];
+  for (const call of calls) {
+    for (const [body, wanted] of [
+      [`if let Ok(()) = ${call} { saved += 1; } else { return Err(error); }`, 0], [`if let Ok(()) = ${call} { saved += 1; }`, 1],
+      [`if let Err(error) = ${call} { return Err(error); }`, 0], [`if let Err(_) = ${call} {}`, 1],
+      [`let saved = all(${call}, Limit { times: 3 }, fs::write(path, data)).is_ok();`, 0], [`all(${call}, Limit { times: 3 }, fs::write(path, data)).is_ok();`, 1],
+      [`match ${call} { Ok(()) => done(), Err(error) => return Err(error) }`, 0], [`match ${call} { Ok(()) => done(), Err(_) => {} }`, 1],
+    ]) each({ [A]: `fn run() {\n    ${body}\n}\n` }, (files, how) => assert.equal(count('dropped-error', files), wanted, how));
   }
 });
 
