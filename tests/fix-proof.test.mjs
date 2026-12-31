@@ -93,6 +93,35 @@ test('a test that passes without the fix, a skipped one and none at all prove no
   assert.deepEqual(verdicts, ['passes', 'skipped', 'none', 'broken']);
 });
 
+test('a merge that is a fix is checked against the branch it was made on, and may settle an older fix', (t) => {
+  const { git, commit, prove } = makeRepo(t);
+  const main = git('branch', '--show-current');
+  const fix = commit('fix: none', { 'src/other.mjs': '' });
+  const merge = (message, files) => {
+    git('checkout', '-q', '-b', 'side', 'HEAD^');
+    commit('feat: more', { [`src/${message.length}.mjs`]: '' });
+    git('checkout', '-q', main);
+    git('merge', '-q', '--no-ff', '--no-commit', 'side');
+    git('branch', '-q', '-D', 'side');
+    commit(message, files);
+  };
+  merge('fix: resolve it wrong', { 'src/add.mjs': RIGHT });
+  merge('fix: resolve it', { 'src/add.mjs': WRONG, 'tests/add.test.mjs': testOf('add(3, 1)', 2) });
+  merge(`Merge the rest\n\nFix-Proof-For: ${fix} none, seen by hand`, {});
+  const { report, verdicts } = prove();
+  assert.deepEqual(verdicts, ['excused', 'none', 'proven'], JSON.stringify(report, null, 1));
+});
+
+test('a test that fails with the fix too does not count because its namesake passes', (t) => {
+  const { commit, prove } = makeRepo(t);
+  const twins = (groups) => testOf('add(3, 0)', 3).replace(/test\('it adds'.*/s, `const check = (sum) => test('it adds', () => assert.equal(sum, 3));\n${groups}\n`)
+    .replace("import test from 'node:test';", "import test, { describe } from 'node:test';");
+  commit('fix: in two groups', { 'src/add.mjs': RIGHT, 'tests/add.test.mjs': twins("describe('a', () => check(add(3, 0)));\ndescribe('b', () => check(add(3, 1)));") });
+  commit('fix: in one place', { 'src/add.mjs': WRONG, 'tests/add.test.mjs': twins('for (const b of [0, 9]) check(add(3, b));') });
+  const { verdicts } = prove();
+  assert.deepEqual(verdicts, ['passes', 'broken']);
+});
+
 test('a missing export, a test of a new file only and an error that is no assertion prove nothing', (t) => {
   const { commit, prove } = makeRepo(t);
   commit('fix: new export', { 'src/add.mjs': `${RIGHT}export const sum = add;\n`, 'tests/add.test.mjs': testOf('sum(1, 2)', 3).replace('{ add }', '{ sum }') });

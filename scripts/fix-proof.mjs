@@ -71,7 +71,7 @@ const firstLine = (text) => (text.split('\n').find((line) => line.trim()) ?? '')
 function readCommits(base, head) {
   if (git(['rev-parse', '--is-shallow-repository']).toString().trim() !== 'false') throw new Error('this clone has no full history');
   const trailer = (name) => `%(trailers:key=${name},valueonly,unfold,separator=%x1f)`;
-  const log = git(['-c', 'log.showSignature=false', 'log', '--no-merges', '--topo-order', '--reverse', `--format=%x1e%H%x00%s%x00${trailer('Fix-Proof')}%x00${trailer('Fix-Proof-For')}%x00%b`, `${base}..${head}`]).toString();
+  const log = git(['-c', 'log.showSignature=false', 'log', '--topo-order', '--reverse', `--format=%x1e%H%x00%s%x00${trailer('Fix-Proof')}%x00${trailer('Fix-Proof-For')}%x00%b`, `${base}..${head}`]).toString();
   return log.split('\x1e').slice(1).map((entry) => {
     const [sha, subject, proof, proofFor, body, ...rest] = entry.split('\0');
     if (!/^[0-9a-f]{40,64}$/.test(sha) || body === undefined || rest.length) throw new Error(`git printed a commit that cannot be read: ${entry.slice(0, 60)}`);
@@ -116,7 +116,7 @@ function isAncestor(older, newer) {
   return status === 0;
 }
 
-/** What a commit changed: each path with its content and mode before and after, and whether all of it is test code. */
+/** What a commit changed, a merge against the branch it was made on: each path with its content and mode before and after, and whether all of it is test code. */
 function readChanges(sha) {
   const fields = git(['diff-tree', '-r', '-z', '--raw', '--no-renames', '--no-commit-id', '--full-index', `${sha}^`, sha]).toString().split('\0');
   const blob = (mode, id) => (/^0+$/.test(mode) || mode === '160000' ? null : git(['cat-file', 'blob', id]));
@@ -420,7 +420,9 @@ async function prove(checkout, sha, prover) {
       misses.push(no('broken', `with the fix in place, ${STOPPED[kept.stopped](kept.detail)}`));
       continue;
     }
+    // Two tests of one name in one place are told apart by nothing, so both must pass.
     const passed = new Set(kept.results.filter(({ result }) => result === 'passed').map(({ key }) => key));
+    for (const { key, result } of kept.results) if (result !== 'passed') passed.delete(key);
     if (!passed.size) {
       const failed = kept.results.find(({ result }) => result === 'failed');
       misses.push(failed ? no('broken', `with the fix in place, "${failed.name}" fails: ${firstLine(failed.message)}`)
