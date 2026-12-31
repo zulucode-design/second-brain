@@ -3358,11 +3358,23 @@ pub async fn get_quick_access(state: State<'_, AppState>) -> Result<Vec<NoteEntr
         .map_err(|error| error.to_string())?
 }
 
+/// A note that moves meanwhile changes the list too, so both hold the same lock.
+fn change_quick_access(
+    state: &State<'_, AppState>,
+    change: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let _mutation = state
+        .note_mutation
+        .lock()
+        .map_err(|error| error.to_string())?;
+    change(&active_vault(state)?)
+}
+
 #[tauri::command]
 pub fn add_quick_access(state: State<'_, AppState>, note_relative: String) -> Result<(), String> {
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
-    operations::add_quick_access(vault_path, &note_relative)
+    change_quick_access(&state, |vault| {
+        operations::add_quick_access(vault, &note_relative)
+    })
 }
 
 #[tauri::command]
@@ -3370,16 +3382,50 @@ pub fn remove_quick_access(
     state: State<'_, AppState>,
     note_relative: String,
 ) -> Result<(), String> {
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
-    operations::remove_quick_access(vault_path, &note_relative)
+    change_quick_access(&state, |vault| {
+        operations::remove_quick_access(vault, &note_relative)
+    })
 }
 
 #[tauri::command]
 pub fn reorder_quick_access(state: State<'_, AppState>, paths: Vec<String>) -> Result<(), String> {
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
-    operations::save_quick_access(vault_path, &paths)
+    change_quick_access(&state, |vault| operations::save_quick_access(vault, &paths))
+}
+
+#[cfg(test)]
+mod quick_access_tests {
+    use super::*;
+
+    #[test]
+    fn the_list_changes_only_under_the_lock_of_the_notes() {
+        let vault = std::env::temp_dir().join(format!("sb-quick-access-{}", uuid::Uuid::new_v4()));
+        operations::ensure_vault_structure(vault.to_str().unwrap()).unwrap();
+        std::fs::write(vault.join("Areas/One.md"), "text").unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(AppState::new(AppConfig {
+            active_vault: Some(vault.to_string_lossy().into_owned()),
+            ..Default::default()
+        }));
+        let state = || app.state::<AppState>();
+        let one = || "Areas/One.md".to_string();
+
+        let list = vault.join(".helixnotes/quick_access.json");
+        add_quick_access(state(), one()).unwrap();
+        let before = std::fs::read(&list).unwrap();
+
+        // Whoever takes a poisoned lock fails, so this needs no second thread and no clock.
+        let holder = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let state = state();
+            let _held = state.note_mutation.lock().unwrap();
+            panic!("while it holds the lock");
+        }));
+        assert!(holder.is_err());
+        assert!(add_quick_access(state(), one()).is_err());
+        assert!(remove_quick_access(state(), one()).is_err());
+        assert!(reorder_quick_access(state(), vec![one()]).is_err());
+        assert_eq!(std::fs::read(&list).unwrap(), before);
+        std::fs::remove_dir_all(vault).unwrap();
+    }
 }
 
 fn is_counted_vault_file(vault: &Path, path: &Path) -> bool {

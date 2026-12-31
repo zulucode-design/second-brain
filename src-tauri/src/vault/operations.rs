@@ -3122,19 +3122,17 @@ fn load_quick_access_entries(vault_path: &str) -> Result<Vec<QuickAccessEntry>, 
             "Unsupported Quick Access version: {}",
             file.version
         )),
-        StoredQuickAccess::Legacy(paths) => {
-            let entries = paths
-                .into_iter()
-                .map(|relative_path| QuickAccessEntry {
-                    note_id: quick_access_note_id(vault_path, &relative_path)
-                        .ok()
-                        .flatten(),
-                    relative_path,
-                })
-                .collect::<Vec<_>>();
-            save_quick_access_entries(vault_path, &entries)?;
-            Ok(entries)
-        }
+        // Not saved here: the list is also read in the background, where saving it could undo what a
+        // move has just written. Whoever changes the list next saves it in the current form.
+        StoredQuickAccess::Legacy(paths) => Ok(paths
+            .into_iter()
+            .map(|relative_path| QuickAccessEntry {
+                note_id: quick_access_note_id(vault_path, &relative_path)
+                    .ok()
+                    .flatten(),
+                relative_path,
+            })
+            .collect()),
     }
 }
 
@@ -4905,23 +4903,24 @@ mod tests {
         let first = create_note(&vault_str, Some("Projects"), "First").unwrap();
         let second = create_note(&vault_str, Some("Resources"), "Second").unwrap();
         let legacy = vec!["Resources/Second.md", "Projects/First.md"];
-        fs::write(
-            helixnotes_dir(&vault_str).join("quick_access.json"),
-            serde_json::to_vec(&legacy).unwrap(),
-        )
-        .unwrap();
+        let file = helixnotes_dir(&vault_str).join("quick_access.json");
+        let old = serde_json::to_vec(&legacy).unwrap();
+        fs::write(&file, &old).unwrap();
 
         assert_eq!(super::load_quick_access(&vault_str).unwrap(), legacy);
         let stored = super::load_quick_access_entries(&vault_str).unwrap();
         assert_eq!(stored.len(), 2);
         assert_eq!(stored[0].note_id.as_deref(), Some(second.meta.id.as_str()));
         assert_eq!(stored[1].note_id.as_deref(), Some(first.meta.id.as_str()));
-        let disk: serde_json::Value = serde_json::from_slice(
-            &fs::read(helixnotes_dir(&vault_str).join("quick_access.json")).unwrap(),
-        )
-        .unwrap();
+        assert_eq!(super::get_quick_access_notes(&vault_str).unwrap().len(), 2);
+        // It is read in the background too, so only a change of the list writes it.
+        assert_eq!(fs::read(&file).unwrap(), old);
+
+        let paths = super::load_quick_access(&vault_str).unwrap();
+        save_quick_access(&vault_str, &paths).unwrap();
+        let disk: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(disk["version"], 1);
-        assert!(disk["entries"].is_array());
+        assert_eq!(disk["entries"][0]["note_id"], second.meta.id);
         fs::remove_dir_all(vault).unwrap();
     }
 
