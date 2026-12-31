@@ -566,6 +566,7 @@ test('the Rust tests that may use changed test code are those of its file, or al
   assert.deepEqual(sharing(file('', '', ' b(); ')), []);
   assert.deepEqual(sharing(file('', 'const N: u8 = 2;')), ['vault::tests::one']);
   assert.deepEqual(sharing(file('', 'pub(crate) const N: u8 = 2;')), [CRATE]);
+  assert.deepEqual(sharing(file('', 'impl Default for super::Vault { fn default() -> Self { Self } }')), [CRATE]);
   assert.deepEqual(sharing(`${file('', 'const N: u8 = 2;')}mod other;\n`), [CRATE]);
   assert.deepEqual(sharing(file('', '', '\n    #[cfg(test)]\n    hook();\n')), [CRATE]);
   assert.deepEqual(sharing('fn help() {}\n#[test]\nfn two() {}\n', true), ['vault::two']);
