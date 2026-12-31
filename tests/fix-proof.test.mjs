@@ -161,6 +161,37 @@ test('the list of known mistakes is no document', (t) => {
   assert.deepEqual(prove().verdicts, ['proven', 'none']);
 });
 
+test('a fix that changes the installed packages is unchecked, unless its other changes prove it', (t) => {
+  const { root, commit, prove } = makeRepo(t);
+  // What is installed here is the package after the fix.
+  mkdirSync(join(root, 'node_modules/dep'), { recursive: true });
+  writeFileSync(join(root, 'node_modules/dep/package.json'), '{"name":"dep","main":"index.js"}');
+  writeFileSync(join(root, 'node_modules/dep/index.js'), 'exports.value = 2;\n');
+  const wants = (version, more = {}) => ({ 'package.json': JSON.stringify({ type: 'module', dependencies: { dep: version }, ...more }) });
+  const uses = "import assert from 'node:assert/strict';\nimport test from 'node:test';\nimport dep from 'dep';\ntest('two', () => assert.equal(dep.value, 2));\n";
+  commit('feat: dep', wants('1.0.0'));
+  commit('fix: update dep', { ...wants('2.0.0'), 'tests/dep.test.mjs': uses });
+  commit('fix: update and add', { ...wants('3.0.0'), 'pnpm-lock.yaml': 'x', ...PROVEN });
+  commit('fix: a script', { ...wants('3.0.0', { scripts: { a: 'b' } }), 'tests/dep.test.mjs': `${uses}// More.\n` });
+  const { status, report, verdicts } = prove();
+  assert.deepEqual(verdicts, ['unchecked', 'proven', 'passes'], JSON.stringify(report.commits, null, 1));
+  assert.equal(status, 1);
+  assert.match(report.commits[0].reason, /^it changes package\.json, and .*`Fix-Proof: none, <reason>`/);
+});
+
+test('a changed crate version counts with and without the fix', (t) => {
+  const { commit, prove } = makeRepo(t);
+  const [one, two] = ['1', '2'].map((version) => ({
+    'src-tauri/Cargo.toml': `${CARGO}\n[dependencies]\nsum = { path = "sum-${version}" }\n`,
+    'src-tauri/Cargo.lock': `version = 4\n\n[[package]]\nname = "sample"\nversion = "0.1.0"\ndependencies = [\n "sum",\n]\n\n[[package]]\nname = "sum"\nversion = "${version}.0.0"\n`,
+  }));
+  const sum = (version, body) => ({ [`src-tauri/sum-${version}/Cargo.toml`]: `[package]\nname = "sum"\nversion = "${version}.0.0"\nedition = "2021"\n`, [`src-tauri/sum-${version}/src/lib.rs`]: `pub fn add(a: i32, b: i32) -> i32 {\n    ${body}\n}\n` });
+  commit('feat: crate', { ...one, ...sum(1, 'a - b'), ...sum(2, 'a + b'), ...crate('pub use sum::add;\n', '') });
+  commit('fix: update sum', { ...two, ...crate('pub use sum::add;\n', rustTest('adds', 'assert_eq!(add(1, 2), 3);')) });
+  const { report, verdicts } = prove();
+  assert.deepEqual(verdicts, ['proven'], JSON.stringify(report.commits, null, 1));
+});
+
 test('a trailer with a reason excuses a fix, on the commit or on a later one, and is listed', (t) => {
   const { commit, prove } = makeRepo(t);
   const own = commit('fix: one\n\nWhy.\n\nFix-Proof: none, needs a Windows desktop\nCo-Authored-By: A <a@example.com>', { 'src/add.mjs': RIGHT });

@@ -28,7 +28,9 @@
 // run, the likelier is such a race, so look at the test it names.
 //
 // Every run of the tests starts from the same state: the files as they were checked out, and an empty home. What they
-// leave in node_modules, which is that of this checkout, and in the folder of the Rust builds stays.
+// leave in node_modules, which is that of this checkout, and in the folder of the Rust builds stays. So a fix that
+// changes the installed Node packages is never tried with the old ones. Unless its other changes prove it, it is
+// UNCHECKED and needs a trailer. Cargo.toml and Cargo.lock go back like any other file.
 //
 // The tests run with a home, settings and temporary folder inside the checkout, and without the session bus. On
 // Windows that does not hold back code that asks the system: the Credential Manager and the known folders, which the
@@ -44,7 +46,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, sym
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { parseArgs } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { Checkout, HOME_FOLDERS, run, wasInterrupted } from './fix-proof/checkout.mjs';
 import { bodyOf, buildErrors, changedTests, CRATE, isTestFile, markTestModules, oldBody, readResults, sharingTests, testFunctions, withTests, withoutBroken } from './fix-proof/rust.mjs';
 import { missingImport, withoutImport } from './fix-proof/script.mjs';
@@ -133,6 +135,15 @@ function readChanges(sha) {
 const lf = (bytes) => bytes.toString('utf8').replace(/\r\n/g, '\n');
 const fileAt = (ref) => (path) => (git(['ls-tree', '--full-tree', ref, '--', path]).length ? lf(git(['cat-file', 'blob', `${ref}:${path}`])) : undefined);
 const marked = (path, bytes, ref) => Buffer.from(markTestModules(path, lf(bytes), fileAt(ref)));
+
+const INSTALLED = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'overrides', 'resolutions', 'pnpm', 'packageManager'];
+
+/** Whether a change alters which Node packages are installed. Cargo needs no such question, because it reads its files anew. */
+function changesPackages({ path, old, now }) {
+  if (path !== 'package.json') return /^(?:pnpm-lock\.yaml|pnpm-workspace\.yaml|\.npmrc|\.pnpmfile\.c?js|patches\/.*)$/.test(path);
+  const [before, after] = [old, now].map((bytes) => (bytes ? JSON.parse(bytes) : {}));
+  return INSTALLED.some((name) => !isDeepStrictEqual(before[name], after[name]));
+}
 
 /** The hunks between two texts, with starts counted from 0. */
 const diffIn = (folder) => (before, after) => {
@@ -436,7 +447,10 @@ async function prove(checkout, sha, prover) {
     }
     misses.push(miss);
   }
-  return misses[0] ? { ...misses[0], reason: misses.map(({ reason }) => reason).join('; ') } : no('none', 'it changes no test');
+  const miss = misses[0] ? { ...misses[0], reason: misses.map(({ reason }) => reason).join('; ') } : no('none', 'it changes no test');
+  const packages = fix.find(changesPackages);
+  if (!packages) return miss;
+  return { unchecked: true, reason: `it changes ${packages.path}, and its tests ran with the packages installed here, never with the old ones (${miss.reason}). See the test fail with the old packages, then say where in the last paragraph: \`Fix-Proof: none, <reason>\`, or \`Fix-Proof-For: <sha> none, <reason>\` in a later commit` };
 }
 
 function proofFile(sha, prover) {
