@@ -1,0 +1,14 @@
+Faults 1273 and 1304, before c4d9939: after one error the teardown was skipped, and Windows kept the test profile.
+--- scripts/alpha-harness.mjs
+    async cleanup(evidencePath) {
+      let firstError;
+      if (driverPid) {
+        try {
+          observation(evidencePath, 'driver-stopped', 'windows', runWindowsAction('stop-driver', { driverPid }));
+        } catch (error) {
+          firstError = error;
+        }
+      }
+      firstError ??= await finalizeWindows(sshHost, runId, evidencePath);
+      if (firstError) throw firstError;
+    },

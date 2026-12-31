@@ -1,0 +1,19 @@
+After a964ee1: the operation proves the path before it reads.
+--- src-tauri/src/commands.rs
+#[tauri::command]
+pub fn read_note(state: State<'_, AppState>, path: String) -> Result<NoteContent, String> {
+    let vault_path = active_vault_path(&state)?;
+    operations::read_note(&vault_path, &path)
+}
+
+/// Takes no path, and a Notion page is not one.
+#[tauri::command]
+pub fn notion_setup(parent_page_id: String) -> Result<(), String> {
+    setup(&parent_page_id)
+}
+--- src-tauri/src/vault/operations.rs
+pub fn read_note(vault_path: &str, path: &str) -> Result<NoteContent, String> {
+    let path = ensure_note_path(vault_path, Path::new(path))?;
+    let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    Ok(parse(&raw))
+}

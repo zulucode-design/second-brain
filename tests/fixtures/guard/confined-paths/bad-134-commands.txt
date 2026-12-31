@@ -1,0 +1,24 @@
+Fault 134, before a964ee1.
+--- src-tauri/src/commands.rs
+#[tauri::command]
+pub fn read_note(path: String) -> Result<NoteContent, String> {
+    operations::read_note(&path)
+}
+
+#[tauri::command]
+pub fn move_notebook(
+    state: State<'_, AppState>,
+    notebook_path: String,
+    dest_parent: String,
+) -> Result<String, String> {
+    operations::move_notebook(&notebook_path, &dest_parent)
+}
+--- src-tauri/src/vault/operations.rs
+pub fn read_note(path: &str) -> Result<NoteContent, String> {
+    let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    Ok(parse(&raw))
+}
+
+pub fn move_notebook(source: &str, dest_parent: &str) -> Result<String, String> {
+    fs::rename(source, dest_parent).map_err(|e| e.to_string())
+}

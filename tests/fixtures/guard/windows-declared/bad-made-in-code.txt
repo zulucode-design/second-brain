@@ -1,0 +1,11 @@
+Two windows that only the code names, one through a constant.
+--- src-tauri/tauri.conf.json
+{ "app": { "windows": [{ "title": "Second Brain", "label": "main" }] } }
+--- src-tauri/capabilities/default.json
+{ "identifier": "default", "windows": ["main"], "permissions": ["core:default"] }
+--- src-tauri/src/lib.rs
+const TRAY: &str = "tray";
+fn open(app: &AppHandle) {
+    let _ = tauri::WebviewWindowBuilder::new(app, "about", WebviewUrl::default()).build();
+    let _ = app.get_webview_window(crate::TRAY);
+}

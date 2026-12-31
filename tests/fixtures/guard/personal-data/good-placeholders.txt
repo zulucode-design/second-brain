@@ -1,0 +1,6 @@
+Names that name nobody.
+--- docs/setup.md
+Vaults live in /home/user/vault or C:\Users\user\vault; `$HOME` and /home/<name> work too.
+Write to someone@example.com. Commits end with <noreply@anthropic.com>.
+Install pnpm@11.22.0 and dtolnay/rust-toolchain@1.90.0, icons/128x128@2x.png, git@github.com:owner/repo.git.
+A fetch of 100.64.0.1 is refused, like 192.168.1.10.

@@ -14,6 +14,8 @@
 //! pnpm test:rust sync_sidecar::live_tests -- --ignored --nocapture
 //! ```
 
+#![cfg(test)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

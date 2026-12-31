@@ -1,0 +1,18 @@
+open_index as it stands since 0554c50.
+--- src-tauri/src/state.rs
+pub struct AppState {
+    pub config: Mutex<AppConfig>,
+    /// The background pass reading the open vault's new notes, once it has started one.
+    pub catch_up: Mutex<Option<crate::search::catch_up::CatchUp>>,
+    pub semantic_index: Mutex<Option<Arc<SemanticIndex>>>,
+    pub importing: AtomicBool,
+    pub note_mutation: Mutex<()>,
+    pub vault_transition: tokio::sync::Mutex<()>,
+}
+--- src-tauri/src/similar_notes.rs
+pub(crate) fn open_index(state: &AppState) -> Option<(Arc<SemanticIndex>, String)> {
+    let index = state.semantic_index.lock().ok()?.clone()?;
+    let vault = state.config.lock().ok()?.active_vault.clone()?;
+    let still = state.semantic_index.lock().ok()?.clone()?;
+    Arc::ptr_eq(&index, &still).then_some((index, vault))
+}

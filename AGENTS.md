@@ -37,8 +37,12 @@ workflow below); Sol (Codex `gpt-6.1-sol`, reasoning effort xhigh) does the admi
   the first pass and however small the fix. When Kiro's fix for a finding has failed intake or review
   twice, Claude briefs Kiro again with a diagnosis. When Nicolas asks, agents Claude directs do the
   work instead; Sol is never one of them. A finding in Sol's report goes to Sol, who wrote it.
-- **Sol** runs the tests and checks (`pnpm verify`, manual runs, verification matrices) and reports
-  failures back to Claude. Sol also runs the final review below, opens the pull request once that
+- **Whoever writes code** first reads the
+  [defect guide](docs/agents/defect-checklist.md) and the output of `pnpm guard --guide <files to change>`,
+  and runs `pnpm guard` before each commit.
+- **Sol** runs the checks a script cannot start here (Windows runs, manual runs, installed-app checks,
+  verification matrices) and reports failures back to Claude. The review script runs `pnpm verify` on
+  this machine, so Sol does not. Sol also runs the final review below, opens the pull request once that
   review is clean, watches CI and reports failures back to Claude, and merges.
 - **Merging waits for Nicolas.** When review and CI pass on the PR's head, Claude tells Nicolas the
   PR can merge, and Sol merges after his go-ahead.
@@ -56,11 +60,14 @@ reports separately:
 - **Spec** checks the change against what it was asked to do: the issue, or Nicolas's request when
   there is no issue.
 - **Standards** checks it against this repo's rules.
-- **Adversarial** assumes a bug is there and hunts it with
-  [docs/agents/defect-checklist.md](docs/agents/defect-checklist.md).
+- **Adversarial** assumes a bug is there and hunts it with the defect guide.
 
-Before a change goes to any review, whoever wrote it answers that checklist against the diff and fixes
-what turns up.
+Each finding names its form in [docs/agents/defects/forms.json](docs/agents/defects/forms.json) as
+`FORM: kind/form`, or `FORM: new` when none fits.
+
+Before a change goes to any review, whoever wrote it answers the guide again against the diff and fixes
+what turns up. Once #296 lands, every commit that fixes a defect also carries a test that fails without
+the fix.
 
 Every new head commit is reviewed, at the smallest scope that covers what is new in it. "Code" here is
 any file the branch changes outside `docs/`.
@@ -76,8 +83,9 @@ than `docs/` and Markdown also needs two independent whole reviews over its life
 misses defects the other finds: usually its first review and its closing pass. A reviewer who was given
 earlier findings to confirm is not independent. Such a branch whose first review is clean gets a second.
 After that, a head with no new code needs only the light review.
-`python3 ~/sb-sol/review.py <worktree> --issue <N>` picks the scope, runs Sol and keeps the record.
-Where that script is missing, apply the table by hand.
+`python3 ~/sb-sol/review.py <worktree> --issue <N>` runs `pnpm guard` and `pnpm verify`, picks the scope,
+runs Sol and keeps the record. On red it exits 5 and starts no review; Claude has the code fixed first.
+Where that script is missing, run both commands and apply the table by hand.
 
 Fix every finding, at every site of its defect class. A finding may stay unfixed only when a follow-up
 issue is open to fix it and the PR body names the finding, the reason it stays, and that issue's
@@ -93,6 +101,17 @@ silent-failure path and an unverified Windows build.
 
 Published history is append-only, for every agent and on every branch: no force-push, and no
 amending or rebasing a commit once it has been pushed. Fix forward with a new commit.
+
+## Defect list
+
+`docs/agents/defects/forms.json` holds each form of past mistake, its rule and what blocks it. The faults
+behind it are in a private history, `~/sb-sol/defects/`. The review script adds its findings there; add a
+fault found any other way with `review.py --add-fault`.
+
+After every 10 merged issues (a merged PR that closes none counts as one), refresh the list by
+`~/sb-sol/defects/REFRESH.md` before a new branch's first review; the script exits 6 until then. A refresh
+never removes an entry: it marks a duplicate `merged_into`. The three worst P1 or P2 mistakes that came
+back each get a new or stronger check.
 
 ## PowerShell on the Windows machine
 

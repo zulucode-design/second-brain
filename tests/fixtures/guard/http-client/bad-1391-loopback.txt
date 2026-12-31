@@ -1,0 +1,9 @@
+Fault 1391, before 9652e5c: a client built before the crypto provider is installed.
+--- src-tauri/src/semantic_search.rs
+fn client(&self) -> Result<&reqwest::blocking::Client, String> {
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(crate::ai_health::REQUEST_CONNECT_TIMEOUT)
+        .build()
+        .map_err(|error| format!("Could not start the embedding client: {error}"))?;
+    Ok(self.client.get_or_init(|| client))
+}

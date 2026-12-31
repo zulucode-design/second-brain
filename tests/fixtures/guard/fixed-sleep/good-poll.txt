@@ -1,0 +1,21 @@
+A loop with a limit, a slow peer on its own thread, a zero timeout and shipped code.
+--- src-tauri/src/semantic_search.rs
+fn head_start() {
+    std::thread::sleep(Duration::from_millis(400));
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn waits_for_the_pass() {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        while !done() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+--- tests/save.test.mjs
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+timer = setTimeout(() => reject(new Error('the run did not stop')), 5_000);

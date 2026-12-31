@@ -1,0 +1,7 @@
+The same wait in a Node test.
+--- tests/save.test.mjs
+test('saves after a while', async () => {
+  save();
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(saved, true);
+});

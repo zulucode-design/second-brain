@@ -1,0 +1,9 @@
+Fault 1458, before 26c664e: two backups in one second got one name, and the second emptied the first.
+--- src-tauri/src/backup.rs
+fn create(backup_dir: &Path, kind: Kind) -> Result<(), String> {
+    let timestamp = Utc::now().format("%Y-%m-%dT%H-%M-%S").to_string();
+    let backup_path = backup_dir.join(format!("{}-{timestamp}.zip", kind.prefix()));
+    let file = fs::File::create(&backup_path)
+        .map_err(|e| format!("Failed to create backup file: {}", e))?;
+    archive(file)
+}

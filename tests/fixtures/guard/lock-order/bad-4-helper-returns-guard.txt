@@ -1,0 +1,29 @@
+The shape of similar_notes.rs::notes_settled: the guard comes back from a helper and from a helper of that helper.
+--- src-tauri/src/state.rs
+pub struct AppState {
+    pub config: Mutex<AppConfig>,
+    /// The background pass reading the open vault's new notes, once it has started one.
+    pub catch_up: Mutex<Option<crate::search::catch_up::CatchUp>>,
+    pub semantic_index: Mutex<Option<Arc<SemanticIndex>>>,
+    pub importing: AtomicBool,
+    pub note_mutation: Mutex<()>,
+    pub vault_transition: tokio::sync::Mutex<()>,
+}
+--- src-tauri/src/similar_notes.rs
+fn slot_settled(state: &AppState) -> Option<MutexGuard<'_, Option<Arc<SemanticIndex>>>> {
+    match state.semantic_index.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+fn slot_still_settled(state: &AppState, leases: usize) -> Option<MutexGuard<'_, Option<Arc<SemanticIndex>>>> {
+    slot_settled(state).filter(|_held| state.bulk_mutation.granted() == leases)
+}
+
+pub(crate) fn rerun(state: &AppState, leases: usize) -> Option<String> {
+    let slot = slot_still_settled(state, leases)?;
+    let vault = state.config.lock().ok()?.active_vault.clone()?;
+    slot.as_ref().map(|_index| vault)
+}

@@ -1,0 +1,18 @@
+Fault 1447, before 9eafc6a.
+--- src-tauri/src/state.rs
+pub struct AppState {
+    pub config: Mutex<AppConfig>,
+    /// The background pass reading the open vault's new notes, once it has started one.
+    pub catch_up: Mutex<Option<crate::search::catch_up::CatchUp>>,
+    pub semantic_index: Mutex<Option<Arc<SemanticIndex>>>,
+    pub importing: AtomicBool,
+    pub note_mutation: Mutex<()>,
+    pub vault_transition: tokio::sync::Mutex<()>,
+}
+--- src-tauri/src/search/external.rs
+fn semantic_index(state: &AppState, vault_path: &str) -> Option<Arc<SemanticIndex>> {
+    let semantic = state.semantic_index.lock().ok()?;
+    let config = state.config.lock().ok()?;
+    let open = config.active_vault.as_deref() == Some(vault_path);
+    open.then(|| semantic.clone()).flatten()
+}

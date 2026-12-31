@@ -1,0 +1,7 @@
+Evidence files named the person and the machine (made-up names here).
+--- docs/reports/evidence/ask-run.json
+{ "vault": "/home/alicegarcia/vaults/ask", "host": "alice-laptop.tail1234.ts.net" }
+--- src-tauri/src/sync_sidecar.rs
+const PEER: &str = "tcp://100.98.12.7:22000";
+--- docs/setup.md
+Run it from C:\Users\Alicia\app, or write to alicia.garcia@gmail.com.

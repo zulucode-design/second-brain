@@ -11,7 +11,7 @@ const repoPath = fileURLToPath(repo);
 
 test('pnpm install fails when the prepare svelte-kit sync fails', async () => {
   const packageJson = JSON.parse(await readFile(new URL('package.json', repo), 'utf8'));
-  assert.equal(packageJson.scripts.prepare, 'svelte-kit sync');
+  assert.match(packageJson.scripts.prepare, /^svelte-kit sync && /);
 
   const fixture = await mkdtemp(join(tmpdir(), 'second-brain-install-failure-'));
   try {

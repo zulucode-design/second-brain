@@ -1,0 +1,12 @@
+Text that only looks like the call, and a call whose text holds quotes and brackets.
+--- src/lib/a.ts
+const help = 'Call .setContent(html) here';
+const longer = `a ${name} .setContent(html) ${`.setContent(${name})`}`;
+const pattern = /\.setContent\([^)]*\)/;
+editor.commands.setContent('<p>It\'s (', { emitUpdate: false });
+editor.commands.setContent(`<p>${list.map((item) => `${item}`).join(', ')}</p>`, { emitUpdate: false });
+--- src/lib/B.svelte
+<p title="a.setContent(html)">.setContent(html) isn't run here</p>
+<style>
+  p::after { content: '.setContent(html)'; }
+</style>
