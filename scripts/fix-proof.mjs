@@ -182,19 +182,21 @@ function shippedChanges(folder, changes, keep) {
   }).filter(({ differs }) => differs);
 }
 
+/** A macro or a helper of any Rust file can tell a test its line, and taking the fix out of `moved` changes that. */
+function refuseLines(checkout, moved) {
+  const source = join(checkout.tree, 'src-tauri/src');
+  for (const name of readdirSync(source, { recursive: true }).filter((entry) => entry.endsWith('.rs'))) {
+    const text = lf(readFileSync(join(source, name)));
+    const why = asksForLine(name, text) ? 'asks for a line of code, and moving the tests changes that' : takesByPath(name, text) && 'takes in code by a path, and that code may ask for a line, which moving the tests changes';
+    if (why) throw Object.assign(new Error(`the fix cannot be taken out of ${moved}, because src-tauri/src/${name.replaceAll('\\', '/')} ${why}`), { kind: 'covered' });
+  }
+}
+
 /** Takes the fix out of the checkout of `prover`, and nothing that a later commit did. */
 function takeOut(checkout, shipped, prover) {
   const covered = (what) => Object.assign(new Error(`the fix cannot be taken out, because a later commit ${what}`), { kind: 'covered' });
-  const moved = shipped.find(({ body }) => body !== undefined);
-  if (moved) {
-    // A macro or a helper of any file can tell a test its line, and moving the test changes that.
-    const source = join(checkout.tree, 'src-tauri/src');
-    for (const name of readdirSync(source, { recursive: true }).filter((entry) => entry.endsWith('.rs'))) {
-      const text = lf(readFileSync(join(source, name)));
-      const why = asksForLine(name, text) ? 'asks for a line of code, and moving the tests changes that' : takesByPath(name, text) && 'takes in code by a path, and that code may ask for a line, which moving the tests changes';
-      if (why) throw Object.assign(new Error(`the fix cannot be taken out of ${moved.path}, because src-tauri/src/${name.replaceAll('\\', '/')} ${why}`), { kind: 'covered' });
-    }
-  }
+  const moved = shipped.find(({ body }) => body !== undefined)?.path;
+  if (moved) refuseLines(checkout, moved);
   for (const { path, old, now, oldMode, mode, body } of shipped) {
     const target = join(checkout.tree, path);
     if (old === null) {
@@ -226,6 +228,8 @@ function takeOut(checkout, shipped, prover) {
       chmodSync(target, back === '100755' ? 0o755 : 0o644);
     }
   }
+  // The old code may do so where the fix did not.
+  if (moved) refuseLines(checkout, moved);
 }
 
 /**

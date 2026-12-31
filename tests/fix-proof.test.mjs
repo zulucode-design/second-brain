@@ -720,10 +720,10 @@ test('a fix is not taken out where a Rust test could fail only because code move
   const tests = (text) => `#[cfg(test)]\nmod tests {\n${text}}\n`;
   const adds = rustTest('adds', 'assert_eq!(super::add(1, 2), 3);');
   const lib = (text) => ({ 'src-tauri/Cargo.toml': CARGO, 'src-tauri/Cargo.lock': LOCK, 'src-tauri/src/lib.rs': text });
-  const refused = (name, before, after, reason, help = '') => {
-    const files = (text) => ({ ...lib(text), 'src-tauri/src/help.rs': help, 'tests/at.txt': '#[track_caller]\npub fn at() -> u32 {\n    std::panic::Location::caller().line()\n}\n' });
-    commit(`feat: ${name}`, files(before));
-    commit(`fix: ${name}`, files(after));
+  const refused = (name, before, after, reason, help = '', oldHelp = help) => {
+    const files = (text, helper) => ({ ...lib(text), 'src-tauri/src/help.rs': helper, 'tests/at.txt': '#[track_caller]\npub fn at() -> u32 {\n    std::panic::Location::caller().line()\n}\n' });
+    commit(`feat: ${name}`, files(before, oldHelp));
+    commit(`fix: ${name}`, files(after, help));
     return reason;
   };
   const macro = /macro outside its functions/;
@@ -749,7 +749,9 @@ test('a fix is not taken out where a Rust test could fail only because code move
     refused('line from a macro', `mod help;\n${add('a - b')}`, `mod help;\n${tests(rustTest('helped', 'assert_eq!(crate::at!(), 6);'))}${add('a + b')}`, line, 'mod inner {\n    #[macro_export]\n    macro_rules! at { () => { line!() } }\n}\n'),
     refused('line from a path', `mod help;\n${add('a - b')}`, `mod help;\n${tests(rustTest('helped', 'assert_eq!(crate::help::inner::at(), 6);'))}${add('a + b')}`, /help\.rs takes in code by a path/, '#[path = "../../tests/at.txt"]\npub mod inner;\n'),
     refused('line from an include', `mod help;\n${add('a - b')}`, `mod help;\n${tests(rustTest('helped', 'assert_eq!(crate::help::at(), 6);'))}${add('a + b')}`, /help\.rs takes in code by a path/, 'include!("../../tests/at.txt");\n'),
-    refused('line in the old code', `pub fn at() -> u32 { line!() }\n${add('a - b')}`, `pub fn at() -> u32 { 1 }\n${add('a + b')}${tests(adds)}`, /asked for a line of code/),
+    refused('line in the old code', `pub fn at() -> u32 { line!() }\n${add('a - b')}`, `pub fn at() -> u32 { 1 }\n${add('a + b')}${tests(adds)}`, line),
+    ...['#[path = "../../tests/at.txt"]\nmod inner;\npub use inner::at;\n', 'include!("../../tests/at.txt");\n', '#[track_caller]\npub fn at() -> u32 {\n    std::panic::Location::caller().line()\n}\n'].map((oldHelp, index) => refused(`old helper ${index}`,
+      `mod help;\n${add('a - b')}`, `mod help;\n${tests(rustTest('helped', 'assert_eq!(crate::help::at(), 6);'))}${add('a + b')}`, index < 2 ? /help\.rs takes in code by a path/ : line, 'pub fn at() -> u32 { 6 }\n', oldHelp)),
     ...['3', '9'].map((last) => refused(`hook before ${last}`,
       'pub fn log() -> Vec<u8> {\n    let mut log = vec![];\n    log.push(1);\n    log.push(4);\n    log\n}\n',
       `pub fn log() -> Vec<u8> {\n    let mut log = vec![];\n    log.push(2);\n    #[cfg(test)]\n    log.push(9);\n    log.push(${last});\n    log\n}\n${tests(rustTest('second', 'assert_eq!(super::log()[1], 9);'))}`, hook)),

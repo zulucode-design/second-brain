@@ -142,13 +142,12 @@ export const asksForLine = (path, text) => /\b(?:line|column|caller|set_hook|upd
  * The body with the tests of `text` after it. In Rust the place of an item says nothing, but for a macro: what stands
  * after it can call it, and gets the last one of its name. So a file with one outside its functions and modules is refused.
  * A macro that another macro defines needs no care, as rustc refuses a name that then has two meanings. Code that
- * asked for its own line is refused too. For what is there now `takeOut` looks at every file.
+ * asks for its own line is refused by `takeOut`, which sees every file.
  */
 export function withTests(path, body, text) {
   const codes = [text, body].map((each) => maskRust(path, each));
   const placed = codes.some((code) => [...code.matchAll(/\bmacro_(?:rules|use)\b/g)].some(({ index }) => depthAt(code, index) === 0));
   if (placed) throw cannot(path, 'the file has a macro outside its functions and modules, and moving the tests could change which macro is called');
-  if (asksForLine(path, body)) throw cannot(path, 'it asked for a line of code, and moving the tests changes that');
   return `${body}\n${split(path, text).tests.join('\n')}\n`;
 }
 
