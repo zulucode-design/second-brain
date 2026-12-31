@@ -659,7 +659,7 @@ fn move_attachments(
         path.extension().and_then(|x| x.to_str()) != Some("md")
             && !path
                 .file_name()
-                .is_some_and(crate::durable::is_temporary_name)
+                .is_some_and(crate::durable::is_unfinished_name)
             && !has_excluded_component(
                 path,
                 vault,
@@ -1379,9 +1379,17 @@ mod tests {
         std::fs::write(&internal, "internal").unwrap();
         std::fs::write(&tool_state, "tool").unwrap();
         std::fs::write(&attachment, "image").unwrap();
-        // The app may have died while it wrote a note, or still need this to put one back.
-        let unfinished = vault.join("images").join(crate::durable::temporary_name());
-        std::fs::write(&unfinished, "part of a note").unwrap();
+        // The app may have died while it wrote these, or still need one to put a note back.
+        let id = Uuid::new_v4();
+        let unfinished = [
+            format!(".{id}.tmp"),
+            format!(".second-brain-backup-{id}.tmp"),
+            format!(".helixnotes-directory-move-{id}"),
+        ]
+        .map(|name| vault.join("images").join(name));
+        for path in &unfinished {
+            std::fs::write(path, "part of a file").unwrap();
+        }
 
         let mut failed = Vec::new();
         let files = list_files(&vault, &mut failed).unwrap();
@@ -1395,7 +1403,9 @@ mod tests {
 
         assert!(internal.is_file(), "app state must remain in place");
         assert!(tool_state.is_file(), "tool state must remain in place");
-        assert!(unfinished.is_file(), "an unfinished file must remain");
+        for path in unfinished {
+            assert!(path.is_file(), "{} must remain", path.display());
+        }
         assert!(
             moved_attachment.is_file(),
             "regular attachments should move"

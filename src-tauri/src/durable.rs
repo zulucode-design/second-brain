@@ -243,13 +243,34 @@ pub fn explain_rename(error: &std::io::Error) -> String {
 /// A name for a file that is not finished yet. Sync ignores hidden `.tmp` files. Not made from the
 /// name of the finished file, which may be as long as the filesystem allows, or not be UTF-8.
 pub fn temporary_name() -> String {
-    format!(".{}.tmp", uuid::Uuid::new_v4())
+    let (before, after) = TEMPORARY;
+    format!("{before}{}{after}", uuid::Uuid::new_v4())
 }
 
+/// What stands before and after the id in the names of the app's unfinished files.
+type NameParts = (&'static str, &'static str);
+const TEMPORARY: NameParts = (".", ".tmp");
+/// An archive of the vault that is still being written.
+pub const UNFINISHED_BACKUP: NameParts = (".second-brain-backup-", ".tmp");
+/// Marks a notebook that is being moved.
+pub const MOVE_MARKER: NameParts = (".helixnotes-directory-move-", "");
+
 pub fn is_temporary_name(name: &std::ffi::OsStr) -> bool {
+    has_id_between(name, TEMPORARY)
+}
+
+/// Whether the app gave this name to a file that it has not finished with, of any kind.
+pub fn is_unfinished_name(name: &std::ffi::OsStr) -> bool {
+    [TEMPORARY, UNFINISHED_BACKUP, MOVE_MARKER]
+        .into_iter()
+        .any(|parts| has_id_between(name, parts))
+}
+
+/// Whether a name is one that the app made, and not one of a user that looks like it.
+pub fn has_id_between(name: &std::ffi::OsStr, (before, after): NameParts) -> bool {
     name.to_str()
-        .and_then(|name| name.strip_prefix('.')?.strip_suffix(".tmp"))
-        .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
+        .and_then(|name| name.strip_prefix(before)?.strip_suffix(after))
+        .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok_and(|uuid| uuid.to_string() == id))
 }
 
 /// Move a finished file to `destination` in one step, so that nobody sees a part of it there, and

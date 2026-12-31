@@ -136,8 +136,6 @@ fn create_backup_of_kind(
     })
 }
 
-const UNFINISHED_PREFIX: &str = ".second-brain-backup-";
-
 /// The archive of a running backup, which can be as large as the vault, and the record that lets a
 /// later backup remove it after a crash.
 ///
@@ -157,7 +155,8 @@ impl Unfinished {
         let records = crate::machine_local::unfinished_backups_dir()?;
         let failed = |error: std::io::Error| format!("Could not record the backup: {error}");
         loop {
-            let name = format!("{UNFINISHED_PREFIX}{}.tmp", uuid::Uuid::new_v4());
+            let (before, after) = crate::durable::UNFINISHED_BACKUP;
+            let name = format!("{before}{}{after}", uuid::Uuid::new_v4());
             let record = records.join(&name);
             // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
             #[expect(
@@ -214,11 +213,7 @@ fn clear_unfinished_backups() {
     let records = crate::machine_local::unfinished_backups_dir().map(fs::read_dir);
     for entry in records.into_iter().flatten().flatten().flatten() {
         let (record, name) = (entry.path(), entry.file_name());
-        let id = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(UNFINISHED_PREFIX)?.strip_suffix(".tmp"));
-        if !id.is_some_and(|id| uuid::Uuid::try_parse(id).is_ok_and(|uuid| uuid.to_string() == id))
-        {
+        if !crate::durable::has_id_between(&name, crate::durable::UNFINISHED_BACKUP) {
             continue;
         }
         let Ok(mut file) = fs::OpenOptions::new().read(true).write(true).open(&record) else {
@@ -254,12 +249,12 @@ fn write_archive(vault: &Path, archive: &Path, include_attachments: bool) -> Res
         .compression_method(zip::CompressionMethod::Deflated)
         .compression_level(Some(6))
         .system(zip::System::Unix);
-    // The archive itself may be in here, under another spelling of its path: only its name is sure.
 
     let attachments_dir = vault.join(METADATA_DIR).join("attachments");
     // The archive holds exactly what a restore touches: the top-level entries it replaces and
     // the metadata directory, each subtree whole, nested dot entries included.
     // Attachments are the sole configurable exclusion because they can dominate backup size.
+    // The archive itself may be in here, under another spelling of its path: only its name is sure.
     let walker = WalkDir::new(vault).into_iter().filter_entry(|entry| {
         let name = entry.file_name().to_string_lossy();
         let in_restore = entry.depth() != 1 || name == METADATA_DIR || restore_replaces(&name);
@@ -1260,7 +1255,7 @@ mod tests {
         cleanup_old_backups, create_backup, create_pre_sync_backup, delete_backup,
         extract_and_validate_with, list_backups, recover_interrupted_restore, recover_with,
         restore_backup, restore_backup_with, windows_unsafe_component, Interrupt, RecoveredRestore,
-        RestoreStep, Unfinished, UNFINISHED_PREFIX,
+        RestoreStep, Unfinished,
     };
     use crate::types::BackupKind;
     use std::collections::BTreeMap;
@@ -1430,7 +1425,7 @@ mod tests {
     fn a_backup_clears_only_what_a_crashed_one_of_this_machine_left() {
         let (root, vault, backups, _) = restore_fixture("backup-leftovers");
         let records = crate::machine_local::unfinished_backups_dir().unwrap();
-        let name = || format!("{UNFINISHED_PREFIX}{}.tmp", Uuid::new_v4());
+        let name = || format!(".second-brain-backup-{}.tmp", Uuid::new_v4());
         // Complete from its first moment: a backup of another test may find it.
         let record = |archive: &Path| {
             let record = records.join(archive.file_name().unwrap());

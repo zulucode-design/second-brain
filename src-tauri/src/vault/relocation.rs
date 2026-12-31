@@ -258,7 +258,8 @@ pub fn relocate_directory(
         .and_then(OsStr::to_str)
         .ok_or("Directory relocation transaction has no identity")?
         .to_string();
-    let ownership_marker = format!(".helixnotes-directory-move-{ownership_token}");
+    let (before, after) = crate::durable::MOVE_MARKER;
+    let ownership_marker = format!("{before}{ownership_token}{after}");
     if let Err(error) = create_ownership_marker(&source, &ownership_marker, &ownership_token) {
         let _ = remove_ownership_marker(&source, &ownership_marker, &ownership_token);
         let _ = fs::remove_dir(&transaction_dir);
