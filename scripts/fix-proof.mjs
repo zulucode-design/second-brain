@@ -226,8 +226,7 @@ const runners = {
       }
       if (!hidden) return result;
       if (result.stopped) return { ...result, detail: hidden };
-      // `assert.throws` with a pattern reports the ReferenceError of a name taken out as a failed assertion.
-      return { hidden, kind: 'import', results: result.results.map((entry) => ({ ...entry, assertion: entry.assertion && !/ is not defined/.test(entry.message) })) };
+      return { hidden, kind: 'import', results: result.results };
     },
   },
   rust: {

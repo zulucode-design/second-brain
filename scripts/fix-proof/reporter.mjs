@@ -14,7 +14,8 @@ export default async function* report(events) {
       file: Boolean(data.file) && resolve(data.name) === resolve(data.file),
       result: data.skip !== undefined || data.todo !== undefined ? 'skipped' : type === 'test:pass' ? 'passed' : 'failed',
       timeout: failureType === 'testTimeoutFailure' || failureType === 'cancelledByParent',
-      assertion: cause?.code === 'ERR_ASSERTION',
+      // `assert.throws` reports the error of a missing function as one that does not match.
+      assertion: cause?.code === 'ERR_ASSERTION' && !/ is not (?:defined|a function|a constructor)\b/.test(cause.actual?.message),
       message: String(cause?.message ?? cause ?? ''),
       kind: cause?.name,
     })}\n`;

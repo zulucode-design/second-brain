@@ -118,6 +118,19 @@ test('tests of what the fix added do not hide the test beside them, nor count as
   assert.equal(report.commits[0].test, 'the sum');
 });
 
+test('a function that the fix added is still missing inside assert.throws', (t) => {
+  const { commit, prove } = makeRepo(t);
+  const throwing = (name) => `export const ${name} = () => { throw Object.assign(new Error('denied'), { code: 'BAD' }); };\n`;
+  const throws = (imports, call, expected) => `import assert from 'node:assert/strict';\nimport test from 'node:test';\n${imports} from '../src/add.mjs';\ntest('it throws', () => ${call}, ${expected}));\n`;
+  commit('fix: whole module', { 'src/add.mjs': WRONG + throwing('one'), 'tests/one.test.mjs': throws('import * as lib', 'assert.throws(() => lib.one()', '/denied/') });
+  commit('fix: by name', { 'src/add.mjs': WRONG + throwing('two'), 'tests/one.test.mjs': '', 'tests/two.test.mjs': throws('import { two }', 'assert.throws(() => two()', "{ code: 'BAD' }") });
+  commit('fix: a promise', { 'src/add.mjs': WRONG + throwing('three'), 'tests/two.test.mjs': throws('import * as lib', 'assert.rejects(async () => lib.three()', "{ code: 'BAD' }") });
+  // What was there before and did not throw is a defect.
+  commit('fix: throws at last', { 'src/add.mjs': 'export const add = () => { throw new Error("denied"); };\n', 'tests/two.test.mjs': throws('import * as lib', 'assert.throws(() => lib.add()', '/denied/') });
+  const { report, verdicts } = prove();
+  assert.deepEqual(verdicts, ['error', 'import', 'error', 'proven'], JSON.stringify(report.commits, null, 1));
+});
+
 test('a changed sample counts for the tests that read it', (t) => {
   const { commit, prove } = makeRepo(t);
   commit('test: samples', { 'tests/samples.test.mjs': "import assert from 'node:assert/strict';\nimport { readFileSync } from 'node:fs';\nimport test from 'node:test';\nimport { add } from '../src/add.mjs';\nconst [a, b, sum] = JSON.parse(readFileSync(new URL('./fixtures/sum.json', import.meta.url)));\ntest('the sample', () => assert.equal(add(a, b), sum));\n", 'tests/fixtures/sum.json': '[1,0,1]' });
