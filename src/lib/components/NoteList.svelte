@@ -726,6 +726,7 @@
 			await reorderQuickAccess(arr.map(n => n.relative_path));
 		} catch (e) {
 			console.error('Failed to reorder quick access:', e);
+			await refresh(true);
 		}
 	}
 

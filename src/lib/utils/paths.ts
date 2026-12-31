@@ -20,6 +20,25 @@ export function withRenamedFile(relative: string, renamedPath: string): string {
 	return relative.replace(/[^/]+$/, () => fileName);
 }
 
+export function isDescendant(path: string, folder: string): boolean {
+	return path.startsWith(folder + '/') || path.startsWith(folder + '\\');
+}
+
+/** Where `path` is now that the folder `from` is at `to`: elsewhere only for that folder and what is in it. */
+export function followFolder(path: string, from: string, to: string): string {
+	return path === from || isDescendant(path, from) ? to + path.slice(from.length) : path;
+}
+
+/** `order`, whose keys are paths, after the folder `from` went to `to`. */
+export function followFolderKeys(order: Record<string, number>, from: string, to: string): Record<string, number> {
+	return Object.fromEntries(Object.entries(order).map(([path, position]) => [followFolder(path, from, to), position]));
+}
+
+/** Where the folder `from` went, told by one note in it: the note was at `note` and is at `movedNote`. */
+export function movedFolder(from: string, note: string, movedNote: string): string {
+	return movedNote.slice(0, from.length - note.length);
+}
+
 export function relativePath(fromDirectory: string, targetPath: string): string {
 	const from = pathParts(fromDirectory);
 	const target = pathParts(targetPath);

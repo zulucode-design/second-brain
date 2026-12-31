@@ -64,9 +64,11 @@ pub fn maybe_snapshot(vault_path: &str, note_id: &str, raw_content: &str, max_ve
     // Never over an existing snapshot: one forced in this same second (an append's undo point,
     // #9) holds newer text than this one, which a save queued before it.
     // The note may be private.
-    let written = crate::durable::create_private(&path)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, raw_content.as_bytes()));
-    match written {
+    match crate::durable::create(
+        &path,
+        raw_content.as_bytes(),
+        &crate::durable::Readers::Owner,
+    ) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return,
         Err(e) => {
@@ -104,12 +106,16 @@ pub fn force_snapshot(
         }
     }
     let path = dir.join(format!("{}.md", at.format("%Y-%m-%dT%H-%M-%S")));
-    crate::durable::create_private(&path)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, raw_content.as_bytes()))
-        .map_err(|error| error.to_string())?;
+    crate::durable::create(
+        &path,
+        raw_content.as_bytes(),
+        &crate::durable::Readers::Owner,
+    )
+    .map_err(|error| error.to_string())?;
 
+    // The snapshot is there, and the next one prunes again.
     if max_versions > 0 {
-        prune_versions(&dir, max_versions)?;
+        let _ = prune_versions(&dir, max_versions);
     }
     Ok(())
 }

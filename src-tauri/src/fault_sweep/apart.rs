@@ -10,6 +10,7 @@ use crate::commands;
 use crate::vault::relocation::recover_interrupted;
 
 const APP: &str = ".helixnotes";
+const ATTACHMENTS: &str = ".helixnotes/attachments";
 const TRASH: &str = ".helixnotes/trash";
 const REFUSED: &str = "a notebook cannot be moved to another drive or mounted folder";
 
@@ -77,8 +78,6 @@ fn move_notebook() {
     apart(APP, || cases::move_notebook_with(&[]));
 }
 
-const TRASHED_KIT: &str = ".helixnotes/trash/20260101000000000_Kit";
-
 fn move_the_kit(vault: &Vault) -> Result<(), String> {
     let (kit, areas) = (vault.at("Projects/Kit"), vault.at("Areas"));
     commands::move_notebook(vault.state(), kit, areas, None).map(drop)
@@ -88,19 +87,8 @@ fn delete_the_kit(vault: &Vault) -> Result<(), String> {
     commands::delete_notebook(vault.state(), vault.at("Projects/Kit"))
 }
 
-/// Under a name that the operation can be given without looking.
-fn trash_the_kit(vault: &Vault) {
-    delete_the_kit(vault).unwrap();
-    for entry in std::fs::read_dir(vault.at(TRASH)).unwrap() {
-        let path = entry.unwrap().path().to_string_lossy().into_owned();
-        if let Some((_, rest)) = path.split_once("_Kit") {
-            std::fs::rename(&path, vault.at(TRASHED_KIT) + rest).unwrap();
-        }
-    }
-}
-
 fn restore_the_kit(vault: &Vault) -> Result<(), String> {
-    commands::restore_notebook(vault.state(), vault.at(TRASHED_KIT)).map(drop)
+    commands::restore_notebook(vault.state(), vault.at(cases::TRASHED_KIT)).map(drop)
 }
 
 #[test]
@@ -123,11 +111,63 @@ fn a_notebook_that_cannot_move_stays_as_it_is() {
     // Renamed before the trash is apart, and restored after.
     let left = refused(
         "restore_kit",
-        trash_the_kit,
+        cases::trash_the_kit,
         |vault| apart(TRASH, || restore_the_kit(vault)),
         REFUSED,
     );
     assert_eq!(Vec::from_iter(left), [marked_as_deleted]);
+}
+
+#[test]
+fn create_note() {
+    apart("Areas", cases::create_note);
+}
+
+#[test]
+fn duplicate_note() {
+    apart("Areas", cases::duplicate_note);
+}
+
+#[test]
+fn save_attachment() {
+    apart(ATTACHMENTS, cases::save_attachment);
+}
+
+#[test]
+fn save_image() {
+    apart(ATTACHMENTS, cases::save_image);
+}
+
+/// Both versions stay when the one that lost cannot go to the trash.
+#[test]
+fn a_conflict_that_cannot_be_archived_stays_as_it_is() {
+    for (choice, why) in [
+        ("original", "Could not archive conflict copy"),
+        ("conflict", "Could not preserve original"),
+    ] {
+        let left = apart(TRASH, || {
+            refused(
+                choice,
+                cases::make_a_conflict,
+                |vault| cases::choose(vault, choice),
+                why,
+            )
+        });
+        assert_eq!(Vec::from_iter(left), [""; 0]);
+    }
+}
+
+#[test]
+fn an_attachment_that_cannot_go_to_the_trash_stays() {
+    let left = apart(TRASH, || {
+        refused(
+            "keep_orphan",
+            cases::write_an_orphan,
+            cases::trash_the_orphan,
+            "0 moved",
+        )
+    });
+    assert_eq!(Vec::from_iter(left), [""; 0]);
 }
 
 /// Notes that an earlier run left behind, put back with every step failing or being the last, and

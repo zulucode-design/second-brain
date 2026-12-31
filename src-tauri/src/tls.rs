@@ -26,18 +26,33 @@ pub fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+/// A client that checks certificates against the operating system's list. See [`build_failure`] for
+/// when there is none.
+// guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
+#[expect(clippy::disallowed_methods, reason = "this is the helper")]
+pub fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+}
+
+/// [`client_builder`] for the blocking client.
+// guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
+#[expect(clippy::disallowed_methods, reason = "this is the helper")]
+pub fn blocking_client_builder() -> reqwest::blocking::ClientBuilder {
+    reqwest::blocking::Client::builder()
+}
+
 /// A client for plain HTTP to a service on this machine, such as the bundled Syncthing.
 ///
 /// It trusts no certificate: `tls_certs_only` with an empty list gives it an empty root store in
 /// place of the platform verifier, so building it never reads the system's list and works on a
 /// system that has none. An HTTPS request through it always fails.
 pub fn local_client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().tls_certs_only([])
+    client_builder().tls_certs_only([])
 }
 
 /// [`local_client_builder`] for the blocking client.
 pub fn local_blocking_client_builder() -> reqwest::blocking::ClientBuilder {
-    reqwest::blocking::Client::builder().tls_certs_only([])
+    blocking_client_builder().tls_certs_only([])
 }
 
 /// Why a client could not be built, for the message its caller shows.

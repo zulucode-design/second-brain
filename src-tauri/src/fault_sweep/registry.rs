@@ -8,44 +8,33 @@ use std::path::Path;
 const NOT_WRITTEN: &str = "no sweep written yet";
 const OWN_THREAD: &str = "it works on a thread of its own, and the sweep watches one thread";
 const NETWORK: &str = "it needs a server to talk to, and the sweep has none";
-const SYNCTHING: &str = "it needs Syncthing or the conflict copies that Syncthing makes";
+const SYNCTHING: &str = "it needs Syncthing";
 const WHOLE_VAULT: &str =
     "it repairs the vault; each sweep runs those steps as its next start, but without faults";
 
 /// Commands that change files in the vault and are not swept yet, with the reason.
 const PENDING: &[(&str, &str)] = &[
-    ("add_quick_access", NOT_WRITTEN),
     ("append_to_similar_note", NOT_WRITTEN),
-    ("clip_web_page", NETWORK),
-    ("create_note", NOT_WRITTEN),
     ("create_notebook", NOT_WRITTEN),
-    ("create_version", NOT_WRITTEN),
-    ("delete_notebook", NOT_WRITTEN),
-    ("duplicate_note", NOT_WRITTEN),
     ("empty_trash", NOT_WRITTEN),
     ("file_unfiled_note", NOT_WRITTEN),
-    ("import_obsidian", OWN_THREAD),
+    (
+        "import_obsidian",
+        "it works on a thread of its own. The tests of `vault::import` interrupt what it does there",
+    ),
     ("notion_publish_now", NETWORK),
     ("notion_setup", NETWORK),
     ("open_vault", WHOLE_VAULT),
     ("permanent_delete", NOT_WRITTEN),
     ("quick_capture_note", NOT_WRITTEN),
-    ("remove_quick_access", NOT_WRITTEN),
-    ("reorder_quick_access", NOT_WRITTEN),
-    ("resolve_sync_conflict", SYNCTHING),
     ("restore_backup", OWN_THREAD),
-    ("restore_notebook", NOT_WRITTEN),
     ("retry_repairs", WHOLE_VAULT),
-    ("save_attachment", NOT_WRITTEN),
-    ("save_image", NOT_WRITTEN),
-    ("set_notebook_icon", NOT_WRITTEN),
     ("set_task_done", NOT_WRITTEN),
     ("set_task_due", NOT_WRITTEN),
     ("set_task_priority", NOT_WRITTEN),
     ("sync_now", SYNCTHING),
     ("sync_pair", SYNCTHING),
     ("sync_set_enabled", SYNCTHING),
-    ("trash_orphaned_attachments", NOT_WRITTEN),
 ];
 
 /// Commands that change no file in the vault: they read, or write outside of it.
@@ -135,8 +124,10 @@ const NOT_IN_THE_VAULT: &[&str] = &[
     "write_bytes_to",
 ];
 
-/// Swept one level below the command, which also starts a thread for the history.
+/// Swept one level below the command. Saving also starts a thread for the history, and a clipping
+/// first gets the page from the network.
 const SWEPT_BELOW: &[(&str, &str)] = &[
+    ("clip_web_page", "operations::create_web_clipping("),
     ("save_note", "operations::save_note_if_revision("),
     (
         "save_note_or_preserve",
@@ -189,6 +180,7 @@ fn every_command_that_changes_the_vault_is_swept_or_pending() {
     let cases = include_str!("cases.rs");
     let swept = |name: &str| {
         cases.contains(&format!("commands::{name}("))
+            || cases.contains(&format!("sync_conflicts::{name}("))
             || SWEPT_BELOW
                 .iter()
                 .any(|(command, call)| *command == name && cases.contains(call))

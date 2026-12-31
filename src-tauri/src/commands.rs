@@ -434,7 +434,8 @@ fn reindex_moved_note_now(
     )
 }
 
-fn rebuild_search_now(
+/// Bring the index up to a notebook change, which can touch many paths. Only what differs is read.
+fn reconcile_search_now(
     state: &State<'_, AppState>,
     vault_path: &str,
     paths: Vec<String>,
@@ -447,12 +448,13 @@ fn rebuild_search_now(
     let Some(search) = search else {
         return Ok(());
     };
-    rebuild_or_compare_again(
+    let outcome = search.reconcile(vault_path);
+    publish_search_outcome(
         state,
         vault_path,
-        &search,
         paths,
-        "Full search rebuild failed",
+        outcome,
+        "Search index update failed",
     )
 }
 
@@ -651,10 +653,10 @@ fn open_vault_path(
 
     // Replace the configured vault only after the new one is ready. The old directory is
     // never modified or deleted by this configuration change.
+    let mut config = state.config.lock().map_err(|e| e.to_string())?;
     let mut search_slot = state.search_index.lock().map_err(|e| e.to_string())?;
     let mut semantic_slot = state.semantic_index.lock().map_err(|e| e.to_string())?;
     let mut watcher_slot = state.watcher.lock().map_err(|e| e.to_string())?;
-    let mut config = state.config.lock().map_err(|e| e.to_string())?;
     let mut next = config.clone();
     let name = Path::new(&path)
         .file_name()
@@ -896,8 +898,7 @@ pub fn export_custom_theme(
     let export = serde_json::json!({ "version": 1, "themes": [theme] });
     let data = serde_json::to_string_pretty(&export).map_err(|e| e.to_string())?;
     ensure_scoped_path(&app, Path::new(&path))?;
-    std::fs::write(&path, data).map_err(|e| e.to_string())?;
-    Ok(())
+    write_chosen(Path::new(&path), data.as_bytes()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1022,32 +1023,43 @@ pub fn rename_notebook(
         .lock()
         .map_err(|error| error.to_string())?;
     refuse_while_catching_up(&state)?;
-    let config = state.config.lock().map_err(|error| error.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
-    let active_note = match active_note_path.as_ref() {
-        Some(active) => {
-            let suffix = active
-                .strip_prefix(&path)
-                .ok_or("Active note is not inside the notebook being renamed")?
-                .to_string();
-            Some((suffix, operations::read_note(vault_path, active)?))
+    let vault_path = active_vault(&state)?;
+    let renamed = operations::rename_notebook_with_active(
+        &vault_path,
+        &path,
+        &new_name,
+        active_note_path.as_deref(),
+    );
+    finish_notebook_relocation(&state, &vault_path, "rename-notebook", vec![path], renamed)
+}
+
+/// Tell the indexes of a notebook that has moved, or record the repair a failed move left. `paths`
+/// name the move in that record, the notebook's old path first.
+fn finish_notebook_relocation(
+    state: &State<'_, AppState>,
+    vault_path: &str,
+    operation: &str,
+    paths: Vec<String>,
+    relocated: Result<operations::MoveNotebookOutcome, String>,
+) -> Result<RelocationOutcome, String> {
+    let operations::MoveNotebookOutcome { path, active_note } = match relocated {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            record_transaction_repair_if_needed(state, vault_path, operation, paths, &error);
+            return Err(error);
         }
-        None => None,
     };
-    let renamed = operations::rename_notebook(vault_path, &path, &new_name)?;
-    reconcile_semantic_now(&state, vault_path);
-    let note = active_note.map(|(suffix, mut note)| {
-        note.path = format!("{renamed}{suffix}");
-        note
-    });
-    let authoritative_path = note
-        .as_ref()
-        .map(|value| value.path.clone())
-        .unwrap_or(renamed);
+    let mut warnings = Vec::new();
+    record_projection_warning(
+        &mut warnings,
+        "Search projection",
+        reconcile_search_now(state, vault_path, vec![paths[0].clone(), path.clone()]),
+    );
+    reconcile_semantic_now(state, vault_path);
     Ok(RelocationOutcome {
-        path: authoritative_path,
-        note,
-        warnings: Vec::new(),
+        path: active_note.as_ref().map_or(path, |note| note.path.clone()),
+        note: active_note,
+        warnings,
     })
 }
 
@@ -1072,47 +1084,14 @@ pub fn move_notebook(
             .clone()
     };
 
-    let moved = match operations::move_notebook_with_active(
+    let moved = operations::move_notebook_with_active(
         &vault_path,
         &notebook_path,
         &dest_parent,
         active_note_path.as_deref(),
-    ) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            record_transaction_repair_if_needed(
-                &state,
-                &vault_path,
-                "move-notebook",
-                vec![notebook_path.clone(), dest_parent],
-                &error,
-            );
-            return Err(error);
-        }
-    };
-    let new_full_path = moved.path;
-    let note = moved.active_note;
-    let mut warnings = Vec::new();
-    record_projection_warning(
-        &mut warnings,
-        "Search projection",
-        rebuild_search_now(
-            &state,
-            &vault_path,
-            vec![notebook_path, new_full_path.clone()],
-        ),
     );
-    reconcile_semantic_now(&state, &vault_path);
-    let authoritative_path = note
-        .as_ref()
-        .map(|value| value.path.clone())
-        .unwrap_or(new_full_path);
-
-    Ok(RelocationOutcome {
-        path: authoritative_path,
-        note,
-        warnings,
-    })
+    let paths = vec![notebook_path, dest_parent];
+    finish_notebook_relocation(&state, &vault_path, "move-notebook", paths, moved)
 }
 
 #[tauri::command]
@@ -1351,8 +1330,7 @@ pub fn create_note(
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
+    let vault_path = &active_vault(&state)?;
     let entry = operations::create_note(vault_path, notebook_relative.as_deref(), &title)?;
 
     index_note_now(&state, vault_path, &entry.path)?;
@@ -1493,6 +1471,226 @@ pub fn append_to_similar_note(
                 format!("Added to the note, but your capture could not be moved to trash: {error}")
             }),
     )
+}
+
+#[cfg(test)]
+mod lock_order_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Run `command` while the semantic index slot is taken, as it is while a vault opens, and
+    /// look at the config lock once `done` says that the files are as the command leaves them.
+    fn frees_config_before_the_indexes(
+        done: impl Fn(&Path) -> bool,
+        command: impl FnOnce(State<'_, AppState>, &Path) -> Result<(), String> + Send,
+    ) {
+        let vault = std::env::temp_dir().join(format!("sb-lock-order-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(vault.join("Projects/Kit")).unwrap();
+        let vault = crate::vault::path::canonicalize(&vault, "test vault").unwrap();
+        operations::ensure_vault_structure(vault.to_str().unwrap()).unwrap();
+        std::fs::create_dir_all(vault.join(".helixnotes/unfiled")).unwrap();
+        for note in ["Projects/Plan.md", ".helixnotes/unfiled/Loose.md"] {
+            std::fs::write(vault.join(note), "---\nid: 1\ntitle: A\n---\nText\n").unwrap();
+        }
+        let app = tauri::test::mock_app();
+        app.manage(AppState::new(AppConfig {
+            active_vault: Some(vault.to_string_lossy().into_owned()),
+            ..Default::default()
+        }));
+        let state = app.state::<AppState>();
+
+        let slot = state.semantic_index.lock().unwrap();
+        let (handle, root) = (app.handle(), &vault);
+        std::thread::scope(|threads| {
+            let running = threads.spawn(move || command(handle.state::<AppState>(), root));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let wait = |ready: &dyn Fn() -> bool| {
+                while !ready() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                ready()
+            };
+            let changed = wait(&|| done(&vault));
+            let free = wait(&|| state.config.try_lock().is_ok());
+            let waiting = !running.is_finished();
+            drop(slot);
+            running.join().unwrap().unwrap();
+            assert!(changed, "the command changed no file");
+            assert!(waiting, "the command does not use the semantic index");
+            assert!(
+                free,
+                "the config lock is held while the index is waited for"
+            );
+        });
+        std::fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn renaming_a_notebook() {
+        frees_config_before_the_indexes(
+            |vault| vault.join("Projects/Set").is_dir(),
+            |state, vault| {
+                let kit = vault.join("Projects/Kit").to_string_lossy().into_owned();
+                rename_notebook(state, kit, "Set".into(), None).map(drop)
+            },
+        );
+    }
+
+    #[test]
+    fn creating_a_note() {
+        frees_config_before_the_indexes(
+            |vault| vault.join("Projects/New.md").is_file(),
+            |state, _| create_note(state, Some("Projects".into()), "New".into()).map(drop),
+        );
+    }
+
+    #[test]
+    fn filing_a_note() {
+        frees_config_before_the_indexes(
+            |vault| vault.join("Areas/Loose.md").is_file(),
+            |state, vault| {
+                let note = vault.join(".helixnotes/unfiled/Loose.md");
+                let note = note.to_string_lossy().into_owned();
+                file_unfiled_note(state, note, "Areas".into()).map(drop)
+            },
+        );
+    }
+
+    #[test]
+    fn deleting_a_note() {
+        frees_config_before_the_indexes(
+            |vault| !vault.join("Projects/Plan.md").exists(),
+            |state, vault| {
+                let note = vault.join("Projects/Plan.md");
+                delete_note(state, note.to_string_lossy().into_owned())
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod notebook_rename_tests {
+    use super::*;
+
+    /// A vault with `Projects/kit`, `Projects/kit/Deep` and a note in each, open in an app.
+    fn app() -> (tauri::App<tauri::test::MockRuntime>, PathBuf) {
+        let vault =
+            std::env::temp_dir().join(format!("sb-notebook-rename-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(vault.join("Projects/kit/Deep")).unwrap();
+        std::fs::create_dir_all(vault.join("Projects/kitchen")).unwrap();
+        let vault = crate::vault::path::canonicalize(&vault, "test vault").unwrap();
+        let root = vault.to_str().unwrap();
+        operations::ensure_vault_structure(root).unwrap();
+        for (note, body) in [
+            ("Projects/kit/Plan.md", "zebra [[Projects/kit/Deep/Idea]]"),
+            ("Projects/kit/Deep/Idea.md", "giraffe"),
+            (
+                "Areas/One.md",
+                "[[Projects/kit/Plan]] [[Projects/kit/Deep/Idea|the idea]] [[Projects/kitchen/Sink]] [[Plan]]",
+            ),
+        ] {
+            let text = format!("---\nid: {note}\ntitle: A\ncategory: Projects\n---\n{body}\n");
+            std::fs::write(vault.join(note), text).unwrap();
+        }
+        for (notebook, icon) in [
+            ("Projects/kit", "box"),
+            ("Projects/kit/Deep", "gem"),
+            ("Projects/kitchen", "pan"),
+        ] {
+            operations::set_notebook_icon(root, notebook, Some(icon)).unwrap();
+        }
+        operations::add_quick_access(root, "Projects/kit/Deep/Idea.md").unwrap();
+        let search = SearchIndex::new_in_memory().unwrap();
+        search.rebuild(root).unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(AppState::new(AppConfig {
+            active_vault: Some(root.to_string()),
+            ..Default::default()
+        }));
+        *app.state::<AppState>().search_index.lock().unwrap() = Some(std::sync::Arc::new(search));
+        (app, vault)
+    }
+
+    fn check_renaming_to(name: &str) {
+        let (app, vault) = app();
+        let root = vault.to_str().unwrap();
+        let at = |path: &str| {
+            let path: PathBuf = path.split('/').collect();
+            vault.join(path).to_string_lossy().into_owned()
+        };
+        let before = operations::read_note(root, &at("Projects/kit/Plan.md")).unwrap();
+
+        let outcome = rename_notebook(
+            app.state(),
+            at("Projects/kit"),
+            name.into(),
+            Some(at("Projects/kit/Plan.md")),
+        )
+        .unwrap();
+
+        let plan = format!("Projects/{name}/Plan.md");
+        let idea = format!("Projects/{name}/Deep/Idea.md");
+        assert_eq!(outcome.warnings, [""; 0]);
+        assert_eq!(outcome.path, at(&plan));
+        let open = outcome.note.unwrap();
+        assert_eq!(open.path, at(&plan));
+        assert_eq!(open.meta.id, before.meta.id);
+        let names: Vec<_> = std::fs::read_dir(vault.join("Projects"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert!(
+            names.contains(&name.to_string()) && names.len() == 2,
+            "{names:?}"
+        );
+
+        let icons = operations::load_notebook_icons(root).unwrap();
+        let icon = |notebook: &str| icons.get(notebook).map(String::as_str);
+        assert_eq!(icon(&format!("Projects/{name}")), Some("box"));
+        assert_eq!(icon(&format!("Projects/{name}/Deep")), Some("gem"));
+        assert_eq!(icon("Projects/kitchen"), Some("pan"));
+        assert_eq!(icons.len(), 3, "{icons:?}");
+
+        let pinned = operations::get_quick_access_notes(root).unwrap();
+        assert_eq!(pinned.len(), 1, "the Quick Access note is not found");
+        assert_eq!(pinned[0].relative_path, idea);
+
+        let text = std::fs::read_to_string(vault.join("Areas/One.md")).unwrap();
+        let links = format!(
+            "[[Projects/{name}/Plan]] [[Projects/{name}/Deep/Idea|the idea]] [[Projects/kitchen/Sink]] [[Plan]]"
+        );
+        assert!(text.contains(&links), "{text}");
+        assert!(open
+            .content
+            .contains(&format!("[[Projects/{name}/Deep/Idea]]")));
+
+        let search = app.state::<AppState>().search_index.lock().unwrap().clone();
+        let found = search.unwrap().search("giraffe", 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, at(&idea));
+        std::fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn a_renamed_notebook_keeps_its_icons_quick_access_notes_and_links() {
+        check_renaming_to("Set");
+    }
+
+    /// Windows takes the two names for the same folder.
+    #[test]
+    fn a_notebook_whose_name_only_changes_in_case_keeps_them_too() {
+        check_renaming_to("Kit");
+    }
+
+    #[test]
+    fn a_notebook_does_not_take_the_name_of_another_one() {
+        let (app, vault) = app();
+        let kit = vault.join("Projects/kit").to_string_lossy().into_owned();
+        let error = rename_notebook(app.state(), kit, "kitchen".into(), None).unwrap_err();
+        assert_eq!(error, "A notebook with that name already exists");
+        assert!(vault.join("Projects/kit/Plan.md").is_file());
+        std::fs::remove_dir_all(vault).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -1648,7 +1846,15 @@ pub async fn clip_web_page(
         .map_err(|error| format!("Web clipping task failed: {error}"))?
         .map_err(|error| error.message().to_string())?;
     let (article, canonical_url) = clipping;
+    file_clipping(&state, &notebook_relative, &article, &canonical_url)
+}
 
+fn file_clipping(
+    state: &State<'_, AppState>,
+    notebook_relative: &str,
+    article: &crate::web_clipping::ClippedArticle,
+    canonical_url: &str,
+) -> Result<NoteEntry, String> {
     let _mutation = state
         .note_mutation
         .lock()
@@ -1663,17 +1869,56 @@ pub async fn clip_web_page(
 
     let entry = operations::create_web_clipping(
         &vault_path,
-        &notebook_relative,
+        notebook_relative,
         &article.title,
         &article.markdown,
-        &canonical_url,
+        canonical_url,
     )?;
-    if let Err(error) = index_note_now(&state, &vault_path, &entry.path) {
-        let _ = std::fs::remove_file(&entry.path);
-        return Err(error);
+    if let Err(error) = index_note_now(state, &vault_path, &entry.path) {
+        log::error!("Web clipping saved but search projection needs repair: {error}");
     }
-    queue_semantic_note_now(&state, &entry.path);
+    queue_semantic_note_now(state, &entry.path);
     Ok(entry)
+}
+
+#[cfg(test)]
+mod clipping_tests {
+    use super::*;
+
+    #[test]
+    fn a_clipping_that_cannot_be_indexed_stays() {
+        let root = std::env::temp_dir().join(format!("sb-clipping-{}", uuid::Uuid::new_v4()));
+        let vault = root.join("vault");
+        std::fs::create_dir_all(vault.join("Areas")).unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(AppState::new(AppConfig {
+            active_vault: Some(vault.to_string_lossy().into_owned()),
+            ..Default::default()
+        }));
+        let state = app.state::<AppState>();
+        let search = SearchIndex::without_writer();
+        *state.search_index.lock().unwrap() = Some(std::sync::Arc::new(search));
+        // Without this the failure is only recorded for repair, and is no error.
+        let poisoned = std::thread::scope(|scope| {
+            let poison = scope.spawn(|| {
+                let _status = state.repair_status.lock().unwrap();
+                panic!("the repair status cannot be used after this");
+            });
+            poison.join().is_err()
+        });
+        assert!(poisoned);
+        let article = crate::web_clipping::ClippedArticle {
+            title: "Bread".into(),
+            markdown: "Flour and water.".into(),
+        };
+
+        let filed = file_clipping(&state, "Areas", &article, "https://example.com/bread");
+
+        let text = std::fs::read_to_string(vault.join("Areas/Bread.md")).unwrap_or_default();
+        assert!(text.contains("Flour and water."), "{filed:?}");
+        index_note_now(&state, vault.to_str().unwrap(), &filed.unwrap().path).unwrap_err();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// The AI backend's last known reachability.
@@ -1772,8 +2017,7 @@ pub fn file_unfiled_note(
         .note_mutation
         .lock()
         .map_err(|error| error.to_string())?;
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
+    let vault_path = &active_vault(&state)?;
     let new_path = operations::file_unfiled_note(vault_path, &note_path, &category)?;
 
     index_note_now(&state, vault_path, &new_path)?;
@@ -1853,8 +2097,7 @@ fn delete_note_held(
     let _notion_deletions = state.notion_deletions.try_lock().map_err(|_| {
         "Notion is processing deletions; try the note deletion again in a moment".to_string()
     })?;
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
+    let vault_path = &active_vault(state)?;
 
     // Before the file goes: the note id that identifies its Notion page lives inside it,
     // and once it is deleted there is nothing left to read. Deleting the map entry here
@@ -2985,9 +3228,7 @@ pub fn save_image(
     name: String,
     data: Vec<u8>,
 ) -> Result<String, String> {
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
-    operations::save_image(vault_path, &name, &data)
+    operations::save_image(&active_vault(&state)?, &name, &data)
 }
 
 #[tauri::command]
@@ -2996,9 +3237,7 @@ pub fn save_attachment(
     name: String,
     data: Vec<u8>,
 ) -> Result<String, String> {
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
-    operations::save_attachment(vault_path, &name, &data)
+    operations::save_attachment(&active_vault(&state)?, &name, &data)
 }
 
 // ── Notebook Icons ──
@@ -3119,11 +3358,23 @@ pub async fn get_quick_access(state: State<'_, AppState>) -> Result<Vec<NoteEntr
         .map_err(|error| error.to_string())?
 }
 
+/// A note that moves meanwhile changes the list too, so both hold the same lock.
+fn change_quick_access(
+    state: &State<'_, AppState>,
+    change: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let _mutation = state
+        .note_mutation
+        .lock()
+        .map_err(|error| error.to_string())?;
+    change(&active_vault(state)?)
+}
+
 #[tauri::command]
 pub fn add_quick_access(state: State<'_, AppState>, note_relative: String) -> Result<(), String> {
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
-    operations::add_quick_access(vault_path, &note_relative)
+    change_quick_access(&state, |vault| {
+        operations::add_quick_access(vault, &note_relative)
+    })
 }
 
 #[tauri::command]
@@ -3131,16 +3382,52 @@ pub fn remove_quick_access(
     state: State<'_, AppState>,
     note_relative: String,
 ) -> Result<(), String> {
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
-    operations::remove_quick_access(vault_path, &note_relative)
+    change_quick_access(&state, |vault| {
+        operations::remove_quick_access(vault, &note_relative)
+    })
 }
 
 #[tauri::command]
 pub fn reorder_quick_access(state: State<'_, AppState>, paths: Vec<String>) -> Result<(), String> {
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
-    operations::save_quick_access(vault_path, &paths)
+    change_quick_access(&state, |vault| {
+        operations::reorder_quick_access(vault, &paths)
+    })
+}
+
+#[cfg(test)]
+mod quick_access_tests {
+    use super::*;
+
+    #[test]
+    fn the_list_changes_only_under_the_lock_of_the_notes() {
+        let vault = std::env::temp_dir().join(format!("sb-quick-access-{}", uuid::Uuid::new_v4()));
+        operations::ensure_vault_structure(vault.to_str().unwrap()).unwrap();
+        std::fs::write(vault.join("Areas/One.md"), "text").unwrap();
+        let app = tauri::test::mock_app();
+        app.manage(AppState::new(AppConfig {
+            active_vault: Some(vault.to_string_lossy().into_owned()),
+            ..Default::default()
+        }));
+        let state = || app.state::<AppState>();
+        let one = || "Areas/One.md".to_string();
+
+        let list = vault.join(".helixnotes/quick_access.json");
+        add_quick_access(state(), one()).unwrap();
+        let before = std::fs::read(&list).unwrap();
+
+        // Whoever takes a poisoned lock fails, so this needs no second thread and no clock.
+        let holder = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let state = state();
+            let _held = state.note_mutation.lock().unwrap();
+            panic!("while it holds the lock");
+        }));
+        assert!(holder.is_err());
+        assert!(add_quick_access(state(), one()).is_err());
+        assert!(remove_quick_access(state(), one()).is_err());
+        assert!(reorder_quick_access(state(), vec![one()]).is_err());
+        assert_eq!(std::fs::read(&list).unwrap(), before);
+        std::fs::remove_dir_all(vault).unwrap();
+    }
 }
 
 fn is_counted_vault_file(vault: &Path, path: &Path) -> bool {
@@ -3654,22 +3941,13 @@ pub(crate) fn restore_and_reconcile(
 }
 
 pub(crate) fn reconcile_bulk_projections(state: &AppState, vault_path: &str) -> Result<(), String> {
-    let settings_and_search = reconcile_settings_and_search(state, vault_path);
-    // Even when a step above fails: until it is reconciled, the semantic index can miss notes the
-    // change wrote, and deferred similarity checks would run against it (#216).
-    let semantic = match state
-        .semantic_index
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone())
-    {
-        Some(semantic) => semantic.reconcile_from_notes(Path::new(vault_path)),
-        None => Ok(()),
-    };
-    settings_and_search.and(semantic)
+    let settings = reconcile_settings(state, vault_path);
+    // Even when that fails, for the reason in `reconcile_indexes`.
+    let indexes = reconcile_indexes(state, vault_path);
+    settings.and(indexes)
 }
 
-fn reconcile_settings_and_search(state: &AppState, vault_path: &str) -> Result<(), String> {
+fn reconcile_settings(state: &AppState, vault_path: &str) -> Result<(), String> {
     let legacy_max_versions = state
         .config
         .lock()
@@ -3683,6 +3961,27 @@ fn reconcile_settings_and_search(state: &AppState, vault_path: &str) -> Result<(
             save_app_config(&config)?;
         }
     }
+    Ok(())
+}
+
+/// Bring both indexes up to date with the notes. Each even when the other fails: until it is
+/// reconciled, search misses what the change wrote, and deferred similarity checks would run
+/// against a semantic index that does (#216).
+pub(crate) fn reconcile_indexes(state: &AppState, vault_path: &str) -> Result<(), String> {
+    let search = reconcile_search(state, vault_path);
+    let semantic = match state
+        .semantic_index
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+    {
+        Some(semantic) => semantic.reconcile_from_notes(Path::new(vault_path)),
+        None => Ok(()),
+    };
+    search.and(semantic)
+}
+
+fn reconcile_search(state: &AppState, vault_path: &str) -> Result<(), String> {
     if let Some(search) = state
         .search_index
         .lock()
@@ -3821,7 +4120,7 @@ pub fn trash_orphaned_attachments(
             continue;
         }
         let dest = trash_dir.join(format!("{}_{}_attachment_{}", stamp, i, name));
-        if std::fs::rename(&src, &dest).is_ok() {
+        if crate::durable::rename_new(&src, &dest).is_ok() {
             moved += 1;
         }
     }
@@ -4091,15 +4390,100 @@ pub fn open_url(url: String) -> Result<(), String> {
 pub fn copy_file_to(app: AppHandle, source: String, destination: String) -> Result<(), String> {
     ensure_readable_path(&app, Path::new(&source))?;
     ensure_writable_path(&app, Path::new(&destination))?;
-    std::fs::copy(&source, &destination).map_err(|e| format!("Failed to copy file: {}", e))?;
-    Ok(())
+    copy_chosen(Path::new(&source), Path::new(&destination))
+        .map_err(|e| format!("Failed to copy file: {}", e))
 }
 
 #[tauri::command]
 pub fn write_bytes_to(app: AppHandle, destination: String, data: Vec<u8>) -> Result<(), String> {
     ensure_writable_path(&app, Path::new(&destination))?;
-    std::fs::write(&destination, &data).map_err(|e| format!("Failed to write file: {}", e))?;
-    Ok(())
+    write_chosen(Path::new(&destination), &data).map_err(|e| format!("Failed to write file: {}", e))
+}
+
+/// Write a file where the user chose to have it. One that was there stays as it was on a failure.
+fn write_chosen(destination: &Path, data: &[u8]) -> std::io::Result<()> {
+    let target = crate::durable::chosen_target(destination)?;
+    crate::durable::replace(&target, data, crate::durable::Mode::Shared)
+        .map_err(std::io::Error::other)
+}
+
+/// Copy a file to where the user chose to have it, under the same terms.
+fn copy_chosen(source: &Path, destination: &Path) -> std::io::Result<()> {
+    crate::durable::copy(source, &crate::durable::chosen_target(destination)?)
+}
+
+#[cfg(test)]
+mod chosen_file_tests {
+    use super::*;
+    use std::fs;
+
+    type Export = fn(&Path, &Path) -> std::io::Result<()>;
+    /// Both ways to put the text of a source file at a place the user chose.
+    const EXPORTS: [Export; 2] = [copy_chosen, |source, destination| {
+        write_chosen(destination, &fs::read(source)?)
+    }];
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn an_interrupted_export_leaves_the_file_that_was_there() {
+        for export in EXPORTS {
+            crate::fault_sweep::interrupt(
+                |folder| {
+                    fs::write(folder.join("source"), "the new one").unwrap();
+                    fs::write(folder.join("chosen"), "the old one").unwrap();
+                },
+                |folder| drop(export(&folder.join("source"), &folder.join("chosen"))),
+                |folder, step| {
+                    let text = fs::read_to_string(folder.join("chosen")).unwrap();
+                    assert!(
+                        ["the new one", "the old one"].contains(&&*text),
+                        "{step}: {text}"
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn an_export_refuses_a_read_only_file() {
+        for export in EXPORTS {
+            let folder = std::env::temp_dir().join(format!("export-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&folder).unwrap();
+            let (source, chosen) = (folder.join("source"), folder.join("chosen"));
+            fs::write(&source, "the new one").unwrap();
+            fs::write(&chosen, "the old one").unwrap();
+            let writable = fs::metadata(&chosen).unwrap().permissions();
+            let mut read_only = writable.clone();
+            read_only.set_readonly(true);
+            fs::set_permissions(&chosen, read_only).unwrap();
+
+            assert!(export(&source, &chosen).is_err());
+            assert_eq!(fs::read_to_string(&chosen).unwrap(), "the old one");
+
+            fs::set_permissions(&chosen, writable).unwrap();
+            fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_export_to_a_symlink_writes_the_file_it_leads_to() {
+        for export in EXPORTS {
+            let folder = std::env::temp_dir().join(format!("export-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&folder).unwrap();
+            let (source, real) = (folder.join("source"), folder.join("real"));
+            fs::write(&source, "the new one").unwrap();
+            fs::write(&real, "the old one").unwrap();
+            let chosen = folder.join("chosen");
+            std::os::unix::fs::symlink(&real, &chosen).unwrap();
+
+            export(&source, &chosen).unwrap();
+
+            assert!(chosen.is_symlink());
+            assert_eq!(fs::read_to_string(&real).unwrap(), "the new one");
+            fs::remove_dir_all(folder).unwrap();
+        }
+    }
 }
 
 // ── Backup ──
@@ -4791,7 +5175,7 @@ fn damaged_config(path: &std::path::Path, damage: ConfigDamage) -> AppConfig {
         "json.damaged-{}",
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
     ));
-    let copied = std::fs::copy(path, &preserved).and_then(|_| owner_only(&preserved));
+    let copied = crate::durable::copy(path, &preserved).and_then(|()| owner_only(&preserved));
     let reason = damage.reason;
     let (message, config_save_blocked) = match copied {
         Ok(()) => (
@@ -4901,6 +5285,39 @@ mod config_startup_tests {
         fn delete(&self, _id: &crate::secret_store::SecretId) -> Result<(), String> {
             Ok(())
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn the_copy_of_a_damaged_config_is_whole_or_saving_stays_blocked() {
+        let blocked = std::cell::Cell::new(false);
+        crate::fault_sweep::interrupt(
+            |folder| std::fs::write(folder.join("config.json"), "{ damaged").unwrap(),
+            |folder| {
+                let damage = ConfigDamage {
+                    reason: "damaged".into(),
+                    recovered_vault: None,
+                };
+                let config = damaged_config(&folder.join("config.json"), damage);
+                blocked.set(config.config_save_blocked);
+            },
+            |folder, step| {
+                let kept = std::fs::read_dir(folder)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| path.to_string_lossy().contains(".damaged-"));
+                match kept {
+                    Some(kept) => {
+                        assert_eq!(
+                            std::fs::read_to_string(kept).unwrap(),
+                            "{ damaged",
+                            "{step}"
+                        )
+                    }
+                    None => assert!(blocked.get(), "{step}"),
+                }
+            },
+        );
     }
 
     #[test]
