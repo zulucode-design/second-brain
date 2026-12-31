@@ -179,9 +179,13 @@ test('a guard counts as held where the scan cannot tell, however it is written',
   assert.ok(hits(`${slot} runtime.block_on(read(state));`) > 0);
   // The error of a poisoned lock holds the guard too, also one that a helper returns or that another error wraps.
   const taker = `fn take_index(state: &AppState) -> LockResult<MutexGuard<'_, S>> {\n    state.semantic_index.lock()\n}\n`;
+  const wrapped = taker.replace('LockResult<MutexGuard<\'_, S>>', 'Result<MutexGuard<\'_, S>, Failure<\'_>>');
+  const texts = taker.replace('LockResult<MutexGuard<\'_, S>>', 'Result<MutexGuard<\'_, S>, String>');
+  assert.ok(hits(`let kept = take_index(state).map(|g| g.len()); ${config}`, wrapped) > 0);
+  assert.equal(hits(`let kept = take_index(state).map(|g| g.len()); ${config}`, texts), 0);
   for (const lock of ['take_index(state)', 'state.semantic_index.lock()']) {
-    for (const rest of ['.map(|g| g.len())', '.and_then(|g| check(g.len()))', '.map_err(Failure::Poisoned).map(|g| g.len())', '.map_err(|error| Failure::Poisoned(error)).map(|g| g.len())']) assert.ok(hits(`let kept = ${lock}${rest}; ${config}`, taker) > 0, lock + rest);
-    assert.ok(hits(`let kept = match ${lock} { Ok(g) => Ok(g.len()), Err(e) => Err(e) }; ${config}`, taker) > 0, lock);
+    for (const rest of ['.map(|g| g.len())', '.and_then(|g| check(g.len()))', '.map_err(Failure::Poisoned).map(|g| g.len())', '.map_err(|error| Failure::Poisoned(error)).map(|g| g.len())', '.map_err(|e| e.into_inner()).map(|g| g.len())', '.map(|g| g.len()).map_err(|e| e.into_inner())', '.map_err(Failure).map_err(|e| e.0).and_then(|g| check(g.len()))']) assert.ok(hits(`let kept = ${lock}${rest}; ${config}`, taker) > 0, lock + rest);
+    for (const error of ['e', 'e.into_inner()', 'e.0']) assert.ok(hits(`let kept = match ${lock} { Ok(g) => Ok(g.len()), Err(e) => Err(${error}) }; ${config}`, taker) > 0, lock + error);
     assert.equal(hits(`let n = ${lock}.map(|g| g.len()).map_err(|error| error.to_string())?; ${config}`, taker), 0, lock);
   }
   // A closure runs where the function calls it, under what that function holds there.
