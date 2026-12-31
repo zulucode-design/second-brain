@@ -256,7 +256,7 @@ function dropImports(checkout, files, missing) {
   return missing && files.map((path) => {
     const target = join(checkout.tree, path);
     const text = readFileSync(target, 'utf8');
-    const kept = withoutImport(text, missing);
+    const kept = withoutImport(text, missing, target, checkout.tree);
     writeFileSync(target, kept);
     return kept !== text;
   }).some(Boolean);

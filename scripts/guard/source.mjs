@@ -519,6 +519,20 @@ export function splitArguments(text, types = false) {
 export const implType = (head) => head.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:impl|trait)\b([^]*)$/)?.[1]
   .replace(/^\s*<(?:->|[^<>]|<(?:->|[^<>]|<[^<>]*>)*>)*>/, '').replace(/^.*\bfor\b(?!\s*<)/s, '').match(/[\w:]+/)?.[0].split('::').at(-1);
 
+/** Where the parameters of the function whose name ends at `at` start and end, and the offset of its body's brace, or -1. */
+export function functionParts(code, at) {
+  let open = at;
+  // The bounds of a type parameter may hold brackets and arrows of their own.
+  for (let depth = 0; open < code.length && (depth || code[open] !== '('); open += 1) {
+    if (depth && /[([{]/.test(code[open])) open = closing(code, open) - 1;
+    else depth += code[open] === '<' ? 1 : code[open] === '>' && !/[-=]/.test(code[open - 1]) ? -1 : 0;
+  }
+  const afterParameters = closing(code, open);
+  let body = afterParameters;
+  while (body < code.length && !/[{;]/.test(code[body])) body = /[([]/.test(code[body]) ? closing(code, body) : body + 1;
+  return { open, afterParameters, body: code[body] === '{' ? body : -1 };
+}
+
 const functionsOf = new WeakMap();
 
 /** Every shipped function: its name, `impl` type, parameters, return type and body offsets. */
@@ -534,16 +548,8 @@ export function rustFunctions(files) {
       end: closing(code, match.index + match[0].length - 1),
     }));
     for (const match of code.matchAll(/\bfn (\w+)/g)) {
-      let open = match.index + match[0].length;
-      // The bounds of a type parameter may hold brackets and arrows of their own.
-      for (let depth = 0; open < code.length && (depth || code[open] !== '('); open += 1) {
-        if (depth && /[([{]/.test(code[open])) open = closing(code, open) - 1;
-        else depth += code[open] === '<' ? 1 : code[open] === '>' && !/[-=]/.test(code[open - 1]) ? -1 : 0;
-      }
-      const afterParameters = closing(code, open);
-      let bodyAt = afterParameters;
-      while (bodyAt < code.length && !/[{;]/.test(code[bodyAt])) bodyAt = /[([]/.test(code[bodyAt]) ? closing(code, bodyAt) : bodyAt + 1;
-      if (code[bodyAt] !== '{') continue;
+      const { open, afterParameters, body: bodyAt } = functionParts(code, match.index + match[0].length);
+      if (bodyAt < 0) continue;
       let head = match.index;
       while (head > 0 && !/[;{}]/.test(code[head - 1])) head -= 1;
       const parameters = splitArguments(code.slice(open + 1, afterParameters - 1), true).filter(Boolean);

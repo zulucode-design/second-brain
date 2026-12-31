@@ -1,5 +1,5 @@
 // Rust keeps tests inside the source files, so taking a fix out of a file must leave its tests in.
-import { closing, isTestOnly, lineAt, maskRust, testRanges } from '../guard/source.mjs';
+import { closing, functionParts, isTestOnly, lineAt, maskRust, testRanges } from '../guard/source.mjs';
 
 /**
  * Whether only test builds compile a file. `read` gives the text of a file of the same commit, or undefined. A file says
@@ -120,7 +120,20 @@ export function oldBody(path, now, old, diff, keepItems) {
 }
 
 export const bodyOf = (path, text) => split(path, text).body.map(({ line }) => line).join('\n');
-export const withTests = (path, body, text) => `${body}\n${split(path, text).tests.join('\n')}\n`;
+
+/** The body with the tests of `text` after it, but for the macros of the tests: Rust knows a macro only below its place. */
+export function withTests(path, body, text) {
+  const tests = split(path, text).tests.join('\n');
+  const items = topItems(path, tests);
+  const isMacro = ({ keyword, text: item }) => keyword === 'macro_rules' || /#\[macro_use\b/.test(item);
+  if (!items.some(isMacro)) return `${body}\n${tests}\n`;
+  const code = maskRust(path, body);
+  // What starts with `#!` or `//!` is about the file, and has to stay first.
+  let first = code.search(/\S/);
+  while (code.startsWith('#![', first)) first = closing(code, first + 2) + code.slice(closing(code, first + 2)).search(/\S/);
+  const textOf = (chosen) => chosen.map(({ text: item }) => item).join('\n');
+  return `${body.slice(0, first)}${textOf(items.filter(isMacro))}\n${body.slice(first)}\n${textOf(items.filter((item) => !isMacro(item)))}\n`;
+}
 
 /** Whether the line `number` of masked code, counted from 1, belongs to its tests. */
 function inTests(path, code, number) {
@@ -136,7 +149,7 @@ function testSpans(path, text) {
   return [...code.matchAll(/#\[(?:tokio::)?test\b/g)].flatMap((match) => {
     const head = code.slice(match.index).match(/\bfn\s+(\w+)/);
     if (!head) return [];
-    const end = closing(code, code.indexOf('{', match.index + head.index));
+    const end = closing(code, functionParts(code, match.index + head.index + head[0].length).body);
     const inside = modules.filter(({ start, end: last }) => start < match.index && match.index < last).map(({ name }) => name);
     return [{ name: [...file, ...inside, head[1]].join('::'), start: match.index, end }];
   });
@@ -194,7 +207,8 @@ export const buildErrors = (output) => [...output.matchAll(/^error(?:\[E\d+\])?:
  */
 export function withoutBroken(path, text, errors, whole) {
   const code = maskRust(path, text);
-  const functions = [...code.matchAll(/(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?\bfn\s+\w+/g)].map((match) => ({ start: match.index, end: closing(code, code.indexOf('{', match.index + match[0].length)) }));
+  const functions = [...code.matchAll(/(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?\bfn\s+\w+/g)].map((match) => ({ start: match.index, body: functionParts(code, match.index + match[0].length).body }))
+    .filter(({ body }) => body >= 0).map(({ start, body }) => ({ start, end: closing(code, body) }));
   const imports = [...code.matchAll(/\buse\s[^;]*;/g)].map((match) => ({ start: match.index, end: match.index + match[0].length }));
   const starts = text.split('\n').reduce((all, line) => [...all, all.at(-1) + line.length + 1], [0]);
   const added = text.split('\n').indexOf(ADDED);

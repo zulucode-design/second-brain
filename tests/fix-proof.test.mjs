@@ -5,7 +5,8 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { changedTests, CRATE, readResults, sharingTests } from '../scripts/fix-proof/rust.mjs';
+import { changedTests, CRATE, readResults, sharingTests, withoutBroken, withTests } from '../scripts/fix-proof/rust.mjs';
+import { missingImport, withoutImport } from '../scripts/fix-proof/script.mjs';
 
 const script = fileURLToPath(new URL('../scripts/fix-proof.mjs', import.meta.url));
 
@@ -628,6 +629,33 @@ test('the Rust tests that may use changed test code are those of its file, or al
   const more = file('').replace('}\n}\n', '}\n\n    #[test]\n    fn two() {}\n}\n');
   assert.deepEqual(sharing(more), []);
   assert.deepEqual(sharing('fn help() {}\n#[test]\nfn two() {}\n', true), ['vault::two']);
+});
+
+test('only the import of the very module that lacks something is taken out of a test', () => {
+  const tree = join(tmpdir(), 'tree');
+  const without = (text, errors) => withoutImport(text, missingImport(errors), join(tree, 'tests/a.test.mjs'), tree);
+  const exported = "SyntaxError: The requested module '../src/a.mjs' does not provide an export named 'sum'";
+  const extra = "import { sum as stable } from '../src/a.mjs-extra.mjs';\n";
+  assert.equal(without(`import { add, sum } from '../src/a.mjs';\n${extra}`, exported).replace(/ +/g, ' '), `import { add, } from '../src/a.mjs';\n${extra}`);
+  const file = `Error [ERR_MODULE_NOT_FOUND]: Cannot find module '${join(tree, 'src/a.mjs')}' imported from x`;
+  const others = "import { b } from '../src/more/a.mjs';\nconst text = readFileSync('src/a.mjs-extra.mjs');\n";
+  const gone = "import { c } from '../src/a.mjs';\nconst own = readFileSync('src/a.mjs');\n";
+  assert.equal(without(gone + others, file).trim(), others.trim());
+});
+
+test('a brace in the type a Rust helper returns is not taken for its body', () => {
+  const text = 'fn a() {}\n#[cfg(test)]\nmod tests {\n    fn help() -> [u8; { 1 }] {\n        super::b()\n    }\n    #[test]\n    fn one() {}\n}\n';
+  const kept = withoutBroken('src-tauri/src/a.rs', text, [{ message: 'cannot find function `b`', line: 5 }], false);
+  assert.ok(kept && !kept.includes('super::b()') && kept.includes('fn one() {}'), String(kept));
+});
+
+test('a macro of the tests stays above the shipped code that a test hook calls it from', () => {
+  const body = '//! About.\n#![allow(dead_code)]\nfn a() {\n    #[cfg(test)]\n    tracked!();\n}';
+  const tests = '#[cfg(test)]\nmacro_rules! tracked { () => {} }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one() {}\n}\n';
+  const whole = withTests('src-tauri/src/a.rs', body, tests + body);
+  const places = ['//! About.', '#![allow(dead_code)]', 'macro_rules! tracked', 'fn a() {', 'mod tests {'].map((part) => whole.indexOf(part));
+  assert.deepEqual(places, places.toSorted((a, b) => a - b));
+  assert.ok(places[0] === 0, whole);
 });
 
 test('where a Rust test panicked is read from what cargo prints', () => {
