@@ -394,7 +394,8 @@ test('a fix that cannot be read, or that has no commit before it, stops no other
   const root = git('commit-tree', 'HEAD^{tree}', '-m', 'fix: root');
   git('merge', '-q', '--allow-unrelated-histories', '-s', 'ours', '-m', 'merge', root);
   commit('fix: add', PROVEN);
-  const { status, report, verdicts } = prove();
+  const { status, report, verdicts, stderr } = prove();
+  assert.equal(stderr, undefined, 'the run went on');
   assert.equal(status, 2);
   assert.deepEqual([...verdicts].sort(), ['proven', 'unchecked', 'unchecked']);
   assert.match(report.commits.find(({ subject }) => subject === 'fix: open').reason, /lib\.rs:1 cannot be read/);
