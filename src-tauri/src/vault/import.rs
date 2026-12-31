@@ -229,7 +229,7 @@ pub fn import(vault_path: &str) -> Result<ImportResult, String> {
         .filter_map(|path| path.strip_prefix(vault).ok())
     {
         if let Ok(old_rel) = new_rel.strip_prefix(ATTACHMENTS) {
-            if !vault.join(old_rel).exists() {
+            if matches!(vault.join(old_rel).try_exists(), Ok(false)) {
                 moved.insert(old_rel.into(), new_rel.into());
             }
         }
@@ -532,6 +532,12 @@ fn split_code_segments(content: &str) -> Vec<(bool, String)> {
     segments
 }
 
+/// Whether a link works as it is, from the folder of its note. It then never goes to another file of
+/// that name. What cannot be looked at may be there.
+fn is_beside(note_dir: &Path, link: &str) -> bool {
+    !matches!(without_dots(&note_dir.join(link)).try_exists(), Ok(false))
+}
+
 fn fix_md_image_refs(
     content: &str,
     re: &Regex,
@@ -549,12 +555,15 @@ fn fix_md_image_refs(
         }
         if !decoded.contains('/') {
             if let Some(rel) = file_index.get(&decoded) {
-                let abs_target = vault.join(rel);
-                let note_rel = pathdiff(
-                    abs_target.to_str().unwrap_or(""),
-                    note_dir.to_str().unwrap_or(""),
-                )
-                .unwrap_or(rel.clone());
+                let note_rel = if is_beside(note_dir, &decoded) {
+                    src.to_string()
+                } else {
+                    pathdiff(
+                        vault.join(rel).to_str().unwrap_or(""),
+                        note_dir.to_str().unwrap_or(""),
+                    )
+                    .unwrap_or(rel.clone())
+                };
                 // Count what this pass actually emits, not what it resolved: a reference the
                 // wiki pass already rewrote emits the string already on the page, while one
                 // whose spaces need encoding is a real rewrite even though the target matches.
@@ -567,7 +576,7 @@ fn fix_md_image_refs(
         }
         if decoded.contains('/') {
             let vault_abs = vault.join(&decoded);
-            if vault_abs.exists() {
+            if !is_beside(note_dir, &decoded) && vault_abs.exists() {
                 let note_rel = pathdiff(
                     vault_abs.to_str().unwrap_or(""),
                     note_dir.to_str().unwrap_or(""),
@@ -605,12 +614,15 @@ fn fix_md_link_refs(
         }
         if !decoded.contains('/') {
             if let Some(rel) = file_index.get(&decoded) {
-                let abs_target = vault.join(rel);
-                let note_rel = pathdiff(
-                    abs_target.to_str().unwrap_or(""),
-                    note_dir.to_str().unwrap_or(""),
-                )
-                .unwrap_or(rel.clone());
+                let note_rel = if is_beside(note_dir, &decoded) {
+                    href.to_string()
+                } else {
+                    pathdiff(
+                        vault.join(rel).to_str().unwrap_or(""),
+                        note_dir.to_str().unwrap_or(""),
+                    )
+                    .unwrap_or(rel.clone())
+                };
                 // Same as the image pass: the emitted href decides, so an already-rewritten
                 // link is not counted twice and an encoding-only rewrite is not missed.
                 let emitted = note_rel.replace(' ', "%20");
@@ -622,7 +634,7 @@ fn fix_md_link_refs(
         }
         if decoded.contains('/') {
             let vault_abs = vault.join(&decoded);
-            if vault_abs.exists() {
+            if !is_beside(note_dir, &decoded) && vault_abs.exists() {
                 let note_rel = pathdiff(
                     vault_abs.to_str().unwrap_or(""),
                     note_dir.to_str().unwrap_or(""),
@@ -767,7 +779,11 @@ fn rewrite_attachment_refs(
                     .strip_prefix(vault)
                     .ok()
                     .and_then(|old_rel| moved.get(old_rel))
-                    .or_else(|| moved.get(Path::new(&decoded_href)));
+                    .or_else(|| {
+                        moved
+                            .get(Path::new(&decoded_href))
+                            .filter(|_| !is_beside(note_dir, &decoded_href))
+                    });
 
                 if let Some(new_rel) = new_rel {
                     let new_note_rel = pathdiff(
@@ -1258,6 +1274,42 @@ mod tests {
         ] {
             assert!(text.contains(link), "{link} is not in {text}");
         }
+        std::fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn a_link_that_works_never_goes_to_another_picture_of_that_name() {
+        let vault = std::env::temp_dir().join(format!("import-same-name-{}", Uuid::new_v4()));
+        // An earlier import moved the first two, and the last ones are new.
+        for picture in [
+            ".helixnotes/attachments/img/a.png",
+            ".helixnotes/attachments/Areas/img/a.png",
+            "Areas/img/a.png",
+            "Areas/img/b.png",
+            "img/b.png",
+            "Areas/c d.png",
+            "Resources/c d.png",
+        ] {
+            let path = vault.join(picture);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, picture).unwrap();
+        }
+        let note = vault.join("Areas/Note.md");
+        let text = "![](img/a.png) ![](img/b.png) [b](img/b.png) ![](c%20d.png) [c](c%20d.png)";
+        std::fs::write(&note, text).unwrap();
+
+        // The new `a.png` cannot go where the earlier one is.
+        assert_eq!(import(vault.to_str().unwrap()).unwrap().failed.len(), 1);
+
+        let text = std::fs::read_to_string(&note).unwrap();
+        let links = Regex::new(r"\]\(([^)]+)\)").unwrap();
+        let shown: Vec<_> = links
+            .captures_iter(&text)
+            .map(|link| note.with_file_name(percent_decode(&link[1])))
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect();
+        let (b, c) = ("Areas/img/b.png", "Areas/c d.png");
+        assert_eq!(shown, ["Areas/img/a.png", b, b, c, c], "{text}");
         std::fs::remove_dir_all(vault).unwrap();
     }
 
