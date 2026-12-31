@@ -880,9 +880,9 @@ where
                 }
                 format!("Could not reserve relocation destination: {error}")
             })?;
-        Ok((destination, identity, record))
+        Ok((destination, identity, copy_hash, record))
     });
-    let (destination, destination_identity, record) = match published {
+    let (destination, destination_identity, copy_hash, record) = match published {
         Ok(published) => published,
         Err(error) => {
             let _ = fs::remove_dir(&transaction_dir);
@@ -895,15 +895,21 @@ where
             let _ = fs::remove_file(&record);
         }
     };
+    let remove_copy = || {
+        ensure_unchanged(&destination, &destination_identity, &copy_hash)
+            .and_then(|_| remove_redundant_file(&destination))
+    };
     let take_back = |error| {
-        let result = cleanup_before_claim_error(
-            &destination,
-            &destination_identity,
-            &transaction_dir,
-            error,
-        );
+        let result = match remove_copy() {
+            Ok(()) => error,
+            Err(cleanup) => format!(
+                "{error}; a recovery copy remains at {} because cleanup failed: {cleanup}",
+                destination.display()
+            ),
+        };
         forget_if_taken_back();
-        result
+        let _ = fs::remove_dir(&transaction_dir);
+        Err(result)
     };
     if let Err(error) = sync_directory(&destination_dir) {
         return take_back(format!("Could not sync relocation destination: {error}"));
@@ -943,7 +949,7 @@ where
         let restore = restore_recovery_source(&recovery_source, &source);
         // Never both: without the source, the next start needs the record and the destination.
         let cleanup = match &restore {
-            Ok(()) => remove_owned_file(&destination, &destination_identity),
+            Ok(()) => remove_copy(),
             Err(_) => Err("skipped, because the source was not recovered".to_string()),
         };
         forget_if_taken_back();
@@ -1847,6 +1853,7 @@ fn is_there(path: &Path) -> Result<bool, String> {
         .map_err(|error| format!("could not look at {}: {error}", path.display()))
 }
 
+/// Not all at once in memory: an attachment can be a film.
 pub(crate) fn same_bytes(one: &Path, other: &Path) -> Result<bool, String> {
     let have_same_bytes = || {
         let mut files = [File::open(one)?, File::open(other)?].map(io::BufReader::new);
@@ -1866,7 +1873,6 @@ pub(crate) fn same_bytes(one: &Path, other: &Path) -> Result<bool, String> {
         format!("could not compare {one} and {other}: {error}")
     })
 }
-/// Not all at once in memory: an attachment can be a film.
 
 fn validate_directory_rewrite(source: &Path, rewrite: &DirectoryRewrite) -> Result<(), String> {
     validate_relative_path(&rewrite.relative_path)?;
@@ -4215,6 +4221,38 @@ pub(crate) mod tests {
         }
         assert!(same_bytes(&one, &root.join("none")).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// While the note has both its files, and also when the source changes, which ends the move later.
+    #[test]
+    fn a_copy_that_was_edited_stays_when_its_move_fails() {
+        for source_text in ["original", "new autosave"] {
+            let root = vault("copy-edited");
+            let source = root.join("Projects/Plan.md");
+            let copy = root.join("Resources/Plan.md");
+            fs::write(&source, "original").unwrap();
+            let result = relocate_file_with_hook(
+                &root,
+                &source,
+                &root.join("Resources"),
+                OsStr::new("Plan.md"),
+                |raw| Ok(raw.to_vec()),
+                |path| {
+                    fs::write(&copy, "edited there").unwrap();
+                    if source_text == "original" {
+                        return Err("injected failure".to_string());
+                    }
+                    fs::write(path, source_text).map_err(|error| error.to_string())
+                },
+            );
+
+            let error = result.unwrap_err();
+            assert_eq!(fs::read_to_string(&source).unwrap(), source_text);
+            let edited = fs::read_to_string(&copy).ok();
+            assert_eq!(edited.as_deref(), Some("edited there"));
+            assert!(error.contains("changed by another writer"), "{error}");
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
