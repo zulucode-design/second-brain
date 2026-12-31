@@ -121,6 +121,7 @@ function readChanges(sha) {
   const fields = git(['diff-tree', '-r', '-z', '--raw', '--no-renames', '--no-commit-id', '--full-index', `${sha}^`, sha]).toString().split('\0');
   const blob = (mode, id) => (/^0+$/.test(mode) || mode === '160000' ? null : git(['cat-file', 'blob', id]));
   const changes = [];
+  if (fields.some((path) => isRust(path) || path === MANIFEST)) for (const ref of [`${sha}^`, sha]) refusePaths(ref);
   for (let at = 0; at + 1 < fields.length; at += 2) {
     const [oldMode, mode, oldId, id] = fields[at].slice(1).split(' ');
     const path = fields[at + 1];
@@ -136,6 +137,23 @@ function readChanges(sha) {
 const lf = (bytes) => bytes.toString('utf8').replace(/\r\n/g, '\n');
 const fileAt = (ref) => (path) => (git(['ls-tree', '--full-tree', ref, '--', path]).length ? lf(git(['cat-file', 'blob', `${ref}:${path}`])) : undefined);
 const marked = (path, bytes, ref) => Buffer.from(markTestModules(path, lf(bytes), fileAt(ref)));
+
+const MANIFEST = 'src-tauri/Cargo.toml';
+
+const plainFiles = new Set();
+
+/** Which Rust files are tests is read from the `mod` lines. Code that is taken in another way could ship a file that looks like a test. */
+function refusePaths(ref) {
+  const read = fileAt(ref);
+  const files = git(['ls-tree', '-r', '-z', '--full-tree', ref, '--', 'src-tauri']).toString().split('\0').filter(Boolean).map((entry) => entry.split(/[ \t]/, 3).concat(entry.slice(entry.indexOf('\t') + 1)));
+  const found = files.find(([mode, , id, path]) => {
+    if (plainFiles.has(`${id} ${path}`)) return false;
+    const taken = mode === '120000' || (path === MANIFEST && /\bpath["']?\s*=\s*["'][^"']*\.rs["']/.test(read(path))) || (path.endsWith('.rs') && takesByPath(path, read(path)));
+    if (!taken) plainFiles.add(`${id} ${path}`);
+    return taken;
+  });
+  if (found) throw Object.assign(new Error(`the fix cannot be told from its tests, because ${found[3]} takes in code by a path, a link or a macro`), { kind: 'covered' });
+}
 
 const INSTALLED = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'overrides', 'resolutions', 'pnpm', 'packageManager'];
 

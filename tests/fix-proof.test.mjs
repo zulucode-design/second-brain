@@ -638,7 +638,7 @@ test('a Rust file that is all tests stays, whether it or, in older commits, its 
 });
 
 test('a fix of code that ships is never taken for a change of tests only', (t) => {
-  const { commit, prove } = makeRepo(t);
+  const { root, git, commit, prove } = makeRepo(t);
   const value = (number) => `pub fn value() -> i32 {\n    ${number}\n}\n`;
   const crateWith = (lib, main) => ({ 'src-tauri/Cargo.toml': CARGO, 'src-tauri/Cargo.lock': LOCK, 'src-tauri/src/lib.rs': lib, 'src-tauri/src/main.rs': main });
   const roots = [
@@ -658,9 +658,38 @@ test('a fix of code that ships is never taken for a change of tests only', (t) =
   // In a commit from before the rule that a test file says so itself, its one declaration does.
   commit('feat: tests', { ...crateWith('#[cfg(test)]\nmod value;\n', 'fn main() {}\n'), 'src-tauri/src/value.rs': value(1) });
   commit('fix: tests', { 'src-tauri/src/value.rs': value(2) });
+  // The `mod` line is for tests only, and the crate ships the file in another way.
+  const [declared, main] = ['#[cfg(test)]\nmod value;\n', 'fn main() {}\n'];
+  const paths = [
+    crateWith(declared, `#[path = "value.rs"]\nmod live;\n${main}`),
+    crateWith(declared, `# [ path = "value.rs" ]\nmod live;\n${main}`),
+    crateWith(declared, `include!("value.rs");\n${main}`),
+    crateWith(declared, `macro_rules! ship { ($name:ident) => { mod $name; }; }\nship!(value);\n${main}`),
+    { ...crateWith(declared, main), 'src-tauri/Cargo.toml': `${CARGO}\n[[bin]]\nname = "other"\npath = "src/value.rs"\n` },
+  ];
+  for (const [index, files] of paths.entries()) {
+    commit(`feat: path ${index}`, { ...files, 'src-tauri/src/value.rs': value(1) });
+    commit(`fix: path ${index}`, { 'src-tauri/src/value.rs': value(2) });
+  }
+  // A test at the usual place of a module does not make the module's new path a change of tests.
+  commit('feat: moved', { ...crateWith('mod value;\n', main), 'src-tauri/src/value.rs': `#![cfg(test)]\n${value(1)}`, 'src-tauri/src/old.txt': value(1), 'src-tauri/src/new.txt': value(2) });
+  commit('fix: moved', { 'src-tauri/src/lib.rs': '#[path = "new.txt"]\nmod value;\n' });
+  // Written straight to the index, since Windows makes no link without a right of its own.
+  const blob = (text) => {
+    writeFileSync(join(root, '../blob'), text);
+    return git('hash-object', '-w', '--no-filters', join(root, '../blob'));
+  };
+  const staged = (message, mode, text, path) => {
+    git('update-index', '--add', '--cacheinfo', `${mode},${blob(text)},${path}`);
+    git('commit', '-q', '-m', message);
+  };
+  commit('feat: link', { ...crateWith(declared, `mod live;\n${main}`), 'src-tauri/src/value.rs': value(1) });
+  staged('feat: the link', '120000', 'value.rs', 'src-tauri/src/live.rs');
+  staged('fix: link', '100644', value(2), 'src-tauri/src/value.rs');
   const { report, verdicts } = prove();
-  assert.deepEqual(verdicts, ['none', 'none', 'none', 'covered', 'covered', 'covered', 'nothing'], JSON.stringify(report.commits, null, 1));
+  assert.deepEqual(verdicts, ['none', 'none', 'none', 'covered', 'covered', 'covered', 'nothing', ...paths.map(() => 'covered'), 'covered', 'covered'], JSON.stringify(report.commits, null, 1));
   assert.match(report.commits[3].reason, /its line 1 has both test code and shipped code/);
+  for (const { reason, subject } of report.commits.slice(7)) assert.match(reason, /takes in code by a path, a link or a macro/, subject);
 });
 
 test('what this machine cannot build is reported apart from what is unproven', (t) => {
