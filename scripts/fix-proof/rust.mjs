@@ -80,53 +80,60 @@ function topItems(path, text) {
 }
 
 const ADDED = '// fix-proof: what the fix added';
+const withoutNames = (use, names) => names.reduce((text, name) => text.replace(new RegExp(`(?:\\w+\\s+as\\s+)?\\b${name}\\s*(?:,|(?=\\}))`), ''), use);
 
-/** The items of `now` that `old` has not: what is new by name or written for a new type, with its `start`, and new imports as text. */
+/**
+ * The items of the body `now` that `old` has not: what is new by name, what is written for a new type, and new imports.
+ * Each has its `start` and `end` in `now`, its `text`, and `left`, what stays there without it.
+ */
 function addedItems(path, now, old) {
-  const [after, before] = [topItems(path, bodyOf(path, now)), topItems(path, bodyOf(path, old))];
+  const [after, before] = [now, old].map((body) => topItems(path, body));
   const leaves = (text) => [...text.matchAll(/(\w+)\s*(?=[,};])/g)].map((match) => match[1]);
   const imported = new Set(before.filter(({ keyword }) => keyword === 'use').flatMap(({ text }) => leaves(text)));
   const known = new Set(before.map(({ name }) => name));
   const fresh = after.filter(({ keyword, name }) => name && !['use', 'impl'].includes(keyword) && !known.has(name) && !imported.has(name));
   const names = new RegExp(`\\b(?:${fresh.map(({ name }) => name).join('|') || '(?!)'})\\b`);
   return after.flatMap((item) => {
-    if (fresh.includes(item) || (item.keyword === 'impl' && names.test(item.name))) return [item];
-    const wanted = item.keyword === 'use' ? leaves(item.text).filter((name) => !imported.has(name)) : [];
+    const { start, text } = item;
+    const added = { start, end: start + text.length, text, left: '' };
+    if (fresh.includes(item) || (item.keyword === 'impl' && names.test(item.name))) return [added];
+    const wanted = item.keyword === 'use' ? leaves(text).filter((name) => !imported.has(name)) : [];
     if (!wanted.length) return [];
-    return [{ text: leaves(item.text).filter((name) => imported.has(name)).reduce((text, name) => text.replace(new RegExp(`(?:\\w+\\s+as\\s+)?\\b${name}\\s*(?:,|(?=\\}))`), ''), item.text) }];
+    const others = leaves(text).filter((name) => imported.has(name));
+    return [others.length ? { ...added, text: withoutNames(text, others), left: withoutNames(text, wanted) } : added];
   });
 }
 
 /**
- * The body of `now` with the shipped code of `old`. `diff` gives the hunks between two texts as
- * [oldStart, oldCount, newStart, newCount]. A test hook stays when the block that holds it was there before.
- * With `keepItems` the functions, types and other items that `now` added follow at its end, used by nothing old.
+ * The body of `now` in the two forms that are compared: `fixed` and, with the shipped code of `old`, `plain`. `diff`
+ * gives the hunks between two texts as [oldStart, oldCount, newStart, newCount]. A test hook stays when the block that
+ * holds it was there before. Where code stands can change what it calls and what a test sees, so all that has to move
+ * in one form moves in the other too: a hook between changed lines goes beside them, and with `keepItems` the
+ * functions, types and other items that `now` added follow at the end, used by nothing old.
  */
-export function oldBody(path, now, old, diff, keepItems) {
+export function bodies(path, now, old, diff, keepItems) {
   const [after, before] = [split(path, now).body, split(path, old).body];
   const hunks = diff(tagged(before), tagged(after));
   const added = new Set(hunks.flatMap(([, , start, count]) => after.slice(start, start + count).map(({ number }) => number)));
-  const lines = [];
+  const isHook = ({ holder: inTest }) => inTest !== undefined && !added.has(inTest);
+  const [fixed, plain] = [[], []];
   let from = 0;
   for (const [start, count, newStart, newCount] of hunks) {
-    lines.push(...before.slice(from, start).map(({ line }) => line));
-    const shipped = before.slice(start, start + count).filter((entry) => entry.holder === undefined).map(({ line }) => line);
     const arrived = after.slice(newStart, newStart + newCount);
+    const hooks = arrived.filter(isHook);
+    for (const [body, shipped] of [[fixed, arrived.filter((entry) => !isHook(entry))], [plain, before.slice(start, start + count).filter((entry) => entry.holder === undefined)]]) {
+      body.push(...before.slice(from, start), ...(arrived[0]?.holder === undefined ? [...shipped, ...hooks] : [...hooks, ...shipped]));
+    }
     from = start + count;
-    const hooks = arrived.filter((entry) => entry.holder !== undefined && !added.has(entry.holder)).map(({ line }) => line);
-    lines.push(...(arrived[0]?.holder === undefined ? [...shipped, ...hooks] : [...hooks, ...shipped]));
   }
-  return [...lines, ...before.slice(from).map(({ line }) => line), ...(keepItems ? [ADDED, ...addedItems(path, now, old).map(({ text }) => text)] : [])].join('\n');
+  const [withFix, without] = [fixed, plain].map((body) => [...body, ...before.slice(from)].map(({ line }) => line).join('\n'));
+  if (!keepItems) return { fixed: withFix, plain: without };
+  const items = addedItems(path, withFix, bodyOf(path, old));
+  const end = ['', ADDED, ...items.map(({ text }) => text)].join('\n');
+  return { fixed: items.reduceRight((text, item) => text.slice(0, item.start) + item.left + text.slice(item.end), withFix) + end, plain: without + end };
 }
 
 export const bodyOf = (path, text) => split(path, text).body.map(({ line }) => line).join('\n');
-
-/** The body of `now` with its new items at the end, where `oldBody` keeps them. Imports stay, as their place says nothing. */
-export function newItemsLast(path, now, old) {
-  const items = addedItems(path, now, old).filter(({ start }) => start !== undefined);
-  const rest = items.reduceRight((text, { start, text: own }) => text.slice(0, start) + text.slice(start + own.length), bodyOf(path, now));
-  return [rest, ADDED, ...items.map(({ text }) => text)].join('\n');
-}
 
 /** The body with the tests of `text` after it. */
 export const withTests = (path, body, text) => `${body}\n${split(path, text).tests.join('\n')}\n`;

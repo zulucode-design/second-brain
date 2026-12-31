@@ -11,9 +11,9 @@
 //
 // Each fix is checked out in a temporary folder, twice or more. Of the tests its commit changed, one must pass there
 // and fail on an assertion once every file that is not a test is as it was before the fix. The others may do as they
-// like. The tests of a changed Rust file stand below its code both times. In Rust any panic counts, that of an
-// `unwrap` in the test too. When a fix adds a file, that test must also
-// fail with the file there. When the tests need something the fix added, they run once more with the new files
+// like. The tests of a changed Rust file stand below its code both times, and all else in it that has to move also
+// moves both times. In Rust any panic counts, that of an `unwrap` in the test too. When a fix adds a file, that test
+// must also fail with the file there. When the tests need something the fix added, they run once more with the new files
 // and items in place but unused, so that a fix is still proven by the code that was there before. When all this
 // shows nothing and the commit also changed what tests share, such as a helper, a constant or a sample, every test
 // that may use it runs: those of the file, or all of them. Rust builds go to CARGO_TARGET_DIR or src-tauri/target, as
@@ -50,7 +50,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { Checkout, HOME_FOLDERS, run, wasInterrupted } from './fix-proof/checkout.mjs';
-import { bodyOf, buildErrors, changedTests, CRATE, isTestFile, markTestModules, newItemsLast, oldBody, readResults, sharingTests, testFunctions, withTests, withoutBroken } from './fix-proof/rust.mjs';
+import { bodies, bodyOf, buildErrors, changedTests, CRATE, isTestFile, markTestModules, readResults, sharingTests, testFunctions, withTests, withoutBroken } from './fix-proof/rust.mjs';
 import { missingImport, withoutImport } from './fix-proof/script.mjs';
 import { commit, git } from './guard/tree.mjs';
 
@@ -178,8 +178,9 @@ function shippedChanges(folder, changes, keep) {
   return changes.filter(({ path, old, test }) => !test && !isDocument(path) && !(old === null && (keep === 'all' || (keep && !isRust(path))))).map((change) => {
     if (!isRust(change.path) || !change.old || !change.now) return { ...change, differs: true };
     const now = lf(change.now);
-    const [body, plain] = [keep === 'all', false].map((items) => oldBody(change.path, now, lf(change.old), diffIn(folder), items));
-    return { ...change, body, differs: plain !== bodyOf(change.path, now) };
+    const forms = (items) => bodies(change.path, now, lf(change.old), diffIn(folder), items);
+    const [{ fixed, plain: body }, { fixed: same, plain }] = [forms(keep === 'all'), forms(false)];
+    return { ...change, body, fixed, differs: plain !== same };
   }).filter(({ differs }) => differs);
 }
 
@@ -415,16 +416,15 @@ async function prove(checkout, sha, prover) {
       checkout.fill(prover);
       return testEnvironment(checkout.root, checkout.home);
     };
-    // Where Rust code stands can change what it calls, such as a macro. So what moves without the fix also moves with
-    // it, and only the fix makes a difference.
-    const rust = shippedChanges(checkout.folder, fix).filter(({ body }) => body !== undefined);
-    const withFix = (layout) => runTests(checkout, tests, () => {
+    // With the fix, a changed Rust file has its code where it stands without the fix, so that only the fix differs.
+    const withFix = (keep) => runTests(checkout, tests, () => {
       const env = start();
-      takeOut(checkout, rust.map((change) => ({ ...change, body: layout(change.path, lf(change.now), lf(change.old)) })), prover);
+      takeOut(checkout, shippedChanges(checkout.folder, fix, keep).filter(({ fixed }) => fixed !== undefined).map((change) => ({ ...change, body: change.fixed })), prover);
       return env;
     });
-    const place = `with the fix in place${rust.length ? ' and the Rust tests moved below the code' : ''}`;
-    const kept = await withFix(bodyOf);
+    const rust = shippedChanges(checkout.folder, fix).some(({ fixed }) => fixed !== undefined);
+    const place = `with the fix in place${rust ? ' and the Rust code moved as without it' : ''}`;
+    const kept = await withFix();
     if (kept.stopped === 'packages') throw new Error(`${kept.detail}. Run \`pnpm install\` first`);
     if (kept.stopped) {
       misses.push(no('broken', `${place}, ${STOPPED[kept.stopped](kept.detail)}`));
@@ -453,8 +453,8 @@ async function prove(checkout, sha, prover) {
       };
       const outcome = await runTests(checkout, tests, without, Boolean(keep));
       let result = judge(outcome, passed, keep);
-      if (result.proven && keep === 'all' && rust.length) {
-        const { results = [] } = await withFix(newItemsLast);
+      if (result.proven && keep === 'all' && rust) {
+        const { results = [] } = await withFix(keep);
         const again = judge(outcome, passed.intersection(passing(results)), keep);
         result = again.proven ? again : no('broken', `"${result.test}" fails without the fix, but does not pass with it either once the new Rust items stand at the end of their file`);
       }

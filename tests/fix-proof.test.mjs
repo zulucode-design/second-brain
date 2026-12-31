@@ -681,10 +681,25 @@ test('a Rust test that fails only because it was moved is no proof, and one besi
     commit('feat: caller', added('a - b', '', ''));
     commit('fix: caller', added('a + b', doubled, rustTest('doubles', 'assert_eq!(super::doubled(1), 2);') + more));
   }
+  // So can an import, alone or beside one that was there.
+  const chosen = (body, use, group, tests) => ({
+    'src-tauri/src/lib.rs': `mod kept {\n    pub fn one() {}\n    pub fn two() {}\n}\n${value(0)}${use}${value(1)}${group}${add(body)}pub fn both() {\n    one();\n}\n#[cfg(test)]\nmod tests {\n${tests}}\n`,
+  });
+  for (const more of ['', rustTest('adds', 'super::two();\n        assert_eq!(super::add(1, 2), 3);')]) {
+    commit('feat: import', chosen('a - b', '', 'use kept::{one};\n', ''));
+    commit('fix: import', chosen('a + b', 'use value as chosen;\n', 'use kept::{one, two};\n', rustTest('first', 'assert_eq!(super::chosen!(), 0);') + more));
+  }
+  // And so can a test hook between two lines that the fix changed.
+  const hooked = (first, hook, second, tests) => ({ 'src-tauri/src/lib.rs': `pub fn log() -> Vec<u8> {\n    let mut log = vec![];\n    log.push(${first});\n${hook}    log.push(${second});\n    log\n}\n#[cfg(test)]\nmod tests {\n${tests}}\n` });
+  for (const more of ['', rustTest('logs', 'assert!(super::log().contains(&3));')]) {
+    commit('feat: hook', hooked(1, '', 4, ''));
+    commit('fix: hook', hooked(2, '    #[cfg(test)]\n    log.push(9);\n', 3, rustTest('between', 'assert_eq!(super::log()[1], 9);') + more));
+  }
   const { report, verdicts } = prove();
-  assert.deepEqual(verdicts, ['broken', 'proven', 'broken', 'proven', 'new-only', 'broken', 'broken', 'proven'], JSON.stringify(report.commits, null, 1));
-  assert.match(report.commits[0].reason, /and the Rust tests moved below the code, "tests::place" fails/);
-  for (const index of [1, 3, 7]) assert.equal(report.commits[index].test, 'tests::adds');
+  assert.deepEqual(verdicts, ['broken', 'proven', 'broken', 'proven', 'new-only', 'broken', 'broken', 'proven', 'broken', 'proven', 'broken', 'proven'], JSON.stringify(report.commits, null, 1));
+  assert.match(report.commits[0].reason, /and the Rust code moved as without it, "tests::place" fails/);
+  assert.equal(report.commits[11].test, 'tests::logs');
+  for (const index of [1, 3, 7, 9]) assert.equal(report.commits[index].test, 'tests::adds');
 });
 
 test('where a Rust test panicked is read from what cargo prints', () => {
