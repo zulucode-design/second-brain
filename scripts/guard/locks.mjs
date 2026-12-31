@@ -4,8 +4,8 @@
 // It follows no branch and no value: where it cannot tell, a guard counts as held and a future as a hit.
 //
 // It does not see a lock that a trait object, a macro, a `Drop` or a function handed on by name takes, one inside
-// another type or taken out of the state by a pattern, one taken by a thread that this one waits for or by a method LOCK_CALLS does not name, or
-// a named guard moved out of its block.
+// another type or taken out of the state by a pattern, one taken by a thread that this one waits for or by a method LOCK_CALLS does not name, a
+// named guard moved out of its block, or a poisoned lock's error behind a type alias of its own.
 
 import { callFinder, canonical, closing, lineAt, maskRust, rustFiles, rustFunctions, splitArguments } from './source.mjs';
 
@@ -16,8 +16,8 @@ const YIELDS_GUARD = /^\.(unwrap|expect|unwrap_or|unwrap_or_else|unwrap_unchecke
 const CONSUMES_RESULT = /^\.(and_then|map|map_or|map_or_else|is_ok_and|is_some_and)\(/;
 // Of a result, these give back nothing that could hold a guard.
 const DROPS_RESULT = /^\.is_\w+\(/;
-// After these the error of a poisoned lock, which holds the guard too, is gone.
-const DROPS_ERROR = /^(?:\?|\.(?:ok|map_err|unwrap|unwrap_or|unwrap_or_else|unwrap_or_default|expect|map_or|map_or_else|is_\w+)\b)/;
+// After these the error of a poisoned lock, which holds the guard too, is gone. `map_err` may keep it in what it makes.
+const DROPS_ERROR = /^(?:\?|\.(?:ok|unwrap|unwrap_or|unwrap_or_else|unwrap_or_default|expect|map_or|map_or_else|is_\w+)\b)/;
 // The marks a walk stops at.
 const MARKS = /=>|[()[\]{};,]|\bdrop\((\w+)\)(?=;)/g;
 const GUARD_TYPE = /\b\w*Guard\b|\b\w*Lease\b|\bDeref(?:Mut)?\b/;
@@ -151,7 +151,7 @@ export function lockPairs(files, locks) {
       const taken = [...new Set([...given, ...call.targets.flatMap((target) => [...facts.get(target).taken])])];
       const guard = call.targets.length ? call.targets.some(returnsGuard) : given.length > 0;
       const held = guard ? [...new Set([...given, ...call.targets.flatMap((target) => [...facts.get(target).returned])])] : [];
-      if (taken.length || held.length) events.push({ start: call.start, end: call.end, locks: held, takes: taken, waits: true, guard: held.length > 0, via: call.name, result: !call.targets.length || call.targets.some(({ returns }) => /\b(?:\w*Result|Option)\b/.test(returns)) });
+      if (taken.length || held.length) events.push({ start: call.start, end: call.end, locks: held, takes: taken, waits: true, guard: held.length > 0, via: call.name, result: !call.targets.length || call.targets.some(({ returns }) => /\b(?:\w*Result|Option)\b/.test(returns)), poison: call.targets.some(({ returns }) => /LockResult\b|PoisonError\b/.test(returns)) });
     }
     // A closure or an async block kept under a name may run wherever the name stands.
     for (const match of code.slice(fn.body, fn.end).matchAll(/\blet (\w+)[^=;]*=(?=(?:async|move)\b|\|)/g)) {
@@ -206,12 +206,21 @@ export function lockPairs(files, locks) {
 /** Whether code reads through a name only, so that nothing it makes can hold what the name stands for. */
 const onlyReads = (name, code) => !new RegExp(`(?<![*&.\\w])\\b${name}\\b(?![.[])`).test(code);
 
+/** Whether the step at this offset leaves nothing of a lock's error: it takes the result apart, or makes text of the error. */
+function dropsError(code, at) {
+  const rest = code.slice(at, at + 200);
+  if (DROPS_ERROR.test(rest)) return true;
+  if (!rest.startsWith('.map_err(')) return false;
+  const [, name, inner] = code.slice(at, closing(code, at + 8)).match(/^\.map_err\((?:move ?)?\|(\w+)[^|]*\|([^]*)$/) ?? [];
+  return name !== undefined && onlyReads(name, inner);
+}
+
 /** How long the guard an event yields lives: 'bound' to a name, a 'temporary', or 'until' an offset. */
 function lifetime(code, statement, event) {
   let at = event.end;
   // What a helper returns may be the guard itself.
   let result = event.result ?? true;
-  let poison = !event.via;
+  let poison = event.poison ?? true;
   for (;;) {
     const rest = code.slice(at, at + 200);
     if (rest[0] === '?') { at += 1; result = false; continue; }
@@ -219,8 +228,9 @@ function lifetime(code, statement, event) {
     const step = rest.match(KEEPS_RESULT) ?? rest.match(YIELDS_GUARD);
     if (!step) break;
     if (YIELDS_GUARD.test(rest)) result = false;
-    if (DROPS_ERROR.test(rest)) poison = false;
+    const from = at;
     at = closing(code, at + step[0].length - 1);
+    if (dropsError(code, from)) poison = false;
   }
   const rest = code.slice(at, at + 200);
   const before = code.slice(statement, event.start);
@@ -229,7 +239,7 @@ function lifetime(code, statement, event) {
   const consumed = result && rest.match(CONSUMES_RESULT);
   if (consumed) {
     const until = closing(code, at + consumed[0].length - 1);
-    if (poison && /^\.(?:map|and_then)\(/.test(rest) && name && name !== '_' && !DROPS_ERROR.test(code.slice(until, until + 20))) return { bound: name };
+    if (poison && /^\.(?:map|and_then)\(/.test(rest) && name && name !== '_' && !dropsError(code, until)) return { bound: name };
     const [, given, inner] = code.slice(at, until).match(/\|(\w+)[^|]*\|([^]*)$/) ?? [];
     return (given && onlyReads(given, inner)) || /^\.is_/.test(rest) ? { until } : { bound: '(moved)', depth: 1 };
   }
@@ -249,7 +259,8 @@ function lifetime(code, statement, event) {
   // `let guard = match lock() { Ok(guard) => guard, ... };` hands the guard on.
   const arms = rest[0] === '{' ? code.slice(at, closing(code, at)) : '';
   const [, given, inner] = arms.match(/\b(?:Ok|Some)\((\w+)\)=>([^]*)/) ?? [];
-  return given && !onlyReads(given, inner) ? { boundLater: name } : {};
+  const [, failed, answer] = (poison && arms.match(/\bErr\((\w+)\)=>([^]*)/)) || [];
+  return (given && !onlyReads(given, inner)) || (failed && !onlyReads(failed, answer)) ? { boundLater: name } : {};
 }
 
 /** Code without what stands inside its brackets. */

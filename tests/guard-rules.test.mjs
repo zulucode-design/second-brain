@@ -171,12 +171,19 @@ test('a guard counts as held where the scan cannot tell, however it is written',
   ]) each({ [A]: source(body) }, (files, how) => assert.ok(count('lock-order', { ...STATE, ...files }, STATE) > 0, how));
   for (const body of [
     `${slot} drop(slot); ${config}`, `${slot} if done { drop(slot); ${config} return; }`, `{ ${slot} } ${config}`, `let n = state.semantic_index.lock().unwrap().len(); ${config}`,
-    `let kept = *state.semantic_index.lock().unwrap(); ${config}`, `let n = match state.semantic_index.lock() { Ok(one) => one.len(), Err(_) => 0 }; ${config}`, `let n = count(&state.semantic_index.lock().unwrap()); ${config}`, `let n = state.semantic_index.lock().map(|slot| slot.len()).unwrap_or(0); ${config}`, `let n = state.semantic_index.lock().map_err(text).map(|slot| slot.len()); ${config}`, `let free = state.semantic_index.try_lock().is_ok(); ${config}`,
+    `let kept = *state.semantic_index.lock().unwrap(); ${config}`, `let n = match state.semantic_index.lock() { Ok(one) => one.len(), Err(_) => 0 }; ${config}`, `let n = count(&state.semantic_index.lock().unwrap()); ${config}`, `let n = state.semantic_index.lock().map(|slot| slot.len()).unwrap_or(0); ${config}`, `let n = state.semantic_index.lock().map_err(|error| error.to_string()).map(|slot| slot.len()); ${config}`, `let n = match state.semantic_index.lock() { Ok(one) => Ok(one.len()), Err(error) => Err(error.to_string()) }; ${config}`, `let free = state.semantic_index.try_lock().is_ok(); ${config}`,
     `let later = || { ${config} }; later(); ${slot}`, `${slot} spawn(move || { ${config} });`, `${slot} Self::spawn(name, async move { ${config} });`,
     `${slot} tauri::async_runtime::spawn(read(state));`, 'read(state).await;', 'runtime.block_on(read(state));', `if let Ok(slot) = state.semantic_index.lock() { slot.len(); } ${config}`,
     `if done { state.semantic_index.lock().unwrap().touch() } else { ${config} }`, `let n = { state.semantic_index.lock().unwrap().len() }; ${config}`, `list.map(|x| { state.semantic_index.lock().unwrap().len() }).max(state.config.lock().unwrap().n);`,
   ]) each({ [A]: source(body) }, (files, how) => assert.equal(count('lock-order', { ...STATE, ...files }, STATE), 0, how));
   assert.ok(hits(`${slot} runtime.block_on(read(state));`) > 0);
+  // The error of a poisoned lock holds the guard too, also one that a helper returns or that another error wraps.
+  const taker = `fn take_index(state: &AppState) -> LockResult<MutexGuard<'_, S>> {\n    state.semantic_index.lock()\n}\n`;
+  for (const lock of ['take_index(state)', 'state.semantic_index.lock()']) {
+    for (const rest of ['.map(|g| g.len())', '.and_then(|g| check(g.len()))', '.map_err(Failure::Poisoned).map(|g| g.len())', '.map_err(|error| Failure::Poisoned(error)).map(|g| g.len())']) assert.ok(hits(`let kept = ${lock}${rest}; ${config}`, taker) > 0, lock + rest);
+    assert.ok(hits(`let kept = match ${lock} { Ok(g) => Ok(g.len()), Err(e) => Err(e) }; ${config}`, taker) > 0, lock);
+    assert.equal(hits(`let n = ${lock}.map(|g| g.len()).map_err(|error| error.to_string())?; ${config}`, taker), 0, lock);
+  }
   // A closure runs where the function calls it, under what that function holds there.
   const helper = (order) => `fn with_index(state: &AppState, each: impl Fn(&S)) {\n${order}\n}\n`;
   assert.ok(hits(`with_index(state, |slot| { ${config} });`, helper(`${slot} each(&slot);`)) > 0);
