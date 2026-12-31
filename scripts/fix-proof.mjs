@@ -9,13 +9,15 @@
 // Exit code: 0 when each fix is proven or excused, 1 when one is not, 2 when the check could not run, for
 // all or for one of them.
 //
-// Each fix is checked out in a temporary folder, twice. The tests its commit changed must pass there, and one of
-// those must fail on an assertion once every file that is not a test is as it was before the fix. In Rust a panic
-// of the old code counts too. When the tests need something the fix added, they run once more with the new files
+// Each fix is checked out in a temporary folder, twice or more. Of the tests its commit changed, one must pass there
+// and fail on an assertion once every file that is not a test is as it was before the fix. The others may do as they
+// like. In Rust any panic counts, that of an `unwrap` in the test too. When a fix adds a file, that test must also
+// fail with the file there. When the tests need something the fix added, they run once more with the new files
 // and items in place but unused, so that a fix is still proven by the code that was there before. Rust builds go
 // to CARGO_TARGET_DIR or src-tauri/target, as those of `pnpm test:rust`.
 //
-// A fix without such a test says why in a trailer, `Fix-Proof: none, <reason>`. Published commits cannot change, so
+// A fix without such a test says why in a trailer, `Fix-Proof: none, <reason>`, on one line or with the further lines
+// indented. Published commits cannot change, so
 // a later commit may carry `Fix-Proof-For: <sha> none, <reason>`, or `Fix-Proof-For: <sha>` when its own tests prove
 // the older fix. Proofs are kept in <git common dir>/sb-fix-proof, because the result of a commit never changes.
 //
@@ -71,7 +73,8 @@ function readTrailers(commits, fixes) {
   for (const { sha, own: values, others, body } of commits) {
     const note = (text) => notes.push(`${short(sha)}: ${text}`);
     const lines = body.match(/^Fix-Proof(?:-For)?:/gim)?.length ?? 0;
-    if (lines > values.length + others.length) note('git reads trailers from the last paragraph only, next to Co-Authored-By. A Fix-Proof line elsewhere counts for nothing.');
+    if (lines > values.length + others.length) note('git reads trailers from the last paragraph only, next to Co-Authored-By. A Fix-Proof line elsewhere counts for nothing, and so may one whose reason goes on in a second line that is not indented.');
+    else if (/^Fix-Proof(?:-For)?:.*\n(?!\s|[\w-]+:|\(cherry picked |$)/im.test(body)) note('the reason was cut at its first line. Keep it on one line, or indent the lines after it.');
     for (const value of values) {
       const reason = value.match(/^none\s*,\s*(\S.*)$/i)?.[1];
       if (!reason) note(`"Fix-Proof: ${value}" is not "none, <reason>", so it counts for nothing.`);

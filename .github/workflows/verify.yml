@@ -91,13 +91,21 @@ jobs:
       - name: Fetch the crates of the branch's commits
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          for sha in $(git merge-base origin/main HEAD) $(git log --format=%H origin/main..HEAD -- src-tauri/Cargo.lock) "$GITHUB_SHA"; do
-            git checkout -q "$sha"
-            cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+          seen=' '
+          # A proof also builds with the lock file of the commit before the fix.
+          for sha in $(git rev-list origin/main..HEAD); do
+            for ref in "$sha" "$sha^"; do
+              lock="$(git rev-parse --verify --quiet "$ref:src-tauri/Cargo.lock")" || continue
+              case "$seen" in *" $lock "*) continue ;; esac
+              seen="$seen$lock "
+              { git checkout -q "$ref" && cargo fetch --locked --manifest-path src-tauri/Cargo.toml; } \
+                || echo "::warning title=Crates not fetched::A fix with the Cargo.lock of $ref may stay unchecked."
+            done
           done
+          git checkout -q "$GITHUB_SHA"
 
       - name: Restore earlier proofs
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: .git/sb-fix-proof
           key: fix-proof-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -116,7 +124,7 @@ jobs:
       # Also after a failure or the time limit, so that the next run goes on from there.
       - name: Keep the proofs
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: .git/sb-fix-proof
           key: fix-proof-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}

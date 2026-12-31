@@ -197,6 +197,17 @@ test('a trailer without a reason, outside the last paragraph or for a wrong comm
   assert.match(report.commits[1].reason, new RegExp(`^tests of ${weak.slice(0, 9)}: .*; it changes no test$`));
 });
 
+test('a reason on more than one line is whole when it is indented, and reported when it is not', (t) => {
+  const { commit, prove } = makeRepo(t);
+  commit('fix: one\n\nFix-Proof: none, a race that\n  nobody can time\nCo-Authored-By: A <a@example.com>', { 'src/add.mjs': RIGHT });
+  assert.deepEqual([prove().report.exceptions[0].reason, prove().report.notes], ['a race that nobody can time', []]);
+  commit('fix: two\n\nFix-Proof: none, a race that\nnobody can time\nCo-Authored-By: A <a@example.com>', { 'src/add.mjs': WRONG });
+  commit('fix: three\n\nFix-Proof: none, a race that\nnobody can time', { 'src/add.mjs': RIGHT });
+  const { exceptions, notes } = prove().report;
+  assert.equal(notes.length, 2, JSON.stringify({ exceptions, notes }));
+  for (const text of notes) assert.match(text, /indent/);
+});
+
 test('the tests of a later commit prove an older fix, though the file has changed since', (t) => {
   const { commit, prove } = makeRepo(t);
   const pad = '// one\n// two\n// three\n// four\n';
