@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 /// In-vault staging area for note bytes awaiting an atomic rename into place.
@@ -1848,11 +1848,25 @@ fn is_there(path: &Path) -> Result<bool, String> {
 }
 
 pub(crate) fn same_bytes(one: &Path, other: &Path) -> Result<bool, String> {
-    let read = |path: &Path| {
-        fs::read(path).map_err(|error| format!("could not read {}: {error}", path.display()))
+    let have_same_bytes = || {
+        let mut files = [File::open(one)?, File::open(other)?].map(io::BufReader::new);
+        loop {
+            let [one, other] = &mut files;
+            let (left, right) = (one.fill_buf()?, other.fill_buf()?);
+            let length = left.len().min(right.len());
+            if length == 0 || left[..length] != right[..length] {
+                return Ok(left.is_empty() && right.is_empty());
+            }
+            one.consume(length);
+            other.consume(length);
+        }
     };
-    Ok(read(one)? == read(other)?)
+    have_same_bytes().map_err(|error: io::Error| {
+        let (one, other) = (one.display(), other.display());
+        format!("could not compare {one} and {other}: {error}")
+    })
 }
+/// Not all at once in memory: an attachment can be a film.
 
 fn validate_directory_rewrite(source: &Path, rewrite: &DirectoryRewrite) -> Result<(), String> {
     validate_relative_path(&rewrite.relative_path)?;
@@ -4178,6 +4192,28 @@ pub(crate) mod tests {
         assert!(result.is_err());
         assert_eq!(fs::read_to_string(&source).unwrap(), "precious");
         assert!(!root.join("Resources/Plan.md").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn files_are_the_same_only_with_every_byte() {
+        let root = vault("same-bytes");
+        let (one, other) = (root.join("one"), root.join("other"));
+        let whole = vec![7; 20_000];
+        let mut last_differs = whole.clone();
+        last_differs[19_999] = 8;
+        for (left, right, same) in [
+            (&whole[..], &whole[..], true),
+            (&whole, &last_differs, false),
+            (&whole, &whole[..19_999], false),
+            (&[], &whole, false),
+            (&[], &[], true),
+        ] {
+            fs::write(&one, left).unwrap();
+            fs::write(&other, right).unwrap();
+            assert_eq!(same_bytes(&one, &other), Ok(same));
+        }
+        assert!(same_bytes(&one, &root.join("none")).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -700,20 +700,8 @@ fn move_attachments(
         // A rename across filesystems fails, so fall back to copy-then-remove; only report
         // the failure when neither route moved the file. Neither replaces a file that is there.
         let result = crate::durable::rename_new(src_path, &dest_path).or_else(|rename_error| {
-            match crate::durable::copy_new(src_path, &dest_path) {
-                Ok(()) => std::fs::remove_file(src_path).inspect_err(|_| {
-                    let _ = std::fs::remove_file(&dest_path);
-                }),
-                // The copy of an import that was cut short before it removed the attachment.
-                Err(error)
-                    if error.kind() == ErrorKind::AlreadyExists
-                        && src_path.canonicalize().ok() != dest_path.canonicalize().ok()
-                        && same_bytes(src_path, &dest_path) == Ok(true) =>
-                {
-                    std::fs::remove_file(src_path)
-                }
-                Err(error) => Err(std::io::Error::other(format!("{rename_error}; {error}"))),
-            }
+            move_by_copy(src_path, &dest_path)
+                .map_err(|error| std::io::Error::other(format!("{rename_error}; {error}")))
         });
         match result {
             Ok(()) => {
@@ -723,6 +711,32 @@ fn move_attachments(
         }
     }
     moved
+}
+
+/// Another program may change either file meanwhile, so one goes only while the other is the same.
+fn move_by_copy(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let ensure_same = || match same_bytes(source, destination) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(std::io::Error::other("another program changed one of them")),
+        Err(error) => Err(std::io::Error::other(error)),
+    };
+    if let Err(error) = crate::durable::copy_new(source, destination) {
+        // The copy of an import that was cut short before it removed the attachment.
+        let is_ours = error.kind() == ErrorKind::AlreadyExists
+            && source.canonicalize().ok() != destination.canonicalize().ok()
+            && ensure_same().is_ok();
+        return if is_ours {
+            std::fs::remove_file(source)
+        } else {
+            Err(error)
+        };
+    }
+    ensure_same()
+        .and_then(|()| std::fs::remove_file(source))
+        .map_err(|error| {
+            let taken_back = ensure_same().and_then(|()| std::fs::remove_file(destination));
+            crate::durable::undone(destination, error, taken_back)
+        })
 }
 
 /// The path that a link with `.` or `..` in it leads to.
@@ -1361,6 +1375,63 @@ mod tests {
         let there = vault.join(".helixnotes/attachments/Mounted/picture.png");
         assert_eq!(std::fs::read_to_string(there).unwrap(), "the imported one");
         std::fs::remove_dir_all(vault).unwrap();
+    }
+
+    /// From a folder on another filesystem, so that it is copied.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn an_attachment_that_changes_during_the_import_is_not_lost() {
+        use crate::fault_sweep::libc_hooks::{apart, watch, Act, Fault};
+        const THERE: &str = ".helixnotes/attachments/Mounted";
+        const THEIRS: &str = "what another program wrote";
+        fn copy_of(step: &str) -> Option<PathBuf> {
+            let folder = step
+                .strip_prefix("remove ")?
+                .strip_suffix("/Mounted/a.png")?;
+            (!folder.contains(".helixnotes")).then(|| Path::new(folder).join(THERE).join("a.png"))
+        }
+        let nobody = |step: &str| copy_of(step).is_some();
+        let source_edited = |step: &str| {
+            let folder = step.strip_prefix("flush folder ");
+            if let Some(vault) = folder.and_then(|folder| folder.strip_suffix(THERE)) {
+                std::fs::write(Path::new(vault).join("Mounted/a.png"), THEIRS).unwrap();
+            }
+            false
+        };
+        let copy_edited = |step: &str| {
+            let copy = copy_of(step);
+            copy.inspect(|copy| std::fs::write(copy, THEIRS).unwrap())
+                .is_some()
+        };
+        let cases: [(Act, _, _); 3] = [
+            (nobody, "a picture", None),
+            (source_edited, THEIRS, Some("a picture")),
+            (copy_edited, "a picture", Some(THEIRS)),
+        ];
+        for (act, at_source, at_copy) in cases {
+            let vault = std::env::temp_dir().join(format!("import-edited-{}", Uuid::new_v4()));
+            let (source, copy) = (vault.join("Mounted/a.png"), vault.join(THERE).join("a.png"));
+            std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+            std::fs::write(&source, "a picture").unwrap();
+
+            let mut failed = Vec::new();
+            let files = list_files(&vault, &mut failed).unwrap();
+            let roots = std::slice::from_ref(&vault);
+            let moved = watch(roots, Fault::MeanwhileFailing(act), false, || {
+                apart("Mounted", || move_attachments(&vault, &files, &mut failed))
+            })
+            .result;
+
+            assert!(moved.is_empty());
+            let read = |path: &Path| std::fs::read_to_string(path).ok();
+            assert_eq!(read(&source).as_deref(), Some(at_source));
+            assert_eq!(read(&copy).as_deref(), at_copy);
+            assert_eq!(failed.len(), 1);
+            assert!(failed[0].contains(source.to_str().unwrap()), "{failed:?}");
+            let named = format!("{} stays: another program", copy.display());
+            assert_eq!(failed[0].contains(&named), at_copy.is_some(), "{failed:?}");
+            std::fs::remove_dir_all(vault).unwrap();
+        }
     }
 
     /// Import with every step failing or being the last, and then once more.
