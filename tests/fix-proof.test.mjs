@@ -683,13 +683,16 @@ test('a fix of code that ships is never taken for a change of tests only', (t) =
     git('update-index', '--add', '--cacheinfo', `${mode},${blob(text)},${path}`);
     git('commit', '-q', '-m', message);
   };
-  commit('feat: link', { ...crateWith(declared, `mod live;\n${main}`), 'src-tauri/src/value.rs': value(1) });
+  // The link has the text that a plain file at its path had in an earlier fix.
+  commit('feat: plain', { ...crateWith(declared, main), 'src-tauri/src/value.rs': value(1), 'src-tauri/src/live.rs': 'value.rs' });
+  commit('fix: plain', { 'src-tauri/src/value.rs': value(3) });
+  commit('feat: link', { 'src-tauri/src/main.rs': `mod live;\n${main}` });
   staged('feat: the link', '120000', 'value.rs', 'src-tauri/src/live.rs');
   staged('fix: link', '100644', value(2), 'src-tauri/src/value.rs');
   const { report, verdicts } = prove();
-  assert.deepEqual(verdicts, ['none', 'none', 'none', 'covered', 'covered', 'covered', 'nothing', ...paths.map(() => 'covered'), 'covered', 'covered'], JSON.stringify(report.commits, null, 1));
+  assert.deepEqual(verdicts, ['none', 'none', 'none', 'covered', 'covered', 'covered', 'nothing', ...paths.map(() => 'covered'), 'covered', 'nothing', 'covered'], JSON.stringify(report.commits, null, 1));
   assert.match(report.commits[3].reason, /its line 1 has both test code and shipped code/);
-  for (const { reason, subject } of report.commits.slice(7)) assert.match(reason, /takes in code by a path, a link or a macro/, subject);
+  for (const { reason, subject, kind } of report.commits.slice(7)) if (kind) assert.match(reason, /takes in code by a path, a link or a macro/, subject);
 });
 
 test('what this machine cannot build is reported apart from what is unproven', (t) => {

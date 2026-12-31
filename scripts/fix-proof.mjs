@@ -140,19 +140,21 @@ const marked = (path, bytes, ref) => Buffer.from(markTestModules(path, lf(bytes)
 
 const MANIFEST = 'src-tauri/Cargo.toml';
 
+/** The entries of git's trees, each with its mode, content and path, that take in nothing. */
 const plainFiles = new Set();
 
 /** Which Rust files are tests is read from the `mod` lines. Code that is taken in another way could ship a file that looks like a test. */
 function refusePaths(ref) {
   const read = fileAt(ref);
-  const files = git(['ls-tree', '-r', '-z', '--full-tree', ref, '--', 'src-tauri']).toString().split('\0').filter(Boolean).map((entry) => entry.split(/[ \t]/, 3).concat(entry.slice(entry.indexOf('\t') + 1)));
-  const found = files.find(([mode, , id, path]) => {
-    if (plainFiles.has(`${id} ${path}`)) return false;
-    const taken = mode === '120000' || (path === MANIFEST && /\bpath["']?\s*=\s*["'][^"']*\.rs["']/.test(read(path))) || (path.endsWith('.rs') && takesByPath(path, read(path)));
-    if (!taken) plainFiles.add(`${id} ${path}`);
+  const files = git(['ls-tree', '-r', '-z', '--full-tree', ref, '--', 'src-tauri']).toString().split('\0').filter(Boolean);
+  const found = files.find((entry) => {
+    if (plainFiles.has(entry)) return false;
+    const path = entry.slice(entry.indexOf('\t') + 1);
+    const taken = entry.startsWith('120000 ') || (path === MANIFEST && /\bpath["']?\s*=\s*["'][^"']*\.rs["']/.test(read(path))) || (path.endsWith('.rs') && takesByPath(path, read(path)));
+    if (!taken) plainFiles.add(entry);
     return taken;
   });
-  if (found) throw Object.assign(new Error(`the fix cannot be told from its tests, because ${found[3]} takes in code by a path, a link or a macro`), { kind: 'covered' });
+  if (found) throw Object.assign(new Error(`the fix cannot be told from its tests, because ${found.slice(found.indexOf('\t') + 1)} takes in code by a path, a link or a macro`), { kind: 'covered' });
 }
 
 const INSTALLED = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'overrides', 'resolutions', 'pnpm', 'packageManager'];
