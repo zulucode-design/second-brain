@@ -38,7 +38,8 @@ const TOOL = createHash('sha256');
 for (const name of ['fix-proof.mjs', 'fix-proof/checkout.mjs', 'fix-proof/reporter.mjs', 'fix-proof/rust.mjs', 'fix-proof/script.mjs', 'guard/source.mjs', 'guard/tree.mjs', 'no-gtk.mjs', 'test-rust.mjs']) TOOL.update(readFileSync(own(name))).update('\0');
 const VERSION = TOOL.digest('hex').slice(0, 16);
 
-const isDocument = (path) => path.startsWith('docs/') || path.endsWith('.md');
+// The guard reads the list of known mistakes, so that one is not a document.
+const isDocument = (path) => (path.startsWith('docs/') || path.endsWith('.md')) && path !== 'docs/agents/defects/forms.json';
 const isRust = (path) => path.startsWith('src-tauri/src/') && path.endsWith('.rs');
 const isTest = (path) => /^(?:tests|src-tauri\/(?:tests|test-fixtures))\//.test(path);
 const isNodeTest = (path) => /^tests\/[^/]+\.test\.mjs$/.test(path);

@@ -152,6 +152,15 @@ test('a changed sample counts for the tests that read it', (t) => {
   assert.deepEqual(prove().verdicts, ['proven']);
 });
 
+test('the list of known mistakes is no document', (t) => {
+  const { commit, prove } = makeRepo(t);
+  const list = 'docs/agents/defects/forms.json';
+  commit('docs: list', { [list]: '[]' });
+  commit('fix: list', { [list]: '["one"]', 'tests/list.test.mjs': `import assert from 'node:assert/strict';\nimport { readFileSync } from 'node:fs';\nimport test from 'node:test';\ntest('one form', () => assert.equal(JSON.parse(readFileSync('${list}', 'utf8')).length, 1));\n` });
+  commit('fix: weak', { [list]: '["two"]' });
+  assert.deepEqual(prove().verdicts, ['proven', 'none']);
+});
+
 test('a trailer with a reason excuses a fix, on the commit or on a later one, and is listed', (t) => {
   const { commit, prove } = makeRepo(t);
   const own = commit('fix: one\n\nWhy.\n\nFix-Proof: none, needs a Windows desktop\nCo-Authored-By: A <a@example.com>', { 'src/add.mjs': RIGHT });
