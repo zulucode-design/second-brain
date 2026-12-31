@@ -127,19 +127,27 @@ function inTests(path, code, number) {
   return testRanges(path, code).some(([start, end]) => lineAt(code, start) <= number && number <= lineAt(code, end - 1));
 }
 
-/** The tests of a file: their full names, as cargo prints them, and their text. */
-export function testFunctions(path, text) {
+/** The tests of a file: their full names, as cargo prints them, and where each starts and ends. */
+function testSpans(path, text) {
   const code = maskRust(path, text);
   const file = path.replace(/^src-tauri\/src\//, '').replace(/\.rs$/, '').split('/');
   if (['mod', 'lib', 'main'].includes(file.at(-1))) file.pop();
   const modules = [...code.matchAll(/\bmod\s+(\w+)\s*\{/g)].map((match) => ({ name: match[1], start: match.index, end: closing(code, match.index + match[0].length - 1) }));
-  return new Map([...code.matchAll(/#\[(?:tokio::)?test\b/g)].flatMap((match) => {
+  return [...code.matchAll(/#\[(?:tokio::)?test\b/g)].flatMap((match) => {
     const head = code.slice(match.index).match(/\bfn\s+(\w+)/);
     if (!head) return [];
     const end = closing(code, code.indexOf('{', match.index + head.index));
     const inside = modules.filter(({ start, end: last }) => start < match.index && match.index < last).map(({ name }) => name);
-    return [[[...file, ...inside, head[1]].join('::'), text.slice(match.index, end)]];
-  }));
+    return [{ name: [...file, ...inside, head[1]].join('::'), start: match.index, end }];
+  });
+}
+
+/** The tests of a file: their full names and their text. */
+export const testFunctions = (path, text) => new Map(testSpans(path, text).map(({ name, start, end }) => [name, text.slice(start, end)]));
+
+/** A text without its tests, and without the space before each, so that another test changes nothing in it. */
+function withoutTests(path, text) {
+  return testSpans(path, text).reverse().reduce((rest, { start, end }) => rest.slice(0, start).trimEnd() + rest.slice(end), text);
 }
 
 /** The names of the tests that differ between two texts of a file. */
@@ -158,14 +166,9 @@ export const CRATE = '*';
  * a macro, a trait of a type, a hook, and all of a file that has modules below it.
  */
 export function sharingTests(path, now, old, whole) {
-  const without = (text, test) => {
-    const start = text.indexOf(test);
-    return start < 0 ? text : text.slice(0, start).trimEnd() + text.slice(start + test.length);
-  };
   const parts = (text) => {
     const { body, tests } = split(path, text);
-    const functions = [...testFunctions(path, text).values()];
-    const beside = functions.reduce((rest, test) => without(rest, test), whole ? text : tests.join('\n'));
+    const beside = withoutTests(path, whole ? text : tests.join('\n'));
     return { beside, hooks: whole ? '' : body.filter(({ holder: inTest }) => inTest !== undefined).map(({ line }) => line).join('\n') };
   };
   const [after, before] = [parts(now), parts(old)];

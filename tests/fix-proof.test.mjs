@@ -588,6 +588,11 @@ test('the Rust tests that may use changed test code are those of its file, or al
   assert.deepEqual(sharing(file('', 'macro_rules! expected { () => { 2 } }')), [CRATE]);
   const spaced = (text) => file('', `const EXPECTED: &str = "${text}";`);
   assert.deepEqual(sharingTests('src-tauri/src/vault.rs', spaced('a b'), spaced('ab')), ['vault::tests::one']);
+  // A sample that reads like a test of the file.
+  const sample = (space) => `const EXPECTED: &str = r"${space}#[test]\nfn smoke() {}";\n#[test]\nfn smoke() {}\n`;
+  assert.deepEqual(sharingTests('src-tauri/src/vault.rs', sample(' '), sample(''), true), ['vault::smoke']);
+  const mixed = (space) => `fn a() {}\n#[cfg(test)]\nmod tests {\n${sample(space)}}\n`;
+  assert.deepEqual(sharingTests('src-tauri/src/vault.rs', mixed(' '), mixed(''), false), ['vault::tests::smoke']);
   const more = file('').replace('}\n}\n', '}\n\n    #[test]\n    fn two() {}\n}\n');
   assert.deepEqual(sharing(more), []);
   assert.deepEqual(sharing('fn help() {}\n#[test]\nfn two() {}\n', true), ['vault::two']);
