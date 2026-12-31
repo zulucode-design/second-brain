@@ -24,6 +24,9 @@
 // It cannot see a fix whose commit has another type, nor a test that fails for a reason other than the defect,
 // such as a race, a port in use, or something the fix added when the test itself catches that error.
 //
+// Every run of the tests starts from the same state: the files as they were checked out, and an empty home. What they
+// leave in node_modules, which is that of this checkout, and in the folder of the Rust builds stays.
+//
 // The tests run with a home, settings and temporary folder inside the checkout, and without the session bus. On
 // Windows that does not hold back code that asks the system: the Credential Manager and the known folders, which the
 // app takes its data folders from, are still the user's.
@@ -159,8 +162,9 @@ function shippedChanges(folder, changes, keep) {
   }).filter(({ differs }) => differs);
 }
 
-/** Takes the fix out of the checkout of `prover`. Returns what stands in the way, if anything does. */
+/** Takes the fix out of the checkout of `prover`. */
 function takeOut(checkout, shipped, prover) {
+  const covered = (what) => Object.assign(new Error(`the fix cannot be taken out, because a later commit ${what}`), { kind: 'covered' });
   for (const { path, old, now, oldMode, body } of shipped) {
     const target = join(checkout.tree, path);
     if (old === null) {
@@ -169,7 +173,7 @@ function takeOut(checkout, shipped, prover) {
     }
     let bytes = old;
     if (now !== null) {
-      if (!git(['ls-tree', '--full-tree', prover, '--', path]).length) return `a later commit removed ${path}`;
+      if (!git(['ls-tree', '--full-tree', prover, '--', path]).length) throw covered(`removed ${path}`);
       const present = git(['cat-file', 'blob', `${prover}:${path}`]);
       if (body === undefined) bytes = merge(checkout.folder, present, now, old);
       else {
@@ -177,7 +181,7 @@ function takeOut(checkout, shipped, prover) {
         const merged = merge(checkout.folder, Buffer.from(`${bodyOf(path, text)}\n`), Buffer.from(`${bodyOf(path, lf(now))}\n`), Buffer.from(`${body}\n`));
         bytes = merged && Buffer.from(withTests(path, merged.toString('utf8'), text));
       }
-      if (!bytes) return `a later commit changed the same lines of ${path}`;
+      if (!bytes) throw covered(`changed the same lines of ${path}`);
     }
     rmSync(target, { force: true });
     mkdirSync(dirname(target), { recursive: true });
@@ -187,7 +191,6 @@ function takeOut(checkout, shipped, prover) {
       chmodSync(target, oldMode === '100755' ? 0o755 : 0o644);
     }
   }
-  return null;
 }
 
 /**
@@ -240,16 +243,20 @@ function dropImports(checkout, files, missing) {
 }
 
 // Both runners return { results } with one entry for each test, or { stopped, detail } when no test could run.
+// `start` makes the checkout anew and gives the environment, so that no run of tests sees what an earlier one left.
 // With `narrow` they take the tests that need what is missing out of the checkout, and run the others.
 // `last` is what stays of a fix in a last try, see `prove`.
 const runners = {
   node: {
     select: (changes) => changes.filter(({ path, now }) => isNodeTest(path) && now !== null).map(({ path }) => path),
-    async run(checkout, files, env, narrow) {
-      let result = await runFiles(checkout, files, env);
+    async run(checkout, files, start, narrow) {
+      let result = await runFiles(checkout, files, start());
       let hidden;
+      const missing = [];
       for (let round = 0; narrow && result.broken && round < 5; round += 1) {
-        if (!dropImports(checkout, files, missingImport(result.errors))) break;
+        missing.push(missingImport(result.errors));
+        const env = start();
+        if (!missing.map((name) => dropImports(checkout, files, name)).at(-1)) break;
         hidden ??= result.detail;
         result = await runFiles(checkout, files, env);
       }
@@ -261,7 +268,8 @@ const runners = {
   rust: {
     last: ['files'],
     select: (changes) => changes.filter(({ path, now }) => isRust(path) && now !== null).flatMap(({ path, now, old, test }) => changedTests(path, lf(now), old ? lf(old) : '', test)),
-    async run(checkout, names, env, narrow) {
+    async run(checkout, names, start, narrow) {
+      const env = start();
       const cargo = (args, limit) => run(process.execPath, [own('test-rust.mjs'), '--lib', '--offline', ...args], { cwd: checkout.tree, env, limit });
       let build = await cargo(['--no-run'], 25 * MINUTE);
       let hidden;
@@ -364,15 +372,18 @@ function judge(without, passed, keep) {
 }
 
 /** Whether the tests that `prover` changed fail without the fix `sha`. */
-async function prove(checkout, sha, prover, env) {
+async function prove(checkout, sha, prover) {
   const changes = readChanges(prover);
   const fix = readChanges(sha);
   const misses = [];
   for (const { select, run: runTests, last = [] } of kinds) {
     const tests = select(changes, prover);
     if (!tests.length) continue;
-    checkout.fill(prover);
-    const kept = await runTests(checkout, tests, env);
+    const start = () => {
+      checkout.fill(prover);
+      return testEnvironment(checkout.root, checkout.home);
+    };
+    const kept = await runTests(checkout, tests, start);
     if (kept.stopped === 'packages') throw new Error(`${kept.detail}. Run \`pnpm install\` first`);
     if (kept.stopped) {
       misses.push(no('broken', `with the fix in place, ${STOPPED[kept.stopped](kept.detail)}`));
@@ -392,10 +403,12 @@ async function prove(checkout, sha, prover, env) {
     const addsFiles = shippedChanges(checkout.folder, fix).some(({ old }) => old === null);
     let miss;
     for (const keep of [undefined, 'all', ...last]) {
-      if (keep) checkout.fill(prover);
-      const obstacle = takeOut(checkout, shippedChanges(checkout.folder, fix, keep), prover);
-      if (obstacle) return no('covered', `the fix cannot be taken out, because ${obstacle}`);
-      const result = judge(await runTests(checkout, tests, env, Boolean(keep)), passed, keep);
+      const without = () => {
+        const env = start();
+        takeOut(checkout, shippedChanges(checkout.folder, fix, keep), prover);
+        return env;
+      };
+      const result = judge(await runTests(checkout, tests, without, Boolean(keep)), passed, keep);
       if (result.proven && (keep || !addsFiles)) return result;
       if (result.proven) continue;
       // What still stands in the way with the new items in place says more than their absence.
@@ -480,10 +493,10 @@ async function main() {
       for (const { prover, path } of tries) {
         let result;
         try {
-          result = await prove(work(), sha, prover, testEnvironment(root, work().home));
+          result = await prove(work(), sha, prover);
         } catch (error) {
           if (wasInterrupted()) throw error;
-          result = { unchecked: true, reason: `could not check: ${error.message}` };
+          result = error.kind ? no(error.kind, error.message) : { unchecked: true, reason: `could not check: ${error.message}` };
         }
         // The folder is gone after the run, and its path says nothing.
         const plain = (text) => text.replaceAll(join(work().tree, sep), '');

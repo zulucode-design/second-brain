@@ -269,6 +269,25 @@ if (process.env.HANG) test('hangs', () => { writeFileSync('node_modules/started'
   assert.ok(existsSync(started));
 });
 
+test('no run of the tests sees what an earlier one left, in the checkout or in the home', (t) => {
+  const { commit, prove } = makeRepo(t);
+  // It finds nothing there the first time, and its own file the second time.
+  const first = `import { existsSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+for (const folder of ['.', homedir()]) test('first in ' + folder.length, () => {
+  const file = join(folder, 'settings');
+  assert.equal(existsSync(file), false);
+  writeFileSync(file, '');
+});
+`;
+  commit('fix: weak', { 'src/add.mjs': RIGHT, 'tests/add.test.mjs': testOf('add(3, 0)', 3) + first });
+  // One file that needs what the fix added makes the others run again.
+  commit('fix: export', { 'src/add.mjs': `${RIGHT}export const sum = add;\n`, 'tests/add.test.mjs': testOf('add(4, 0)', 4) + first, 'tests/sum.test.mjs': testOf('sum(1, 2)', 3).replace('{ add }', '{ sum }') });
+  const { report, verdicts } = prove();
+  assert.deepEqual(verdicts, ['passes', 'import'], JSON.stringify(report.commits, null, 1));
+});
+
 test('two runs that see the same dead run do not take its folder from each other', (t) => {
   const { root, temp, env } = makeRepo(t);
   // `rival` claims the folder at the moment the other run learns that the owner is gone.
