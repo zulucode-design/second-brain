@@ -758,7 +758,7 @@ where
     // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
     #[expect(
         clippy::disallowed_methods,
-        reason = "the claim above has freed the name. A note that another program puts there meanwhile is lost: #306"
+        reason = "the claim above has freed the name. A note that another program puts there meanwhile is lost: #287"
     )]
     if let Err(error) = fs::rename(&replacement, &source) {
         return put_back(format!("Could not install rewritten note: {error}"));
