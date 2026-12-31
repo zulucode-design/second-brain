@@ -37,17 +37,29 @@ function chainStart(code, offset) {
   return at;
 }
 
-// Behind this the errors of the walk are dealt with, and what a closure gets is no result any more.
-const COLLECTED = /\.collect::<(?:\w+::)*Result<[^;]*>\(\)(?:\?|\.(?:unwrap|expect|map_err)\()|\.collect(?:::<[^;()]*>)?\(\)\?/;
+// What can stand between a result and its `ok()`. Any other call shows that the entry is no result any more.
+const ON_RESULT = /^\.(ok|as_ref|as_mut|as_deref|inspect|inspect_err|map|map_err|and_then|or_else|or|cloned|copied)\(/;
+
+/** Whether the arms of a `match` turn its own `Err(_)` into nothing. An `Err` in a block or a call inside an arm is another one's. */
+function quietArm(arms) {
+  let depth = 0;
+  for (let at = 0; at < arms.length; at += 1) {
+    if (!depth && /^(?:Err\(_\w*\)|_)=>\{?(?:return )?None\b/.test(arms.slice(at, at + 60)) && !/\w/.test(arms[at - 1] ?? '')) return true;
+    if ('([{'.includes(arms[at])) depth += 1;
+    if (')]}'.includes(arms[at])) depth -= 1;
+  }
+  return false;
+}
 
 /** Whether the body of a closure turns an entry that could not be read into nothing, without a word. */
 function leavesOut(body, names) {
-  if (/\bErr\(_\w*\)=>(?:\{?return )?None\b/.test(body)) return true;
   for (const { 0: entry, index } of body.matchAll(new RegExp(`(?<![.\\w])(?:${names.join('|') || '_'})\\b`, 'g'))) {
     let at = index + entry.length;
     // `e.ok()`, also behind other calls on it.
-    for (let call; (call = body.slice(at).match(/^\.(\w+)\(/)); at = closing(body, at + call[0].length - 1)) if (call[1] === 'ok') return true;
-    if (/\blet Ok\(\w+\)=$/.test(body.slice(0, index))) {
+    for (let call; (call = body.slice(at).match(ON_RESULT)); at = closing(body, at + call[0].length - 1)) if (call[1] === 'ok') return true;
+    const before = body.slice(0, index).replace(/&(?:mut )?$/, '');
+    if (/\bmatch ?$/.test(before) && body[at] === '{' && quietArm(body.slice(at + 1, closing(body, at) - 1))) return true;
+    if (/\blet Ok\((?:mut )?\w+\)=$/.test(before)) {
       const failed = body[at] === '{' ? body.slice(closing(body, at)) : body.slice(at);
       if (!/^ ?else\b/.test(failed) || /^ ?else\{(?:return )?None\b/.test(failed)) return true;
     }
@@ -67,7 +79,7 @@ export default {
       const chain = file.code.slice(start, match.index);
       // `|e| e.ok()` alone is a hit behind any chain, so `statement` has it.
       const known = /^\w+$/.test(match[1]) && match[0].startsWith('.filter_map') && /^\{?\w+\.ok\(\)\}?\)$/.test(body);
-      return !known && walk.test(chain) && !COLLECTED.test(chain) && leavesOut(body, match[1].match(/\w+/g) ?? []) ? [hitAt(file, start, end)] : [];
+      return !known && walk.test(chain) && leavesOut(body, match[1].match(/\w+/g) ?? []) ? [hitAt(file, start, end)] : [];
     });
     const hits = [...statementHits([file], statement), ...matchHits([file], givesUp)];
     return [...hits, ...silent];
