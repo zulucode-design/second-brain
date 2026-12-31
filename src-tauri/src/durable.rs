@@ -108,79 +108,76 @@ fn stage(
     fill_in: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let temporary = path.with_file_name(temporary_name());
-    let new = fill_in(&temporary)
+    fill_in(&temporary)
         .and_then(|()| match name {
-            Name::Any => atomic_replace(&temporary, path).map(|()| None),
-            Name::Free => {
-                let new = AsItWas::of(&temporary)?;
-                publish_new(&temporary, path).map(|()| Some(new))
-            }
+            Name::Any => atomic_replace(&temporary, path),
+            Name::Free => publish_new(&temporary, path),
         })
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&temporary);
         })?;
-    match (new, sync_folder_of(path)) {
-        // The old file is gone, so nothing may be reported as failed.
-        (None, Err(error)) => {
-            log::warn!("A power cut may undo the last change of {path:?}: {error}");
-            Ok(())
-        }
-        (Some(new), Err(error)) => Err(undone(path, error, new.remove(path))),
-        (_, Ok(())) => Ok(()),
+    // The file is there and whole, and the old one is gone, so nothing may be reported as failed.
+    if let Err(error) = sync_folder_of(path) {
+        log::warn!("A power cut may undo the last change of {path:?}: {error}");
     }
+    Ok(())
 }
 
-/// A file that the app made, as it was then: to take it back after a failure, but only while no
-/// other program has changed it.
-// shortcut: a change that keeps the length, within one tick of the clock of the filesystem, is not
-// seen. The bytes would have to be kept to see it.
-#[derive(PartialEq)]
-pub struct AsItWas {
-    /// Open, so that no other file can get its number.
-    identity: same_file::Handle,
-    length: u64,
-    modified: std::time::SystemTime,
-}
-
-impl AsItWas {
-    pub fn of(path: &Path) -> std::io::Result<Self> {
-        let identity = same_file::Handle::from_path(path)?;
-        let metadata = identity.as_file().metadata()?;
-        Ok(Self {
-            identity,
-            length: metadata.len(),
-            modified: metadata.modified()?,
-        })
-    }
-
-    /// Remove the file. An error says why it stays.
-    pub fn remove(self, path: &Path) -> std::io::Result<()> {
-        let is_file = match std::fs::symlink_metadata(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            found => found?.is_file(),
-        };
-        if !is_file || Self::of(path)? != self {
-            return Err(std::io::Error::other("another program changed it"));
-        }
-        // Windows keeps the name of a file that is open.
-        drop(self);
-        std::fs::remove_file(path)
-    }
-}
-
-/// The error of a failed step, which also names the file at `path` if that could not be taken back.
-pub fn undone(
+/// Remove a file under a name that other programs can see, but only if `is_ours`. If not, it keeps
+/// its name and this is `false`.
+///
+/// The check is made once the file has a name that nobody else writes to, so what is checked is what
+/// goes. Only a program that still has the file open can write into it after that.
+pub fn remove_if(
     path: &Path,
-    error: std::io::Error,
-    taken_back: std::io::Result<()>,
-) -> std::io::Error {
-    match taken_back {
-        Ok(()) => error,
-        Err(why) => std::io::Error::new(
-            error.kind(),
-            format!("{error}; {} stays: {why}", path.display()),
-        ),
+    is_ours: impl FnOnce(&Path) -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
+    remove_through(path, &path.with_file_name(temporary_name()), is_ours)
+}
+
+/// [`remove_if`], with a hidden name that a record has, for a start that finds the file under it. The
+/// name must be free, and in the same folder.
+pub fn remove_through(
+    path: &Path,
+    hidden: &Path,
+    is_ours: impl FnOnce(&Path) -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
+    atomic_replace(path, hidden)?;
+    let removed = is_ours(hidden).and_then(|is_ours| {
+        if is_ours {
+            remove_even_read_only(hidden)?;
+        }
+        Ok(is_ours)
+    });
+    if matches!(removed, Ok(true)) {
+        return removed;
     }
+    publish_new(hidden, path).map_err(|taken| {
+        let why = removed.as_ref().err().map(|error| format!("{error}; "));
+        std::io::Error::other(format!(
+            "{}{} is now at {}, because it could not get its name back: {taken}",
+            why.unwrap_or_default(),
+            path.display(),
+            hidden.display()
+        ))
+    })?;
+    // Not the kind, which must not look like that of the first step.
+    removed.map_err(|error| std::io::Error::other(error.to_string()))
+}
+
+// Clearing the read-only attribute is the correct Windows operation. The Clippy lint
+// guards against Unix mode-bit widening, but this branch is not compiled on Unix.
+#[cfg_attr(windows, allow(clippy::permissions_set_readonly_false))]
+pub fn remove_even_read_only(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut permissions = std::fs::metadata(path)?.permissions();
+        if permissions.readonly() {
+            permissions.set_readonly(false);
+            std::fs::set_permissions(path, permissions)?;
+        }
+    }
+    std::fs::remove_file(path)
 }
 
 fn copy_synced(source: &Path, copy: &Path) -> std::io::Result<()> {
@@ -476,14 +473,20 @@ pub fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
     if name_new(source, destination)? {
         std::fs::remove_file(source).map_err(|error| {
             use std::os::unix::fs::MetadataExt;
-            let file = |path| std::fs::symlink_metadata(path).map(|file| (file.dev(), file.ino()));
-            let taken_back = match (file(source), file(destination)) {
-                // Two names of one file, so nothing goes with this one.
-                (Ok(one), Ok(other)) if one == other => std::fs::remove_file(destination),
-                (_, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                _ => Err(std::io::Error::other("another program changed one of them")),
+            let file =
+                |path: &Path| std::fs::symlink_metadata(path).map(|file| (file.dev(), file.ino()));
+            // Two names of one file, so nothing goes with the new one.
+            let taken_back = remove_if(destination, |new| Ok(file(source)? == file(new)?));
+            let stays = match taken_back {
+                Ok(true) => return error,
+                Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => return error,
+                Ok(false) => "another program changed one of the two".to_string(),
+                Err(why) => why.to_string(),
             };
-            undone(destination, error, taken_back)
+            std::io::Error::new(
+                error.kind(),
+                format!("{error}; {} stays: {stays}", destination.display()),
+            )
         })?;
     }
     Ok(())
@@ -626,7 +629,7 @@ pub(crate) mod tests {
         assert_eq!([5, 13, 18, 28, 30].map(unsupported), [false; 5]);
     }
 
-    /// As in a shared folder of a virtual machine. An error of the disk is still one.
+    /// As in a shared folder of a virtual machine.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn a_new_file_stays_where_its_folder_has_no_flush() {
@@ -644,92 +647,57 @@ pub(crate) mod tests {
         let (said, text, steps) = without(&["flush folder"], || make("a.md", Fault::None));
         assert_eq!((said, text.as_deref()), (Ok(()), Some(&b"new"[..])));
         assert!(steps.last().unwrap().starts_with("flush folder "));
+        // It is whole and has its name, so an error of the disk does not take it away either.
         let (said, text, _) = make("b.md", Fault::Error(steps.len()));
-        assert!(said.is_err() && text.is_none());
+        assert_eq!((said, text.as_deref()), (Ok(()), Some(&b"new"[..])));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    const THEIRS: &str = "what another program wrote";
-
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    fn edit_in_place(path: &Path) {
-        std::fs::write(path, THEIRS).unwrap();
-    }
-
-    /// As an editor or a sync program saves a file.
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    fn edit_by_replacing(path: &Path) {
-        std::fs::remove_file(path).unwrap();
-        std::fs::write(path, THEIRS).unwrap();
-    }
-
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    #[test]
-    fn a_new_file_is_taken_back_only_while_nobody_has_changed_it() {
-        use crate::fault_sweep::libc_hooks::{watch, Act, Fault};
-        fn note(step: &str) -> Option<std::path::PathBuf> {
-            Some(Path::new(step.strip_prefix("flush folder ")?).join("note.md"))
-        }
-        let nobody = |step: &str| note(step).is_some();
-        let in_place = |step: &str| note(step).inspect(|note| edit_in_place(note)).is_some();
-        let replacing = |step: &str| note(step).inspect(|note| edit_by_replacing(note)).is_some();
-        let cases: [(Act, _); 3] = [
-            (nobody, None),
-            (in_place, Some(THEIRS)),
-            (replacing, Some(THEIRS)),
-        ];
-        for (act, left) in cases {
-            let dir = scratch();
-            let (source, note) = (dir.join("source"), dir.join("note.md"));
-            std::fs::write(&source, "new").unwrap();
-            for make in [
-                |_: &Path, note: &Path| create(note, b"new", &Readers::Default),
-                copy_new,
-            ] {
-                let fault = Fault::MeanwhileFailing(act);
-                let run = watch(std::slice::from_ref(&dir), fault, false, || {
-                    make(&source, &note)
-                });
-                let error = run.result.unwrap_err().to_string();
-                assert_eq!(std::fs::read_to_string(&note).ok().as_deref(), left);
-                let named = format!("{} stays: another program", note.display());
-                assert_eq!(error.contains(&named), left.is_some(), "{error}");
-                assert_eq!(entries(&dir), 1 + usize::from(left.is_some()));
-                let _ = std::fs::remove_file(&note);
-            }
-            std::fs::remove_dir_all(dir).unwrap();
-        }
-    }
-
-    /// Where a file has both names for a moment, and then cannot give up the first one.
+    /// Where a file has both names for a moment, and then cannot give up the first one. Another program
+    /// saves one of them before the second one goes.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn rename_new_takes_the_new_name_back_only_while_both_are_of_one_file() {
         use crate::fault_sweep::libc_hooks::{watch, without, Act, Fault};
-        fn files(step: &str) -> Option<(&Path, std::path::PathBuf)> {
-            let old = Path::new(step.strip_prefix("remove ")?);
-            old.ends_with("old.md")
-                .then(|| (old, old.with_file_name("new.md")))
+        const THEIRS: &str = "what another program wrote";
+        fn the_old_one_cannot_go(step: &str) -> bool {
+            step.starts_with("remove ") && step.ends_with("/old.md")
         }
-        let nobody = |step: &str| files(step).is_some();
-        let in_place = |step: &str| files(step).inspect(|(_, new)| edit_in_place(new)).is_some();
-        let new_one = |step: &str| {
-            files(step)
-                .inspect(|(_, new)| edit_by_replacing(new))
-                .is_some()
+        /// The folder, before the new name goes, in one step or in two.
+        fn before_the_new_one_goes(step: &str) -> Option<&Path> {
+            let (_, path) = step.split_once(' ')?;
+            let path = path.split(" -> ").next()?;
+            let goes = step.starts_with("remove ") || step.starts_with("rename ");
+            (goes && path.ends_with("/new.md")).then(|| Path::new(path).parent().unwrap())
+        }
+        fn save(note: &Path) {
+            std::fs::remove_file(note).unwrap();
+            std::fs::write(note, THEIRS).unwrap();
+        }
+        let edited = |step: &str| {
+            if let Some(folder) = before_the_new_one_goes(step) {
+                std::fs::write(folder.join("new.md"), THEIRS).unwrap();
+            }
+            the_old_one_cannot_go(step)
         };
-        let old_one = |step: &str| {
-            files(step)
-                .inspect(|(old, _)| edit_by_replacing(old))
-                .is_some()
+        let new_saved = |step: &str| {
+            if let Some(folder) = before_the_new_one_goes(step) {
+                save(&folder.join("new.md"));
+            }
+            the_old_one_cannot_go(step)
+        };
+        let old_saved = |step: &str| {
+            if let Some(folder) = before_the_new_one_goes(step) {
+                save(&folder.join("old.md"));
+            }
+            the_old_one_cannot_go(step)
         };
         let cases: [(Act, _, _); 4] = [
-            (nobody, "text", None),
+            (the_old_one_cannot_go, "text", None),
             // It is one file, so the edit is there under the old name.
-            (in_place, THEIRS, None),
-            (new_one, "text", Some(THEIRS)),
-            (old_one, THEIRS, Some("text")),
+            (edited, THEIRS, None),
+            (new_saved, "text", Some(THEIRS)),
+            (old_saved, THEIRS, Some("text")),
         ];
         for (act, at_old, at_new) in cases {
             let dir = scratch();
@@ -747,8 +715,41 @@ pub(crate) mod tests {
             assert_eq!(read(&new).as_deref(), at_new);
             let named = format!("{} stays: another program", new.display());
             assert_eq!(error.contains(&named), at_new.is_some(), "{error}");
+            assert_eq!(entries(&dir), 1 + usize::from(at_new.is_some()));
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn a_file_goes_only_if_it_is_ours_and_else_keeps_its_name() {
+        let dir = scratch();
+        let (note, hidden) = (dir.join("note.md"), dir.join("hidden"));
+        let read = |path: &Path| std::fs::read_to_string(path).ok();
+        let has = |text| move |path: &Path| Ok(std::fs::read(path)? == text);
+        std::fs::write(&note, "theirs").unwrap();
+
+        assert!(!remove_if(&note, has(b"ours".as_slice())).unwrap());
+        assert_eq!(read(&note).as_deref(), Some("theirs"));
+        let unknown = |_: &Path| Err(std::io::ErrorKind::NotFound.into());
+        let error = remove_if(&note, unknown).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert_eq!(read(&note).as_deref(), Some("theirs"));
+
+        // Another one takes the name during the check.
+        let error = remove_through(&note, &hidden, |_| {
+            std::fs::write(&note, "a new one")?;
+            Ok(false)
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains(hidden.to_str().unwrap()));
+        assert_eq!(read(&hidden).as_deref(), Some("theirs"));
+        assert_eq!(read(&note).as_deref(), Some("a new one"));
+
+        assert!(remove_if(&note, has(b"a new one".as_slice())).unwrap());
+        let error = remove_if(&note, |_| Ok(true)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(entries(&dir), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

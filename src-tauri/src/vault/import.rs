@@ -713,30 +713,30 @@ fn move_attachments(
     moved
 }
 
-/// Another program may change either file meanwhile, so one goes only while the other is the same.
+/// Copy an attachment, and then remove the old one while it is the same as the copy. Where that is not
+/// possible both stay: the next import finishes this when they are still the same.
 fn move_by_copy(source: &Path, destination: &Path) -> std::io::Result<()> {
-    let ensure_same = || match same_bytes(source, destination) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(std::io::Error::other("another program changed one of them")),
-        Err(error) => Err(std::io::Error::other(error)),
-    };
+    let is_same = |source: &Path| same_bytes(source, destination).map_err(std::io::Error::other);
     if let Err(error) = crate::durable::copy_new(source, destination) {
         // The copy of an import that was cut short before it removed the attachment.
         let is_ours = error.kind() == ErrorKind::AlreadyExists
             && source.canonicalize().ok() != destination.canonicalize().ok()
-            && ensure_same().is_ok();
-        return if is_ours {
-            std::fs::remove_file(source)
-        } else {
-            Err(error)
-        };
+            && matches!(is_same(source), Ok(true));
+        if !is_ours {
+            return Err(error);
+        }
     }
-    ensure_same()
-        .and_then(|()| std::fs::remove_file(source))
-        .map_err(|error| {
-            let taken_back = ensure_same().and_then(|()| std::fs::remove_file(destination));
-            crate::durable::undone(destination, error, taken_back)
-        })
+    let why = match crate::durable::sync_folder_of(destination)
+        .and_then(|()| crate::durable::remove_if(source, is_same))
+    {
+        Ok(true) => return Ok(()),
+        Ok(false) => "another program changed one of the two".to_string(),
+        Err(error) => error.to_string(),
+    };
+    Err(std::io::Error::other(format!(
+        "{why}; the copy stays at {}",
+        destination.display()
+    )))
 }
 
 /// The path that a link with `.` or `..` in it leads to.
@@ -1377,59 +1377,84 @@ mod tests {
         std::fs::remove_dir_all(vault).unwrap();
     }
 
-    /// From a folder on another filesystem, so that it is copied.
+    /// From a folder on another filesystem, so that it is copied, or was by an import that was cut
+    /// short. The old one goes, or cannot, after another program has changed it or its copy.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn an_attachment_that_changes_during_the_import_is_not_lost() {
         use crate::fault_sweep::libc_hooks::{apart, watch, Act, Fault};
         const THERE: &str = ".helixnotes/attachments/Mounted";
         const THEIRS: &str = "what another program wrote";
-        fn copy_of(step: &str) -> Option<PathBuf> {
-            let folder = step
-                .strip_prefix("remove ")?
-                .strip_suffix("/Mounted/a.png")?;
-            (!folder.contains(".helixnotes")).then(|| Path::new(folder).join(THERE).join("a.png"))
+        /// The vault, before the old one goes, in one step or in two.
+        fn before_it_goes(step: &str) -> Option<&Path> {
+            let (_, path) = step.split_once(' ')?;
+            let path = path.split(" -> ").next()?;
+            let goes = step.starts_with("remove ") || step.starts_with("rename ");
+            let vault = path.strip_suffix("/Mounted/a.png")?;
+            (goes && !vault.contains(".helixnotes")).then_some(Path::new(vault))
         }
-        let nobody = |step: &str| copy_of(step).is_some();
-        let source_edited = |step: &str| {
-            let folder = step.strip_prefix("flush folder ");
-            if let Some(vault) = folder.and_then(|folder| folder.strip_suffix(THERE)) {
-                std::fs::write(Path::new(vault).join("Mounted/a.png"), THEIRS).unwrap();
+        let cannot_go = |step: &str| before_it_goes(step).is_some();
+        let edited = |step: &str| {
+            if let Some(vault) = before_it_goes(step) {
+                std::fs::write(vault.join("Mounted/a.png"), THEIRS).unwrap();
+            }
+            false
+        };
+        let saved = |step: &str| {
+            if let Some(vault) = before_it_goes(step) {
+                std::fs::remove_file(vault.join("Mounted/a.png")).unwrap();
+                std::fs::write(vault.join("Mounted/a.png"), THEIRS).unwrap();
             }
             false
         };
         let copy_edited = |step: &str| {
-            let copy = copy_of(step);
-            copy.inspect(|copy| std::fs::write(copy, THEIRS).unwrap())
-                .is_some()
+            if let Some(vault) = before_it_goes(step) {
+                std::fs::write(vault.join(THERE).join("a.png"), THEIRS).unwrap();
+            }
+            false
         };
-        let cases: [(Act, _, _); 3] = [
-            (nobody, "a picture", None),
-            (source_edited, THEIRS, Some("a picture")),
-            (copy_edited, "a picture", Some(THEIRS)),
+        let not_flushed = |step: &str| step.starts_with("flush folder ");
+        let cases: [(Act, _, _); 5] = [
+            (cannot_go, "a picture", "a picture"),
+            (edited, THEIRS, "a picture"),
+            (saved, THEIRS, "a picture"),
+            (copy_edited, "a picture", THEIRS),
+            (not_flushed, "a picture", "a picture"),
         ];
-        for (act, at_source, at_copy) in cases {
+        for ((act, at_source, at_copy), was_copied) in cases
+            .into_iter()
+            .flat_map(|case| [(case, false), (case, true)])
+        {
             let vault = std::env::temp_dir().join(format!("import-edited-{}", Uuid::new_v4()));
             let (source, copy) = (vault.join("Mounted/a.png"), vault.join(THERE).join("a.png"));
             std::fs::create_dir_all(source.parent().unwrap()).unwrap();
             std::fs::write(&source, "a picture").unwrap();
+            if was_copied {
+                std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+                std::fs::write(&copy, "a picture").unwrap();
+            }
 
             let mut failed = Vec::new();
-            let files = list_files(&vault, &mut failed).unwrap();
+            let files = [source.clone()];
             let roots = std::slice::from_ref(&vault);
             let moved = watch(roots, Fault::MeanwhileFailing(act), false, || {
                 apart("Mounted", || move_attachments(&vault, &files, &mut failed))
             })
             .result;
 
-            assert!(moved.is_empty());
             let read = |path: &Path| std::fs::read_to_string(path).ok();
             assert_eq!(read(&source).as_deref(), Some(at_source));
-            assert_eq!(read(&copy).as_deref(), at_copy);
+            assert_eq!(read(&copy).as_deref(), Some(at_copy));
+            assert!(moved.is_empty());
             assert_eq!(failed.len(), 1);
-            assert!(failed[0].contains(source.to_str().unwrap()), "{failed:?}");
-            let named = format!("{} stays: another program", copy.display());
-            assert_eq!(failed[0].contains(&named), at_copy.is_some(), "{failed:?}");
+            for path in [&source, &copy] {
+                assert!(failed[0].contains(path.to_str().unwrap()), "{failed:?}");
+            }
+
+            // The next import finishes it, unless the two are different now.
+            let moved = move_attachments(&vault, &files, &mut Vec::new());
+            assert_eq!(moved.len(), usize::from(at_source == at_copy));
+            assert_eq!(source.exists(), at_source != at_copy);
             std::fs::remove_dir_all(vault).unwrap();
         }
     }
@@ -1477,8 +1502,7 @@ mod tests {
                     assert!(texts.contains(&note()), "{at}: {}", note());
                     assert!(old() || new(), "{at}: the picture is lost");
                     if at.contains("error at") {
-                        assert!(old() != new(), "{at}: the picture is there twice");
-                        let is_done = note() == texts[2] && new();
+                        let is_done = note() == texts[2] && new() && !old();
                         assert!(is_done || !failed.is_empty(), "{at}: not reported");
                     }
                     let again = import(vault.to_str().unwrap()).unwrap();
