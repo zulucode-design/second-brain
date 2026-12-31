@@ -237,7 +237,7 @@ test('it stops with 2 when it cannot check', (t) => {
   assert.match(prove().stderr, /could not check/);
 });
 
-test('an interrupted run stops its tests and removes its folder, and a killed one is cleaned up by the next', { skip: process.platform === 'win32' && 'a signal ends the process there without notice' }, async (t) => {
+test('an interrupted run stops its tests and removes its folder, and the next run ends those of a killed one', { skip: process.platform !== 'linux' && 'only Linux tells whose a process is, and on Windows a signal ends the process without notice' }, async (t) => {
   const { root, temp, env, commit, prove } = makeRepo(t);
   const started = join(root, 'node_modules/started');
   mkdirSync(dirname(started));
@@ -262,9 +262,11 @@ if (process.env.HANG) test('hangs', () => { writeFileSync('node_modules/started'
   assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
 
   const killed = await interrupt('SIGKILL');
-  process.kill(killed.pid, 'SIGKILL');
+  t.after(() => { try { process.kill(killed.pid, 'SIGKILL'); } catch { /* as it should be */ } });
   assert.equal(readdirSync(temp).length, 1);
+  assert.equal(process.kill(killed.pid, 0), true, 'its tests go on without it');
   assert.equal(prove().status, 0);
+  assert.throws(() => process.kill(killed.pid, 0), { code: 'ESRCH' }, 'the next run left them running');
   // The packages a checkout links to are not part of it.
   assert.ok(existsSync(started));
 });
@@ -333,18 +335,20 @@ console.log(JSON.stringify({ folder, moved, rival: held && JSON.parse(held).fold
   assert.equal(readdirSync(temp).length, 2);
 });
 
-test('a process that a test left running ends with the run', { skip: process.platform === 'win32' && 'nothing links it to the run there' }, async (t) => {
+test('a process that a test left running ends with the run, also one that left its group', { skip: process.platform !== 'linux' && 'nothing links it to the run there' }, async (t) => {
   const { root, commit, prove } = makeRepo(t);
   mkdirSync(join(root, 'node_modules'));
   commit('fix: add', { ...PROVEN, 'tests/add.test.mjs': `${testOf('add(1, 2)', 3)}import { spawn } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
-const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
-child.unref();
-appendFileSync('node_modules/pids', child.pid + '\\n');
+for (const detached of [false, true]) {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached });
+  child.unref();
+  appendFileSync('node_modules/pids', child.pid + '\\n');
+}
 ` });
   assert.deepEqual(prove().verdicts, ['proven']);
   const pids = readFileSync(join(root, 'node_modules/pids'), 'utf8').trim().split('\n').map(Number);
-  assert.equal(pids.length, 2);
+  assert.equal(pids.length, 4);
   const alive = () => pids.filter((pid) => {
     try {
       return process.kill(pid, 0);
@@ -358,6 +362,26 @@ appendFileSync('node_modules/pids', child.pid + '\\n');
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   assert.deepEqual(alive(), []);
+});
+
+test('on Windows a program that still uses the checkout stops the run, and the next run takes another', { skip: process.platform !== 'win32' && 'the system it is about' }, (t) => {
+  const { root, env, commit } = makeRepo(t);
+  const [packages, file] = [join(root, 'node_modules'), join(root, 'node_modules/pid')];
+  mkdirSync(packages);
+  commit('fix: add', { ...PROVEN, 'tests/add.test.mjs': `${testOf('add(1, 2)', 3)}import { spawn } from 'node:child_process';
+import { existsSync, writeFileSync } from 'node:fs';
+if (!existsSync('node_modules/pid')) {
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: true });
+  child.unref();
+  writeFileSync('node_modules/pid', String(child.pid));
+}
+` });
+  const start = () => spawnSync(process.execPath, [script], { cwd: root, encoding: 'utf8', env });
+  const [held, next] = [start(), start()];
+  process.kill(Number(readFileSync(file, 'utf8')));
+  assert.equal(held.status, 2, held.stdout + held.stderr);
+  assert.match(held.stderr, /a program that a test started still uses .*, so end that program first/);
+  assert.equal(next.status, 0, next.stdout + next.stderr);
 });
 
 test('tests get a home of their own, which goes with the checkout, and the build tools stay', (t) => {
@@ -376,6 +400,8 @@ chmodSync(locked, 0o000);
   assert.deepEqual(prove().verdicts, ['proven']);
   const seen = readFileSync(join(root, 'node_modules/seen'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
   assert.equal(seen.length, 2);
+  // Whatever goes on after its test cannot write into the home of the next one.
+  assert.notEqual(seen[0].folders[0], seen[1].folders[0]);
   for (const { env, folders } of seen) {
     const moved = ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR', 'XDG_STATE_HOME'];
     for (const folder of [...folders, ...moved.map((name) => env[name])]) assert.ok(folder?.startsWith(join(temp, 'second-brain-fix-proof-')), folder);

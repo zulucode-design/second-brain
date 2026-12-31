@@ -1,9 +1,9 @@
 // The temporary checkout fix-proof works in, and the programs it runs there.
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { git } from '../guard/tree.mjs';
 
 const WINDOWS = process.platform === 'win32';
@@ -42,14 +42,54 @@ export async function run(command, args, { cwd, env, limit }) {
       stream.setEncoding('utf8').on('data', (text) => chunks.push(text));
       return chunks;
     });
-    const timer = setTimeout(() => { timeout = true; stop(child); }, limit);
+    const timer = setTimeout(() => {
+      timeout = true;
+      stop(child);
+      // `close` would wait for a program that left the group and still holds the output.
+      for (const stream of [child.stdout, child.stderr]) stream.destroy();
+    }, limit);
     child.on('error', (error) => { clearTimeout(timer); fail(new Error(`${command} did not start: ${error.message}`)); });
     // Before `close`, which waits for whoever still holds the output.
-    if (!WINDOWS) child.on('exit', () => stop(child));
+    if (!WINDOWS) child.on('exit', () => {
+      try {
+        stop(child);
+        endLeftovers(dirname(env.HOME));
+      } catch (error) {
+        fail(error);
+      }
+    });
     child.on('close', (code) => { clearTimeout(timer); done({ code, output: texts.map((chunks) => chunks.join('')).join('\n'), timeout }); });
   }).finally(() => { running = undefined; });
   if (interrupted) throw new Error('interrupted');
   return result;
+}
+
+/**
+ * Ends what is still running with a home below `folder`, which only the programs of this tool have: a program that
+ * left the group of its test, and all of them after this tool was killed. Only Linux tells the home of a process.
+ */
+function endLeftovers(folder) {
+  if (process.platform !== 'linux') return;
+  const marks = ['HOME', 'TMPDIR'].map((name) => `${name}=${folder}/`);
+  const isLeft = (pid) => {
+    try {
+      return readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0').some((value) => marks.some((mark) => value.startsWith(mark)));
+    } catch {
+      return false; // It has ended, or it belongs to another user.
+    }
+  };
+  for (const deadline = Date.now() + 5_000; ; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10)) {
+    const left = readdirSync('/proc').filter((name) => /^\d+$/.test(name) && isLeft(name));
+    if (!left.length) return;
+    if (Date.now() > deadline) throw new Error(`what a test started does not end: process ${left.join(', ')}`);
+    for (const pid of left) {
+      try {
+        process.kill(Number(pid), 'SIGKILL');
+      } catch (error) {
+        if (error.code !== 'ESRCH') throw error;
+      }
+    }
+  }
 }
 
 const alive = (pid) => {
@@ -81,8 +121,9 @@ function unlock(folder) {
   for (const entry of readdirSync(folder, { withFileTypes: true })) if (entry.isDirectory()) unlock(join(folder, entry.name));
 }
 
-/** Empties a folder of this tool, but for its owner's file. */
+/** Empties a folder of this tool, but for its owner's file, once nothing runs in it any more. */
 function empty(folder) {
+  endLeftovers(folder);
   // First the link alone, so that nothing below can reach the packages it leads to.
   try {
     unlinkSync(join(folder, 'tree', 'node_modules'));
@@ -91,8 +132,12 @@ function empty(folder) {
   }
   for (const name of readdirSync(folder)) {
     if (name.startsWith('owner-')) continue;
-    if (name === 'home') unlock(join(folder, name));
-    rmSync(join(folder, name), { recursive: true, force: true, maxRetries: 5 });
+    if (name.startsWith('home-')) unlock(join(folder, name));
+    try {
+      rmSync(join(folder, name), { recursive: true, force: true, maxRetries: 8 });
+    } catch (error) {
+      throw new Error(`a program that a test started still uses ${folder}, so end that program first: ${error.message}`, { cause: error });
+    }
   }
 }
 
@@ -122,8 +167,12 @@ function claimFolder(id) {
       if (error.code === 'ENOENT') continue;
       throw error;
     }
+    try {
+      empty(folder);
+    } catch {
+      continue; // It stays ours, so a later run tries again once this one is gone.
+    }
     rmSync(fresh, { recursive: true });
-    empty(folder);
     return folder;
   }
   rmSync(fresh, { recursive: true });
@@ -135,13 +184,17 @@ export class Checkout {
     this.root = root;
     this.folder = claimFolder(id);
     this.tree = join(this.folder, 'tree');
-    this.home = join(this.folder, 'home');
   }
 
-  /** Puts the files of a commit into the folder, beside an empty home. It uses an index of its own and never the user's. */
+  /**
+   * Puts the files of a commit into the folder, beside an empty home. The home has a new name each time, so that a
+   * program of an earlier test cannot write into it. The tree has not, because of cargo's build files. It uses an index
+   * of its own and never the user's.
+   */
   fill(sha) {
     empty(this.folder);
     mkdirSync(this.tree);
+    this.home = mkdtempSync(join(this.folder, 'home-'));
     for (const name of Object.values(HOME_FOLDERS)) mkdirSync(join(this.home, name), { recursive: true, mode: 0o700 });
     const env = { ...process.env, GIT_INDEX_FILE: join(this.folder, 'index') };
     // As git holds them, without the line endings of this system, so that they compare with git's own copies.

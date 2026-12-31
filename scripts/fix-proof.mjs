@@ -30,6 +30,11 @@
 // The tests run with a home, settings and temporary folder inside the checkout, and without the session bus. On
 // Windows that does not hold back code that asks the system: the Credential Manager and the known folders, which the
 // app takes its data folders from, are still the user's.
+//
+// What a test leaves running is ended before the checkout is used again, also after this tool was killed: on Linux by
+// the home it was given, unless it took another. Elsewhere it may go on. Then a checkout it still uses is not used
+// again, and the run stops or takes another. One that holds nothing there but knows the path of a file in it could
+// still write to that file.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
