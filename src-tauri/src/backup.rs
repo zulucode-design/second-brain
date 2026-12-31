@@ -104,20 +104,149 @@ fn create_backup_of_kind(
         fs::create_dir_all(backup_dir).map_err(|e| e.to_string())?;
     }
 
-    let (now, filename, backup_path, file) = loop {
-        let now = Utc::now();
+    // A backup gets its name once it is whole: one with a part of the vault would be listed, count
+    // as one to keep, and could be restored.
+    clear_unfinished_backups();
+    let unfinished = Unfinished::start(backup_dir)?;
+    let mut now = Utc::now();
+    write_archive(vault, &unfinished.archive, include_attachments)?;
+    let (filename, backup_path) = loop {
         let timestamp = now.format("%Y-%m-%dT%H-%M-%S").to_string();
         let filename = format!("{}-{timestamp}.zip", kind.prefix());
         let backup_path = backup_dir.join(&filename);
-        match fs::File::create_new(&backup_path) {
-            Ok(file) => break (now, filename, backup_path, file),
-            // Names count in seconds, so another backup has this one. Never write over it.
+        match crate::durable::publish_new(&unfinished.archive, &backup_path) {
+            Ok(()) => break (filename, backup_path),
+            // Names count in seconds, so another backup has this one. Never write over it, and never
+            // take a later time than it is: the clean-up would keep this one in place of a newer one.
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                now = Utc::now();
             }
             Err(error) => return Err(format!("Failed to create backup file: {error}")),
         }
     };
+    crate::durable::sync_folder_of(&backup_path).map_err(|e| e.to_string())?;
+
+    let meta = fs::metadata(&backup_path).map_err(|e| e.to_string())?;
+
+    Ok(BackupEntry {
+        filename: filename.clone(),
+        path: backup_path.to_string_lossy().to_string(),
+        size: meta.len(),
+        created: now.to_rfc3339(),
+        kind,
+    })
+}
+
+/// The archive of a running backup, which can be as large as the vault, and the record that lets a
+/// later backup remove it after a crash.
+///
+/// The record is machine-local, has the archive's name and holds its folder. The process that writes
+/// the archive keeps the record locked, so a record that is not locked belongs to nobody. The backup
+/// folder itself cannot tell: it may be shared or synced, and a file there may be one that another
+/// machine is still writing.
+struct Unfinished {
+    archive: PathBuf,
+    record: PathBuf,
+    /// The lock goes when this does, also with the process.
+    locked: fs::File,
+}
+
+impl Unfinished {
+    fn start(folder: &Path) -> Result<Self, String> {
+        let records = crate::machine_local::unfinished_backups_dir()?;
+        let failed = |error: std::io::Error| format!("Could not record the backup: {error}");
+        loop {
+            let (before, after) = crate::durable::UNFINISHED_BACKUP;
+            let name = format!("{before}{}{after}", uuid::Uuid::new_v4());
+            let record = records.join(&name);
+            // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "it has to be locked before it says anything, and an empty one names no folder"
+            )]
+            let locked = fs::File::create_new(&record).map_err(failed)?;
+            // Another backup can take it for one of a crash until it is locked. Without locks here,
+            // `clear_unfinished_backups` gets none either and removes nothing.
+            let taken = matches!(locked.try_lock(), Err(error) if crate::machine_local::is_lock_contention(&error));
+            if taken || !record.exists() {
+                continue;
+            }
+            let unfinished = Self {
+                archive: folder.join(name),
+                record,
+                locked,
+            };
+            // A folder that is not UTF-8 is not found by this text later, and nothing is removed.
+            (&unfinished.locked)
+                .write_all(folder.to_string_lossy().as_bytes())
+                .and_then(|()| unfinished.locked.sync_all())
+                .and_then(|()| crate::durable::sync_folder_of(&unfinished.record))
+                .map_err(failed)?;
+            return Ok(unfinished);
+        }
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        clear_unfinished(&self.archive, &self.record);
+    }
+}
+
+/// Remove an archive, and its record once the archive is gone for sure.
+///
+/// It goes by its name alone. The name is hidden and has an id that this app made for one backup, so no
+/// other program has a file of its own there. A copy that sync puts back under it is the same archive.
+fn clear_unfinished(archive: &Path, record: &Path) {
+    let gone = match fs::symlink_metadata(archive) {
+        Ok(found) => !found.is_file() || fs::remove_file(archive).is_ok(),
+        // Its disk may be away.
+        Err(error) => {
+            error.kind() == std::io::ErrorKind::NotFound
+                && archive.parent().is_some_and(Path::is_dir)
+        }
+    };
+    if gone {
+        let _ = fs::remove_file(record);
+    }
+}
+
+/// Remove what backups of this machine left behind when they were cut off. A failure is no reason
+/// not to make a backup, and the next one tries again.
+fn clear_unfinished_backups() {
+    let records = crate::machine_local::unfinished_backups_dir().map(fs::read_dir);
+    for entry in records.into_iter().flatten().flatten().flatten() {
+        let (record, name) = (entry.path(), entry.file_name());
+        if !crate::durable::has_id_between(&name, crate::durable::UNFINISHED_BACKUP) {
+            continue;
+        }
+        let Ok(mut file) = fs::OpenOptions::new().read(true).write(true).open(&record) else {
+            continue;
+        };
+        if file.try_lock().is_err() {
+            continue;
+        }
+        let mut folder = String::new();
+        if file.read_to_string(&mut folder).is_err() {
+            continue;
+        }
+        if folder.is_empty() {
+            let _ = fs::remove_file(&record);
+        } else {
+            clear_unfinished(&Path::new(&folder).join(name), &record);
+        }
+    }
+}
+
+fn write_archive(vault: &Path, archive: &Path, include_attachments: bool) -> Result<(), String> {
+    // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the archive has a temporary name until it is whole"
+    )]
+    let file = fs::File::create_new(archive)
+        .map_err(|error| format!("Failed to create backup file: {error}"))?;
     let mut zip = zip::ZipWriter::new(file);
     // zip 2 marked every entry as made on Unix; zip 9 marks them DOS on Windows unless told.
     // Unix keeps new backups exactly as earlier releases wrote them.
@@ -130,10 +259,12 @@ fn create_backup_of_kind(
     // The archive holds exactly what a restore touches: the top-level entries it replaces and
     // the metadata directory, each subtree whole, nested dot entries included.
     // Attachments are the sole configurable exclusion because they can dominate backup size.
+    // The archive itself may be in here, under another spelling of its path: only its name is sure.
     let walker = WalkDir::new(vault).into_iter().filter_entry(|entry| {
         let name = entry.file_name().to_string_lossy();
         let in_restore = entry.depth() != 1 || name == METADATA_DIR || restore_replaces(&name);
-        in_restore && (include_attachments || entry.path() != attachments_dir)
+        let is_wanted = include_attachments || entry.path() != attachments_dir;
+        in_restore && is_wanted && Some(entry.file_name()) != archive.file_name()
     });
 
     for entry in walker {
@@ -158,17 +289,8 @@ fn create_backup_of_kind(
         }
     }
 
-    zip.finish().map_err(|e| e.to_string())?;
-
-    let meta = fs::metadata(&backup_path).map_err(|e| e.to_string())?;
-
-    Ok(BackupEntry {
-        filename: filename.clone(),
-        path: backup_path.to_string_lossy().to_string(),
-        size: meta.len(),
-        created: now.to_rfc3339(),
-        kind,
-    })
+    let file = zip.finish().map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())
 }
 
 /// List all backups in the backup directory
@@ -813,7 +935,13 @@ fn remove_restore_dir(path: &Path, vault_parent: Option<&Path>) -> Result<(), St
     if !named {
         return Err(format!("Refusing to delete {}", path.display()));
     }
-    match fs::remove_dir_all(path) {
+    // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the check above it lets only the restore's own folders through"
+    )]
+    let removed = fs::remove_dir_all(path);
+    match removed {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("Cannot remove {}: {error}", path.display())),
@@ -856,7 +984,6 @@ fn is_journal(path: &Path) -> bool {
 /// Flush the directory entries the commit renamed. Windows has no directory fsync; NTFS
 /// orders these metadata writes ahead of the write-through journal replace.
 fn persist_renames(journal: &RestoreJournal) -> Result<(), String> {
-    #[cfg(unix)]
     for dir in [
         &journal.vault,
         &journal.vault.join(METADATA_DIR),
@@ -866,13 +993,10 @@ fn persist_renames(journal: &RestoreJournal) -> Result<(), String> {
         &journal.stage.join(METADATA_DIR),
     ] {
         if dir.is_dir() {
-            fs::File::open(dir)
-                .and_then(|handle| handle.sync_all())
+            crate::durable::sync_folder(dir)
                 .map_err(|e| format!("Cannot flush {}: {e}", dir.display()))?;
         }
     }
-    #[cfg(not(unix))]
-    let _ = journal;
     Ok(())
 }
 
@@ -901,7 +1025,7 @@ fn move_entry(from: &Path, to: &Path) -> Result<(), String> {
     }
     let mut retries = if cfg!(windows) { 5 } else { 0 };
     loop {
-        match fs::rename(from, to) {
+        match crate::durable::rename_new(from, to) {
             Ok(()) => return Ok(()),
             Err(_) if retries > 0 => {
                 retries -= 1;
@@ -1083,6 +1207,11 @@ fn extract_and_validate_with(
                 fs::create_dir_all(parent).map_err(|e| format!("Cannot stage backup path: {e}"))?;
             }
             before_file_write(&destination)?;
+            // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the stage is a folder of this restore, which is moved into the vault once it is whole"
+            )]
             let mut output = fs::File::create(&destination)
                 .map_err(|e| format!("Cannot stage backup file: {e}"))?;
             std::io::copy(&mut entry, &mut output)
@@ -1131,7 +1260,7 @@ mod tests {
         cleanup_old_backups, create_backup, create_pre_sync_backup, delete_backup,
         extract_and_validate_with, list_backups, recover_interrupted_restore, recover_with,
         restore_backup, restore_backup_with, windows_unsafe_component, Interrupt, RecoveredRestore,
-        RestoreStep,
+        RestoreStep, Unfinished,
     };
     use crate::types::BackupKind;
     use std::collections::BTreeMap;
@@ -1163,6 +1292,199 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// What a filesystem of the backup folder may not support.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    const MISSING: [&[&str]; 2] = [&["publish"], &["publish", "link"]];
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_backup_needs_no_rename_that_never_replaces() {
+        use crate::fault_sweep::libc_hooks::{watch, without, Fault};
+        for missing in MISSING {
+            let folder = std::env::temp_dir().join(format!("backup-by-{}", Uuid::new_v4()));
+            let (vault, backups) = (folder.join("vault"), folder.join("backups"));
+            fs::create_dir_all(&vault).unwrap();
+            fs::write(vault.join("One.md"), "one").unwrap();
+            let root = std::slice::from_ref(&folder);
+            let made = without(missing, || {
+                watch(root, Fault::None, false, || {
+                    create_backup(vault.to_str().unwrap(), &backups, true)
+                })
+            });
+            made.result.unwrap();
+            assert_eq!(list_backups(&backups).unwrap().len(), 1);
+            fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_vault_is_backed_up_and_restored_where_folders_have_no_flush() {
+        use crate::fault_sweep::libc_hooks::{watch, without, Fault};
+        let (root, vault, backups, backup) = restore_fixture("no-folder-flush");
+        let run = without(&["flush folder"], || {
+            watch(std::slice::from_ref(&root), Fault::None, false, || {
+                create_backup(vault.to_str().unwrap(), &backups, true)
+                    .map_err(|error| error.to_string())?;
+                restore_backup(vault.to_str().unwrap(), &backups, backup.to_str().unwrap())
+                    .map_err(|error| format!("{error:?}"))
+            })
+        });
+        assert!(run.result.is_ok(), "{:?}", run.result.err());
+        assert_eq!(
+            fs::read_to_string(vault.join("Projects/a.md")).unwrap(),
+            "restored a"
+        );
+        assert!(run
+            .steps
+            .iter()
+            .any(|step| step.starts_with("flush folder ")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn an_interrupted_backup_is_not_listed() {
+        interrupt_a_backup();
+        for missing in MISSING {
+            crate::fault_sweep::libc_hooks::without(missing, interrupt_a_backup);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn interrupt_a_backup() {
+        crate::fault_sweep::interrupt(
+            |folder| {
+                fs::create_dir_all(folder.join("vault/Areas")).unwrap();
+                fs::write(folder.join("vault/Areas/One.md"), "one").unwrap();
+            },
+            |folder| {
+                let vault = folder.join("vault");
+                // A failed write can trip a debug assertion of `zip`, which no release has.
+                drop(std::panic::catch_unwind(|| {
+                    create_backup(vault.to_str().unwrap(), &folder.join("backups"), true)
+                }));
+            },
+            |folder, step| {
+                for backup in list_backups(&folder.join("backups")).unwrap() {
+                    let archive = ZipArchive::new(fs::File::open(&backup.path).unwrap());
+                    let mut archive = archive.unwrap_or_else(|error| panic!("{step}: {error}"));
+                    let mut text = String::new();
+                    let mut note = archive.by_name("Areas/One.md").unwrap();
+                    note.read_to_string(&mut text).unwrap();
+                    assert_eq!(text, "one", "{step}");
+                }
+                // The next one leaves nothing of it.
+                let backups = folder.join("backups");
+                let cleared = back_up_until(&folder.join("vault"), &backups, || {
+                    fs::read_dir(&backups).unwrap().all(|entry| {
+                        let name = entry.unwrap().file_name();
+                        name.to_str().unwrap().ends_with(".zip")
+                    })
+                });
+                assert!(cleared, "{step}");
+            },
+        );
+    }
+
+    /// Back up until that has done what is expected. The first backup does it, unless one of another
+    /// test, which shares the machine's state with this one, has the record in its hands just then.
+    fn back_up_until(vault: &Path, backups: &Path, done: impl Fn() -> bool) -> bool {
+        for _ in 0..20 {
+            create_backup(vault.to_str().unwrap(), backups, true).unwrap();
+            if done() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        done()
+    }
+
+    /// The folder of the backups can be in the vault, whose path can be spelled another way, as by
+    /// a symlink.
+    #[test]
+    fn a_backup_does_not_have_a_part_of_itself_in_it() {
+        let (root, vault, _, _) = restore_fixture("backup-in-vault");
+        let backups = vault.join("Backups");
+        let respelled = vault.join("..").join(vault.file_name().unwrap());
+        for vault in [vault, respelled] {
+            let backup = create_backup(vault.to_str().unwrap(), &backups, true).unwrap();
+            let archive = ZipArchive::new(fs::File::open(&backup.path).unwrap()).unwrap();
+            let itself: Vec<_> = archive
+                .file_names()
+                .map(|name| name.unwrap().into_owned())
+                .filter(|name| name.contains(".second-brain-backup-"))
+                .collect();
+            assert_eq!(itself, [""; 0], "{}", vault.display());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_backup_clears_only_what_a_crashed_one_of_this_machine_left() {
+        let (root, vault, backups, _) = restore_fixture("backup-leftovers");
+        let records = crate::machine_local::unfinished_backups_dir().unwrap();
+        let name = || format!(".second-brain-backup-{}.tmp", Uuid::new_v4());
+        // Complete from its first moment: a backup of another test may find it.
+        let record = |archive: &Path| {
+            let record = records.join(archive.file_name().unwrap());
+            let folder = archive.parent().unwrap().to_str().unwrap();
+            fs::write(record.with_extension("new"), folder).unwrap();
+            fs::rename(record.with_extension("new"), &record).unwrap();
+            record
+        };
+        let stale = backups.join(name());
+        // Not made here: another machine can still be writing it.
+        let others = backups.join(name());
+        let foreign = backups.join(".second-brain-backup-mine.tmp");
+        let running = Unfinished::start(&backups).unwrap();
+        for file in [&stale, &others, &foreign, &running.archive] {
+            fs::write(file, "part of an archive").unwrap();
+        }
+        let stale_record = record(&stale);
+        // Its disk is not there now, but can be back for the next backup.
+        let away_record = record(&root.join("away").join(name()));
+        #[cfg(unix)]
+        let link = {
+            let link = backups.join(name());
+            std::os::unix::fs::symlink(&foreign, &link).unwrap();
+            record(&link);
+            link
+        };
+
+        let cleared = back_up_until(&vault, &backups, || {
+            !stale.exists() && !stale_record.exists()
+        });
+
+        assert!(cleared);
+        assert!(others.exists(), "it has no record on this machine");
+        assert!(foreign.exists());
+        assert!(running.archive.exists() && running.record.exists());
+        assert!(away_record.exists());
+        #[cfg(unix)]
+        assert!(link.is_symlink());
+
+        let (archive, record) = (running.archive.clone(), running.record.clone());
+        drop(running);
+        assert!(!archive.exists() && !record.exists());
+        fs::remove_file(away_record).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_newest_backup_stays_however_fast_they_follow_each_other() {
+        let root = std::env::temp_dir().join(format!("sb-backup-pace-{}", Uuid::new_v4()));
+        let (vault, backups) = (root.join("vault"), root.join("backups"));
+        fs::create_dir_all(&vault).unwrap();
+        for _ in 0..3 {
+            let newest = create_backup(vault.to_str().unwrap(), &backups, true).unwrap();
+            assert!(newest.created <= chrono::Utc::now().to_rfc3339());
+            cleanup_old_backups(&backups, 1).unwrap();
+            assert!(Path::new(&newest.path).exists());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

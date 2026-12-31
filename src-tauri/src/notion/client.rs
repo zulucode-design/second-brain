@@ -199,7 +199,7 @@ impl NotionClient {
         base: impl Into<String>,
         interval: Duration,
     ) -> Result<Self, String> {
-        let http = reqwest::Client::builder()
+        let http = crate::tls::client_builder()
             // Notion's API does not redirect. Following one would let a failure to
             // connect to the redirect target pass for the original request never
             // having been sent, and a landed `POST` would be retried.

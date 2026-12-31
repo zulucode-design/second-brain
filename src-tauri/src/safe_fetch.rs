@@ -153,7 +153,7 @@ pub fn resolve_public_addrs(url: &Url) -> Result<(String, Vec<SocketAddr>), Host
 /// share: the image proxy refuses to leave its host, while clipping must follow the
 /// apex-to-www hops that ordinary articles rely on.
 pub fn pinned_client(host: &str, addresses: &[SocketAddr], timeout: Duration) -> ClientBuilder {
-    ClientBuilder::new()
+    crate::tls::blocking_client_builder()
         .user_agent(USER_AGENT)
         .timeout(timeout)
         .resolve_to_addrs(host, addresses)

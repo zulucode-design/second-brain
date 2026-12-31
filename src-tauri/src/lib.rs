@@ -1,3 +1,7 @@
+// The bans of `clippy.toml` protect user data, which tests have none of.
+// guard-allow weakened-guard: tests make and break files by hand, and the same run checks the build without them
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod ai;
 mod ai_health;
 mod ai_provider;

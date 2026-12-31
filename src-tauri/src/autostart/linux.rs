@@ -83,7 +83,12 @@ pub fn sync(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(&path, entry_contents("Second Brain", exec))
+    crate::durable::replace(
+        &crate::durable::chosen_target(&path)?,
+        entry_contents("Second Brain", exec).as_bytes(),
+        crate::durable::Mode::Shared,
+    )
+    .map_err(io::Error::other)
 }
 
 #[cfg(test)]
@@ -96,6 +101,41 @@ mod tests {
 
     fn temp_config_home() -> PathBuf {
         std::env::temp_dir().join(format!("sb-autostart-test-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[cfg(target_env = "gnu")]
+    #[test]
+    fn an_interrupted_update_leaves_a_whole_entry() {
+        let sync = |home: &Path| sync(true, home, &app_id(), Path::new("/usr/bin/new"));
+        let old = entry_contents("Second Brain", Path::new("/usr/bin/old"));
+        let new = entry_contents("Second Brain", Path::new("/usr/bin/new"));
+        crate::fault_sweep::interrupt(
+            |home| {
+                fs::create_dir(home.join("autostart")).unwrap();
+                fs::write(entry_path(home, &app_id()), &old).unwrap();
+            },
+            |home| drop(sync(home)),
+            |home, step| {
+                let entry = fs::read_to_string(entry_path(home, &app_id())).unwrap();
+                assert!(entry == old || entry == new, "{step}: {entry}");
+            },
+        );
+    }
+
+    #[test]
+    fn an_entry_that_is_a_symlink_stays_one() {
+        let home = temp_config_home();
+        let entry = entry_path(&home, &app_id());
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        let real = home.join("real.desktop");
+        fs::write(&real, "old").unwrap();
+        std::os::unix::fs::symlink(&real, &entry).unwrap();
+
+        sync(true, &home, &app_id(), Path::new("/usr/bin/new")).unwrap();
+
+        assert!(entry.is_symlink());
+        assert!(fs::read_to_string(&real).unwrap().contains("/usr/bin/new"));
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

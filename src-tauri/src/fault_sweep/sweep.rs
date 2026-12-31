@@ -31,13 +31,13 @@ pub type App = tauri::App<tauri::test::MockRuntime>;
 
 /// Every file of the vault and of its machine-local state by portable path, with ids and times
 /// that differ from run to run replaced. `None` for a folder.
-type Tree = BTreeMap<String, Option<File>>;
+pub type Tree = BTreeMap<String, Option<File>>;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct File {
-    text: String,
+pub struct File {
+    pub text: String,
     /// The Unix permissions.
-    mode: u32,
+    pub mode: u32,
     /// The ids of the notes whose text is in the file, whole or in part.
     shows: Vec<String>,
 }
@@ -118,7 +118,7 @@ const STATE: [(&str, &str); 5] = [
     ),
     (
         ".helixnotes/notebook_icons.json",
-        r#"{"Areas":"star","Projects/Kit":"box"}"#,
+        r#"{"Areas":"star","Projects/Kit":"box","Projects/Kit/Deep":"gem"}"#,
     ),
     (
         ".helixnotes/notion/id-Plan.json",
@@ -192,7 +192,7 @@ impl Vault {
         std::fs::write(path, text).unwrap();
     }
 
-    fn roots(&self) -> [PathBuf; 2] {
+    pub fn roots(&self) -> [PathBuf; 2] {
         [self.root.clone(), self.machine.clone()]
     }
 
@@ -240,7 +240,7 @@ impl Vault {
 
     /// What `open_vault_path` does to the files of a vault before the indexes see them, in its
     /// order. Returns what it would tell the user.
-    fn start(&self) -> Vec<String> {
+    pub fn start(&self) -> Vec<String> {
         let path = self.root.to_str().unwrap();
         watch(&self.roots(), Fault::None, false, || {
             crate::backup::recover_interrupted_restore(&self.root)?;
@@ -271,23 +271,27 @@ impl Drop for Vault {
     }
 }
 
+const UUID: &str = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}";
+const TIME: &str = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|\+00:00)";
+
 pub fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
-/// The ids of the notes with a part of their text in these bytes, as it is or as the list of
-/// numbers that a recovery record has for it.
+/// The ids of the notes with a part of their text in these bytes: the line with their id, as it is
+/// or as the list of numbers that a recovery record has for it, or their old body.
 fn shown_by(bytes: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(bytes);
     NOTES
         .iter()
-        .map(|(path, _)| Path::new(path).file_stem().unwrap().to_str().unwrap())
-        .map(|title| format!("id: id-{title}"))
-        .filter(|id| {
+        .filter_map(|(path, body)| {
+            let title = Path::new(path).file_stem().unwrap().to_str().unwrap();
+            let id = format!("id: id-{title}");
             let line = format!("{id}\n");
             let numbers: Vec<_> = line.bytes().map(|byte| byte.to_string()).collect();
-            text.contains(&line) || text.contains(&numbers.join(","))
+            let shown = text.contains(&line) || text.contains(&numbers.join(","));
+            (shown || text.contains(body)).then_some(id)
         })
         .collect()
 }
@@ -295,23 +299,32 @@ fn shown_by(bytes: &[u8]) -> Vec<String> {
 fn without_ids(text: &str) -> String {
     use std::sync::LazyLock;
     static ID: LazyLock<regex::Regex> = LazyLock::new(|| {
-        let uuid = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}";
-        regex::Regex::new(&format!(r"{uuid}|\d{{17}}|\d{{8}}-\d{{6}}-[0-9A-F]{{7}}")).unwrap()
+        let snapshot = r"\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d";
+        regex::Regex::new(&format!(
+            r"{UUID}|{snapshot}|\d{{17}}|\d{{14}}|\d{{8}}-\d{{6}}-[0-9A-F]{{7}}"
+        ))
+        .unwrap()
     });
-    if text.len() < 17 {
+    if text.len() < 14 {
         return text.to_string();
     }
     ID.replace_all(text, "<id>").into_owned()
 }
 
 /// The content of a file, with nothing left out but the spacing of JSON and the time that a note
-/// was last changed, as long as that is one.
+/// was last changed, as long as that is one. A note with an id of the app's own making was made by
+/// the operation, so its id and the time of its making are left out too.
 fn comparable(path: &str, bytes: Vec<u8>) -> String {
     use std::sync::LazyLock;
     static MODIFIED: LazyLock<regex::Regex> = LazyLock::new(|| {
-        let time = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|\+00:00)";
         regex::Regex::new(&format!(
-            r#"\A(---\n([^-\n].*\n)*?modified: )['"]?{time}['"]?\n"#
+            r#"\A(---\n([^-\n].*\n)*?modified: )['"]?{TIME}['"]?\n"#
+        ))
+        .unwrap()
+    });
+    static MADE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(&format!(
+            r#"\A---\nid: (?<quote>"?){UUID}(?<between>"?\n([^-\n].*\n)*?)created: {TIME}\n"#
         ))
         .unwrap()
     });
@@ -322,6 +335,7 @@ fn comparable(path: &str, bytes: Vec<u8>) -> String {
     if path.ends_with(".json") {
         return serde_json::from_str::<Json>(&text).map_or(text, |json| json.to_string());
     }
+    let text = MADE.replace(&text, "---\nid: $quote<id>${between}created: <time>\n");
     MODIFIED.replace(&text, "$1<time>\n").into_owned()
 }
 
@@ -352,7 +366,8 @@ fn id_of(text: &str) -> &str {
 }
 
 /// A text that a note may have besides its old one: the note's title, and what is replaced in the
-/// old text by what. An operation that changes a note in two steps gives it two.
+/// old text by what. An operation that changes a note in two steps gives it two. For a note that the
+/// operation makes, a title that no note has, and the whole text in place of nothing.
 pub type NewText = (&'static str, &'static [(&'static str, &'static str)]);
 
 /// The states an operation may leave, whatever fault it meets.
@@ -371,17 +386,20 @@ impl Expected {
         let mut modes = BTreeMap::new();
         for (id, note) in visible(&before) {
             texts.entry(id.clone()).or_default().insert(note.text);
-            assert_eq!(modes.insert(id, note.mode), None, "one note has one file");
+            let other = modes.insert(id, note.mode);
+            assert!(other.is_none_or(|other| other == note.mode));
         }
         for (title, changes) in new_texts {
             let id = format!("id: id-{title}");
             let mut old_texts = before.values().flatten().map(|file| &file.text);
-            let mut text = old_texts.find(|text| id_of(text) == id).unwrap().clone();
+            let old_text = old_texts.find(|text| id_of(text) == id);
+            let mut text = old_text.cloned().unwrap_or_default();
             for (old, new) in *changes {
                 assert!(text.contains(old), "{title} has no {old}");
                 text = text.replace(old, new);
             }
-            assert!(texts.get_mut(&id).unwrap().insert(text));
+            let of_the_note = texts.entry(id_of(&text).to_string()).or_default();
+            assert!(of_the_note.insert(text));
         }
         Self {
             before,
@@ -389,6 +407,17 @@ impl Expected {
             texts,
             modes,
         }
+    }
+
+    /// The notes that were there before, which must not be lost.
+    fn old_notes(&self) -> impl Iterator<Item = (&String, &BTreeSet<String>)> {
+        let is_old = |id: &str| {
+            self.before
+                .values()
+                .flatten()
+                .any(|file| id_of(&file.text) == id)
+        };
+        self.texts.iter().filter(move |(id, _)| is_old(id))
     }
 
     /// Whether a note has a whole text that it may have.
@@ -472,7 +501,7 @@ impl Expected {
                 found.push(format!("{path} {NO_WHOLE_TEXT}"));
             }
         }
-        for (id, texts) in &self.texts {
+        for (id, texts) in self.old_notes() {
             // A copy in staging counts until the next start has put it back or swept it away.
             let mut notes = now.iter().filter(|(path, _)| path.ends_with(".md"));
             if !notes.any(|(_, note)| note.as_ref().is_some_and(|note| texts.contains(&note.text)))
@@ -674,7 +703,7 @@ fn check_meanwhile(vault: &Vault, meanwhile: Meanwhile, expected: &Expected) -> 
             found.push(format!("{id} {NO_WHOLE_TEXT}"));
         }
     }
-    for id in expected.texts.keys() {
+    for (id, _) in expected.old_notes() {
         let is_seen = |notes: &[(String, File)]| notes.iter().any(|(note, _)| note == id);
         if !is_seen(&seen) && !is_seen(&visible(&now)) {
             found.push(format!("{id} is lost"));
@@ -704,6 +733,45 @@ pub fn vaults(name: &str) -> impl Fn() -> Vault + '_ {
 /// What the next start makes of files that a run left, by whether it was killed and whether it said
 /// that it failed.
 type Settled = BTreeMap<(bool, bool, Tree), Vec<String>>;
+
+/// Run `operation` in a vault where `meanwhile` acts before each step, and return what the
+/// operation says and what is then in the vault.
+pub fn run_beside(
+    name: &str,
+    meanwhile: fn(&str),
+    operation: impl Fn(&Vault) -> Result<(), String>,
+) -> (Result<(), String>, Tree, Tree) {
+    let app = Rc::new(tauri::test::mock_app());
+    app.manage(AppState::new(AppConfig::default()));
+    let vault = Vault::new(name, &app);
+    let before = vault.tree();
+    let fault = Fault::Meanwhile(meanwhile);
+    let said = watch(&vault.roots(), fault, false, || operation(&vault)).result;
+    (said, before, vault.tree())
+}
+
+/// Run `operation` in a new folder once for every file step it takes, with that step failing or the
+/// process dying in it, and have `check` look at the folder each time. For what is not in a vault.
+pub fn interrupt(prepare: impl Fn(&Path), operation: impl Fn(&Path), check: impl Fn(&Path, &str)) {
+    let run = |fault| {
+        let folder = std::env::temp_dir().join(format!("interrupt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        prepare(&folder);
+        let roots = [folder.clone()];
+        let steps = watch(&roots, fault, false, || operation(&folder)).steps;
+        (folder, steps)
+    };
+    let (folder, steps) = run(Fault::None);
+    std::fs::remove_dir_all(folder).unwrap();
+    assert!(!steps.is_empty(), "it changes files");
+    for (step, at) in steps.iter().zip(1..) {
+        for (mode, fault) in [("error", Fault::Error(at)), ("kill", Fault::Kill(at))] {
+            let (folder, _) = run(fault);
+            check(&folder, &format!("{mode} at {at} {step}"));
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+    }
+}
 
 /// Run an `operation` that cannot be done, once as it is and then with each of its steps failing or
 /// being the last. It has to say `why`, and to leave the vault as it was. An app that dies may
@@ -745,14 +813,15 @@ pub fn refused(
 
 /// Sweep `operation`, after `prepare` has set the vault up for it, and hold what it finds against
 /// `known`. Each note has to keep its permissions and its whole old text, or have a whole one of
-/// `new_texts`, and nothing in `known` can excuse it. Set `SWEEP_PRINT` to see every case.
+/// `new_texts`, and nothing in `known` can excuse it. Returns the vault as it is when no step
+/// fails. Set `SWEEP_PRINT` to see every case.
 pub fn sweep(
     name: &str,
     prepare: impl Fn(&Vault),
     operation: impl Fn(&Vault) -> Result<(), String>,
     new_texts: &[NewText],
     known: &[Known],
-) {
+) -> Tree {
     let vaults = vaults(name);
     let vault = vaults();
     prepare(&vault);
@@ -864,4 +933,5 @@ pub fn sweep(
             known.why,
         );
     }
+    expected.after
 }

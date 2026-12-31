@@ -25,7 +25,10 @@ const EINVAL: c_int = 22;
 const ENOSPC: c_int = 28;
 const AT_FDCWD: c_int = -100;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+/// What another program does before a step, and whether that step then fails.
+pub type Act = fn(&str) -> bool;
+
+#[derive(Clone, Copy, Debug)]
 pub enum Fault {
     None,
     /// Step n fails with an I/O error, or for a write with a full disk after half of the bytes.
@@ -33,6 +36,10 @@ pub enum Fault {
     /// The process dies in step n: that step and all later ones do nothing, except that a write
     /// leaves half of its bytes.
     Kill(usize),
+    /// Another program does this right before each step, which it is told of.
+    Meanwhile(fn(&str)),
+    /// As `Meanwhile`, and a step can also fail with an I/O error.
+    MeanwhileFailing(Act),
 }
 
 /// The bytes and the permissions of the files under the watched roots: `None` for a directory.
@@ -228,6 +235,17 @@ fn turn(what: &str, paths: &[Option<PathBuf>]) -> Turn {
             Fault::Error(at) if at == watch.steps.len() => Turn::Fail,
             Fault::Kill(at) if at == watch.steps.len() && half => Turn::Half,
             Fault::Kill(at) if at <= watch.steps.len() => Turn::Fail,
+            Fault::Meanwhile(act) => {
+                act(watch.steps.last().expect("just added"));
+                if apart {
+                    Turn::Refuse(EXDEV)
+                } else {
+                    Turn::Go(true)
+                }
+            }
+            Fault::MeanwhileFailing(act) if act(watch.steps.last().expect("just added")) => {
+                Turn::Fail
+            }
             _ if apart => Turn::Refuse(EXDEV),
             _ => Turn::Go(true),
         }
@@ -405,7 +423,9 @@ unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: usize) -> is
 unsafe extern "C" fn fsync(fd: c_int) -> c_int {
     let real = real!(fsync: unsafe extern "C" fn(c_int) -> c_int);
     let turn = if WATCHING.get() {
-        turn("flush", &[path_of_fd(fd)])
+        let path = path_of_fd(fd);
+        let is_folder = path.as_deref().is_some_and(Path::is_dir);
+        turn(if is_folder { "flush folder" } else { "flush" }, &[path])
     } else {
         Turn::Go(false)
     };
@@ -416,7 +436,11 @@ unsafe extern "C" fn fsync(fd: c_int) -> c_int {
             done(true);
             0
         }
-        Turn::Fail | Turn::Half | Turn::Refuse(_) => {
+        Turn::Refuse(error) => {
+            set_errno(error);
+            -1
+        }
+        Turn::Fail | Turn::Half => {
             set_errno(EIO);
             -1
         }

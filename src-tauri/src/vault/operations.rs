@@ -1,3 +1,4 @@
+use crate::durable::Readers;
 use crate::types::{
     NoteContent, NoteEntry, NoteMeta, NoteTitleEntry, NotebookEntry, TrashContents,
     TrashNotebookEntry, VaultState,
@@ -9,8 +10,8 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 use walkdir::WalkDir;
@@ -117,6 +118,10 @@ fn safe_child_name(name: &str) -> Result<&str, String> {
     {
         return Err("Name must not contain path separators".to_string());
     }
+    // Windows drops them, so the folder would get another name than the one recorded for it.
+    if cfg!(windows) && name.ends_with(['.', ' ']) {
+        return Err("Name must not end with a full stop or a space".to_string());
+    }
     Ok(name)
 }
 
@@ -136,8 +141,16 @@ pub fn ensure_vault_structure(vault_path: &str) -> Result<(), String> {
 
     let gitignore_path = hn_dir.join(".gitignore");
     if !gitignore_path.exists() {
-        fs::write(&gitignore_path, "trash/\nindex.json\nstate.json\n")
-            .map_err(|e| e.to_string())?;
+        match crate::durable::create(
+            &gitignore_path,
+            b"trash/\nindex.json\nstate.json\n",
+            &Readers::Default,
+        ) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                return Err(error.to_string())
+            }
+            _ => {}
+        }
     }
 
     Ok(())
@@ -754,7 +767,7 @@ fn preserve_draft(note: &Path, requested: Option<&str>, raw: &[u8]) -> Result<Pa
         return Ok(copy);
     }
     // The copy is as private as the note.
-    let permissions = crate::durable::permissions_of(note).map_err(|error| error.to_string())?;
+    let readers = Readers::of(note).map_err(|error| error.to_string())?;
     let folder = note.parent().ok_or("Note has no folder")?;
     create_folders_durable(folder)?;
     let stem = note
@@ -769,7 +782,7 @@ fn preserve_draft(note: &Path, requested: Option<&str>, raw: &[u8]) -> Result<Pa
             Utc::now().format("%Y%m%d-%H%M%S")
         );
         let copy = folder.join(name);
-        match write_new_file_durable(&copy, raw, permissions.as_ref()) {
+        match crate::durable::create(&copy, raw, &readers) {
             Ok(()) => return Ok(copy),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
@@ -807,7 +820,7 @@ fn create_folders_durable(folder: &Path) -> Result<(), String> {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.to_string()),
         }
-        sync_parent_directory(folder).map_err(|error| error.to_string())?;
+        crate::durable::sync_folder_of(folder).map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -855,16 +868,6 @@ pub fn create_note(
     let requested_dir = Path::new(vault_path).join(safe_relative_path(notebook_relative)?);
     let dir = ensure_vault_content_dir(vault_path, &requested_dir)?;
 
-    let filename = note_file_stem(title);
-    let mut file_path = dir.join(format!("{}.md", filename));
-
-    // Deduplicate filename
-    let mut counter = 1;
-    while file_path.exists() {
-        file_path = dir.join(format!("{} {}.md", filename, counter));
-        counter += 1;
-    }
-
     let now = Utc::now();
     let meta = NoteMeta {
         id: Uuid::new_v4().to_string(),
@@ -878,7 +881,11 @@ pub fn create_note(
     };
 
     let raw = frontmatter::update_note_raw(&meta, "\n");
-    fs::write(&file_path, raw).map_err(|e| e.to_string())?;
+    let file_path = create_file(
+        &dir,
+        &format!("{}.md", note_file_stem(title)),
+        raw.as_bytes(),
+    )?;
 
     let vault_root = Path::new(vault_path);
     let relative = crate::vault::path::to_portable_string(
@@ -896,8 +903,8 @@ pub fn create_note(
 
 /// Write a fully formed web clipping in one file-creation operation.
 ///
-/// Fetching and extraction happen before this function is called. A write failure removes the
-/// newly-created file, so a failed clipping never leaves a blank or partial note behind.
+/// Fetching and extraction happen before this function is called, and a file gets its name once it
+/// is whole, so a failed clipping never leaves a blank or partial note behind.
 pub fn create_web_clipping(
     vault_path: &str,
     notebook_relative: &str,
@@ -911,7 +918,6 @@ pub fn create_web_clipping(
     })?;
     let requested_dir = Path::new(vault_path).join(safe_relative_path(notebook_relative)?);
     let dir = ensure_vault_content_dir(vault_path, &requested_dir)?;
-    let filename = note_file_stem(title);
     let now = Utc::now();
     let meta = NoteMeta {
         id: Uuid::new_v4().to_string(),
@@ -925,39 +931,42 @@ pub fn create_web_clipping(
     };
     let raw = frontmatter::update_note_raw(&meta, markdown);
 
-    for counter in 0.. {
-        let suffix = if counter == 0 {
-            String::new()
-        } else {
-            format!(" {counter}")
-        };
-        let file_path = dir.join(format!("{filename}{suffix}.md"));
-        let mut file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&file_path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.to_string()),
-        };
-        if let Err(error) = file.write_all(raw.as_bytes()).and_then(|_| file.sync_all()) {
-            drop(file);
-            let _ = fs::remove_file(&file_path);
-            return Err(error.to_string());
-        }
+    let file_path = create_file(
+        &dir,
+        &format!("{}.md", note_file_stem(title)),
+        raw.as_bytes(),
+    )?;
 
-        let vault_root = Path::new(vault_path);
-        let relative = crate::vault::path::to_portable_string(
-            file_path.strip_prefix(vault_root).unwrap_or(&file_path),
-        );
-        return Ok(NoteEntry {
-            path: file_path.to_string_lossy().to_string(),
-            relative_path: relative,
-            meta,
-            preview: markdown.lines().next().unwrap_or_default().to_string(),
-            unread: false,
+    let vault_root = Path::new(vault_path);
+    let relative = crate::vault::path::to_portable_string(
+        file_path.strip_prefix(vault_root).unwrap_or(&file_path),
+    );
+    Ok(NoteEntry {
+        path: file_path.to_string_lossy().to_string(),
+        relative_path: relative,
+        meta,
+        preview: markdown.lines().next().unwrap_or_default().to_string(),
+        unread: false,
+    })
+}
+
+/// Create a file under the first name that is free: `a.md`, `a 1.md`, `a 2.md` and so on. For
+/// something new, which anybody can read who can read any new file.
+fn create_file(dir: &Path, name: &str, data: &[u8]) -> Result<PathBuf, String> {
+    let (stem, extension) = name.split_at(name.rfind('.').unwrap_or(name.len()));
+    for counter in 0.. {
+        let path = dir.join(match counter {
+            0 => name.to_string(),
+            _ => format!("{stem} {counter}{extension}"),
         });
+        // Only saves work: it also says no when it could not look.
+        if path.exists() {
+            continue;
+        }
+        match crate::durable::create(&path, data, &Readers::Default) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            written => return written.map(|()| path).map_err(|error| error.to_string()),
+        }
     }
     unreachable!("the unbounded filename collision loop always returns")
 }
@@ -970,6 +979,7 @@ pub fn duplicate_note(path: &str, vault_path: &str) -> Result<NoteEntry, String>
         .parent()
         .ok_or_else(|| "Note has no parent directory".to_string())?;
     let raw = fs::read_to_string(src).map_err(|e| e.to_string())?;
+    let readers = Readers::of(src).map_err(|error| error.to_string())?;
     let filename = src
         .file_name()
         .unwrap_or_default()
@@ -978,31 +988,38 @@ pub fn duplicate_note(path: &str, vault_path: &str) -> Result<NoteEntry, String>
     let (mut meta, body) = frontmatter::parse_note(&raw, &filename);
     let source_title = meta.title.clone();
     let base_title = format!("{} copy", source_title.trim_end());
-    let mut copy_title = base_title.clone();
-    let mut copy_number = 2;
     // The number goes after the capped stem, not into the title before capping: on a long title
     // the cap would cut it off again, and every candidate would be the same taken name.
     let stem = note_file_stem(&base_title);
-    let mut copy_path = parent.join(format!("{stem}.md"));
-
-    while copy_path.exists() {
-        copy_title = format!("{} {}", base_title, copy_number);
-        copy_path = parent.join(format!("{stem} {copy_number}.md"));
-        copy_number += 1;
-    }
 
     let now = Utc::now();
     meta.id = Uuid::new_v4().to_string();
-    meta.title = copy_title;
     meta.pinned = false;
     meta.created = now;
     meta.modified = now;
 
-    let body = retitle_leading_heading(&body, &source_title, &meta.title);
-    let copy_raw = frontmatter::merge_frontmatter(&raw, &meta, &body);
-    fs::write(&copy_path, copy_raw).map_err(|e| e.to_string())?;
-
-    read_note_entry(&copy_path, Path::new(vault_path))
+    for copy_number in 1.. {
+        let (copy_title, copy_path) = match copy_number {
+            1 => (base_title.clone(), parent.join(format!("{stem}.md"))),
+            _ => (
+                format!("{base_title} {copy_number}"),
+                parent.join(format!("{stem} {copy_number}.md")),
+            ),
+        };
+        if copy_path.exists() {
+            continue;
+        }
+        meta.title = copy_title;
+        let body = retitle_leading_heading(&body, &source_title, &meta.title);
+        let copy_raw = frontmatter::merge_frontmatter(&raw, &meta, &body);
+        match crate::durable::create(&copy_path, copy_raw.as_bytes(), &readers) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            written => written.map_err(|error| error.to_string())?,
+        }
+        let written = fs::metadata(&copy_path).ok();
+        return read_note_entry_from_str(&copy_raw, &copy_path, Path::new(vault_path), written);
+    }
+    unreachable!("the unbounded filename collision loop always returns")
 }
 
 fn retitle_leading_heading(body: &str, old_title: &str, new_title: &str) -> String {
@@ -1088,40 +1105,6 @@ pub(crate) fn content_sha256(content: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
-}
-
-/// Create a file that nobody ever sees a part of, with these permissions or those that any new file
-/// gets. Fails with `AlreadyExists` if there is one.
-fn write_new_file_durable(
-    path: &Path,
-    content: &[u8],
-    permissions: Option<&fs::Permissions>,
-) -> std::io::Result<()> {
-    let temporary = path.with_file_name(crate::durable::temporary_name());
-    let written = match permissions {
-        Some(permissions) => crate::durable::create_private(&temporary)
-            .and_then(|file| file.set_permissions(permissions.clone()).map(|_| file)),
-        None => fs::File::create_new(&temporary),
-    }
-    .and_then(|mut file| file.write_all(content).and_then(|_| file.sync_all()))
-    .and_then(|_| crate::durable::publish_new(&temporary, path));
-    if let Err(error) = written {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
-    sync_parent_directory(path).inspect_err(|_| {
-        let _ = fs::remove_file(path);
-    })
-}
-
-#[cfg(unix)]
-fn sync_parent_directory(path: &Path) -> std::io::Result<()> {
-    File::open(path.parent().unwrap_or_else(|| Path::new(".")))?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_parent_directory(_path: &Path) -> std::io::Result<()> {
-    Ok(())
 }
 
 fn ensure_file_identity(
@@ -1301,7 +1284,7 @@ fn delete_note_inner(
             "the note in Trash",
         )
         .and_then(|_| {
-            write_new_file_durable(&manifest_path, &manifest_data, None)
+            crate::durable::create(&manifest_path, &manifest_data, &Readers::Default)
                 .map_err(|error| error.to_string())
         })
         .and_then(|_| {
@@ -1341,26 +1324,32 @@ pub fn delete_notebook(vault_path: &str, notebook_path: &str) -> Result<(), Stri
     let trash_dir = helixnotes_dir(vault_path).join("trash");
     fs::create_dir_all(&trash_dir).map_err(|e| e.to_string())?;
 
-    let dirname = src
+    let mut dirname = src
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
 
     let timestamp = Utc::now().format("%Y%m%d%H%M%S%3f");
+    // A name can have 255 bytes, and the time and `.meta` go around this one. The record has it whole.
+    while dirname.len() > 232 {
+        dirname.pop();
+    }
     let trash_name = format!("{}_{}", timestamp, dirname);
     let dest = trash_dir.join(&trash_name);
 
-    // Save original relative path in a sidecar .meta file for restore
-    let relative = src
-        .strip_prefix(vault_path)
-        .unwrap_or(src)
-        .to_string_lossy()
-        .to_string();
+    // Restore reads where the notebook was from here. The notebook path is a real one, so it is not
+    // below a vault that was opened through a symlink.
+    let vault = canonicalize_path(Path::new(vault_path), "vault path")?;
+    let relative = crate::vault::path::to_portable_string(
+        src.strip_prefix(&vault)
+            .map_err(|error| error.to_string())?,
+    );
     let meta_path = trash_dir.join(format!("{}.meta", trash_name));
-    let _ = fs::write(&meta_path, &relative);
+    crate::durable::create(&meta_path, relative.as_bytes(), &Readers::Default)
+        .map_err(|error| format!("Could not record where the notebook was: {error}"))?;
 
-    fs::rename(src, dest).map_err(|error| {
+    crate::durable::rename_new(src, &dest).map_err(|error| {
         let _ = fs::remove_file(&meta_path);
         crate::durable::explain_rename(&error)
     })
@@ -1570,6 +1559,7 @@ struct RewrittenNote {
 
 /// The notes whose links were changed, to put back if a later step fails.
 struct WikilinkUpdate {
+    vault_root: PathBuf,
     notes: Vec<RewrittenNote>,
 }
 
@@ -1586,7 +1576,9 @@ impl WikilinkUpdate {
         for note in self.notes.iter().rev() {
             let restored = match fs::read_to_string(&note.path) {
                 Ok(text) if text == note.before => Ok(()),
-                Ok(text) if text == note.after => replace_linked_note(&note.path, &note.before),
+                Ok(text) if text == note.after => {
+                    replace_linked_note(&self.vault_root, &note.path, &note.before)
+                }
                 Ok(_) => Err("it was changed by another writer, so it was kept".to_string()),
                 Err(error) => Err(error.to_string()),
             };
@@ -1606,10 +1598,13 @@ impl WikilinkUpdate {
 }
 
 /// Replace a note whose links change, so that it is only ever its old or its new text. A symlink
-/// stays one, and the note it names is replaced. A read-only note is refused on every platform:
-/// replacing a file needs no write permission on it on Unix.
-fn replace_linked_note(path: &Path, text: &str) -> Result<(), String> {
+/// stays one, and the note it names is replaced, but only inside the vault. A read-only note is
+/// refused on every platform: replacing a file needs no write permission on it on Unix.
+fn replace_linked_note(vault_root: &Path, path: &Path, text: &str) -> Result<(), String> {
     let target = canonicalize_path(path, "linked note")?;
+    if !crate::vault::path::is_inside(&target, vault_root).map_err(|error| error.to_string())? {
+        return Err("the note is outside the vault".to_string());
+    }
     let metadata = fs::metadata(&target).map_err(|error| error.to_string())?;
     if metadata.permissions().readonly() {
         return Err("the note is read-only".to_string());
@@ -1658,18 +1653,6 @@ fn linking_notes(vault_path: &str) -> Result<Vec<PathBuf>, String> {
 /// Update the wikilinks to a note that was renamed or moved, in every note of the vault. On an
 /// error every note it had already changed has its old text again, or the error starts with
 /// "Repair required".
-fn update_wikilinks_after_rename(
-    vault_path: &str,
-    old_path: &str,
-    new_path: &str,
-    old_title: &str,
-    new_title: &str,
-) -> Result<WikilinkUpdate, String> {
-    update_wikilinks_after_rename_with_fault(
-        vault_path, old_path, new_path, old_title, new_title, None,
-    )
-}
-
 fn update_wikilinks_after_rename_with_fault(
     vault_path: &str,
     old_path: &str,
@@ -1714,21 +1697,8 @@ fn update_wikilinks_after_rename_with_fault(
             .unwrap_or(false)
     });
 
-    let mut update = WikilinkUpdate { notes: Vec::new() };
-    let undo = |update: WikilinkUpdate, error: String| match update.rollback() {
-        Ok(()) => error,
-        Err(rollback_error) => format!("Repair required: {error}. {rollback_error}"),
-    };
-    for path in note_paths {
-        let content = match fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(error) => {
-                let error = format!("Could not read links in {}: {error}", path.display());
-                return Err(undo(update, error));
-            }
-        };
-
-        let mut result = content.clone();
+    let relink = |content: &str| {
+        let mut result = content.to_string();
 
         // Notes are saved as markdown with [[ref]] or [[ref|display]] syntax.
         // Update all wikilink forms that reference the renamed note:
@@ -1749,11 +1719,6 @@ fn update_wikilinks_after_rename_with_fault(
         // Path-based rules are always safe (paths are unique).
         if old_rel_ref != new_rel_ref {
             // 4. Path-based ref: [[folder/Old Name]] → [[folder/New Name]]
-            result = result.replace(
-                &format!("[[{}]]", old_rel_ref),
-                &format!("[[{}]]", new_rel_ref),
-            );
-
             // 5. Path-based ref with alias: [[folder/Old Name|display]] → [[folder/New Name|display]]
             //    Also update the alias if it matches the old title.
             //    e.g. [[folder/Old Name|Old Title]] → [[folder/New Name|New Title]]
@@ -1764,17 +1729,82 @@ fn update_wikilinks_after_rename_with_fault(
                 );
             }
             // For aliases that DON'T match the old title, just update the ref part
-            result = result.replace(
-                &format!("[[{}|", old_rel_ref),
-                &format!("[[{}|", new_rel_ref),
-            );
+            result = replace_path_refs(&result, &old_rel_ref, &new_rel_ref);
         }
+        result
+    };
+    rewrite_linking_notes(vault_path, note_paths, relink, fail_on_write)
+}
 
+/// Point the wikilinks that name a note by its path to its new path, with or without an alias.
+fn replace_path_refs(content: &str, old_ref: &str, new_ref: &str) -> String {
+    content
+        .replace(&format!("[[{old_ref}]]"), &format!("[[{new_ref}]]"))
+        .replace(&format!("[[{old_ref}|"), &format!("[[{new_ref}|"))
+}
+
+/// Update the wikilinks that name a note of a moved notebook by its path, in one pass over the
+/// vault. `notes` are relative to the notebook. An error leaves the links as it does for one note.
+fn update_wikilinks_after_notebook_move(
+    vault_path: &str,
+    old_relative: &str,
+    new_relative: &str,
+    notes: &[PathBuf],
+) -> Result<WikilinkUpdate, String> {
+    let into_notebook = format!("[[{old_relative}/");
+    let relink = |content: &str| {
+        // Most notes hold no such link, and a notebook can hold many notes.
+        if !content.contains(&into_notebook) {
+            return content.to_string();
+        }
+        notes.iter().fold(content.to_string(), |content, note| {
+            let note = crate::vault::path::to_portable_string(&note.with_extension(""));
+            replace_path_refs(
+                &content,
+                &format!("{old_relative}/{note}"),
+                &format!("{new_relative}/{note}"),
+            )
+        })
+    };
+    rewrite_linking_notes(vault_path, linking_notes(vault_path)?, relink, None)
+}
+
+/// Replace each note that `relink` changes. A note outside the vault, which a symlink shows in it, is
+/// left as it is, because the app writes to nothing there. On an error every note it had already changed has its
+/// old text again, or the error starts with "Repair required".
+fn rewrite_linking_notes(
+    vault_path: &str,
+    note_paths: Vec<PathBuf>,
+    relink: impl Fn(&str) -> String,
+    fail_on_write: Option<usize>,
+) -> Result<WikilinkUpdate, String> {
+    let mut update = WikilinkUpdate {
+        vault_root: canonicalize_path(Path::new(vault_path), "vault path")?,
+        notes: Vec::new(),
+    };
+    let undo = |update: WikilinkUpdate, error: String| match update.rollback() {
+        Ok(()) => error,
+        Err(rollback_error) => format!("Repair required: {error}. {rollback_error}"),
+    };
+    for path in note_paths {
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) => {
+                let error = format!("Could not read links in {}: {error}", path.display());
+                return Err(undo(update, error));
+            }
+        };
+        let result = relink(&content);
         if result != content {
+            if crate::vault::path::is_inside(&path, &update.vault_root).is_ok_and(|inside| !inside)
+            {
+                log::warn!("Links in {path:?} stay as they are: the note is outside the vault");
+                continue;
+            }
             let written = if fail_on_write == Some(update.notes.len()) {
                 Err("injected backlink write failure".to_string())
             } else {
-                replace_linked_note(&path, &result)
+                replace_linked_note(&update.vault_root, &path, &result)
             };
             if let Err(error) = written {
                 let error = format!("Could not update links in {}: {error}", path.display());
@@ -1877,18 +1907,30 @@ fn rollback_owned_note_relocation(
     )
 }
 
-pub fn rename_notebook(vault_path: &str, path: &str, new_name: &str) -> Result<String, String> {
-    let validated = ensure_notebook_path(vault_path, Path::new(path))?;
-    reject_category_root(vault_path, validated.as_path(), "renamed")?;
-    let src = validated.as_path();
-
-    let new_path = src.parent().unwrap().join(safe_child_name(new_name)?);
-    if new_path.exists() {
+/// Give a notebook another name, which moves it within its folder. Its notes keep their text.
+pub fn rename_notebook_with_active(
+    vault_path: &str,
+    path: &str,
+    new_name: &str,
+    active_note_path: Option<&str>,
+) -> Result<MoveNotebookOutcome, String> {
+    let src = ensure_notebook_path(vault_path, Path::new(path))?;
+    reject_category_root(vault_path, &src, "renamed")?;
+    let parent = src.parent().ok_or("Notebook has no parent folder")?;
+    let dest = parent.join(safe_child_name(new_name)?);
+    if is_taken(&src, &dest) {
         return Err("A notebook with that name already exists".to_string());
     }
+    relocate_notebook(vault_path, &src, &dest, None, active_note_path)
+}
 
-    fs::rename(src, &new_path).map_err(|e| e.to_string())?;
-    Ok(new_path.to_string_lossy().to_string())
+/// Whether another file or folder has the name that `src` is to get. Where case makes no
+/// difference, a name that only changes in case is that of `src` itself.
+fn is_taken(src: &Path, dest: &Path) -> bool {
+    let only_case_changes = dest != src
+        && dest.to_string_lossy().to_lowercase() == src.to_string_lossy().to_lowercase()
+        && same_file::is_same_file(src, dest).unwrap_or(false);
+    dest.exists() && !only_case_changes
 }
 
 #[derive(Debug, Clone)]
@@ -2242,7 +2284,9 @@ pub fn file_unfiled_note(
 /// folders. They are fixed by the method, so protecting them here covers every caller
 /// rather than relying on the UI to hide the option.
 fn reject_category_root(vault_path: &str, target: &Path, verb: &str) -> Result<(), String> {
-    let relative = match target.strip_prefix(Path::new(vault_path)) {
+    // `target` has its symlinks resolved.
+    let vault = canonicalize_path(Path::new(vault_path), "vault path")?;
+    let relative = match target.strip_prefix(vault) {
         Ok(rel) => rel.to_string_lossy().to_string(),
         Err(_) => return Ok(()),
     };
@@ -2266,20 +2310,8 @@ pub fn move_notebook_with_active(
     dest_parent: &str,
     active_note_path: Option<&str>,
 ) -> Result<MoveNotebookOutcome, String> {
-    let validated = ensure_notebook_path(vault_path, Path::new(notebook_path))?;
-    reject_category_root(vault_path, validated.as_path(), "moved")?;
-    let src = validated.as_path().to_path_buf();
-    let active_relative = active_note_path
-        .map(|active_path| {
-            let active = ensure_note_path(vault_path, Path::new(active_path))?;
-            active
-                .as_path()
-                .strip_prefix(&src)
-                .map(Path::to_path_buf)
-                .map_err(|_| "Active note is not inside the notebook being moved".to_string())
-        })
-        .transpose()?;
-
+    let src = ensure_notebook_path(vault_path, Path::new(notebook_path))?;
+    reject_category_root(vault_path, &src, "moved")?;
     let (dest_parent_path, destination_category) =
         ensure_para_destination_dir(vault_path, Path::new(dest_parent))?;
 
@@ -2288,8 +2320,7 @@ pub fn move_notebook_with_active(
         return Err("Notebook is already in that location".to_string());
     }
 
-    let dir_name = src.file_name().unwrap_or_default();
-    let dest = dest_parent_path.join(dir_name);
+    let dest = dest_parent_path.join(src.file_name().unwrap_or_default());
 
     // Prevent moving into itself or a descendant
     if dest.starts_with(&src) {
@@ -2299,56 +2330,73 @@ pub fn move_notebook_with_active(
     if dest.exists() {
         return Err("A notebook with that name already exists in the destination".to_string());
     }
+    let category = Some(destination_category);
+    relocate_notebook(vault_path, &src, &dest, category, active_note_path)
+}
+
+/// Move the notebook `src` to `dest` with everything that names it or its notes by path: links,
+/// Quick Access and icons. Its notes are filed under `category`, if there is one. A failure puts
+/// all of it back.
+fn relocate_notebook(
+    vault_path: &str,
+    src: &Path,
+    dest: &Path,
+    category: Option<ParaCategory>,
+    active_note_path: Option<&str>,
+) -> Result<MoveNotebookOutcome, String> {
+    // `src` has its symlinks resolved, so the vault it is compared with has to as well.
+    let vault = canonicalize_path(Path::new(vault_path), "vault path")?;
+    let vault_path = vault.to_str().ok_or("Vault path is not valid UTF-8")?;
+    let relative_to_vault = |path: &Path| {
+        path.strip_prefix(&vault)
+            .map(crate::vault::path::to_portable_string)
+            .map_err(|_| "Notebook must stay inside the active vault".to_string())
+    };
+    let old_relative = relative_to_vault(src)?;
+    let new_relative = relative_to_vault(dest)?;
+    let active_relative = active_note_path
+        .map(|active_path| {
+            ensure_note_path(vault_path, Path::new(active_path))?
+                .strip_prefix(src)
+                .map(Path::to_path_buf)
+                .map_err(|_| "Active note is not inside the notebook being moved".to_string())
+        })
+        .transpose()?;
 
     let mut notes = Vec::new();
-    for entry in WalkDir::new(&src).sort_by_file_name() {
+    let mut rewrites = Vec::new();
+    for entry in WalkDir::new(src).sort_by_file_name() {
         let entry = entry.map_err(|error| format!("Could not scan notebook: {error}"))?;
         let path = entry.path();
         if !is_walked_note(&entry)? {
             continue;
         }
+        let relative_path = path
+            .strip_prefix(src)
+            .map_err(|error| error.to_string())?
+            .to_path_buf();
+        notes.push(relative_path.clone());
+        let Some(category) = category else { continue };
         let before = fs::read(path)
             .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
         let raw = std::str::from_utf8(&before)
             .map_err(|error| format!("{} is not valid UTF-8: {error}", path.display()))?;
-        let after = frontmatter::set_category(raw, destination_category)?.into_bytes();
-        let filename = path.file_name().unwrap_or_default().to_string_lossy();
-        let title = frontmatter::extract_title(raw)
-            .unwrap_or_else(|| frontmatter::filename_to_title(&filename));
-        let relative = path
-            .strip_prefix(&src)
-            .map_err(|error| error.to_string())?
-            .to_path_buf();
-        notes.push(NotebookMoveNote {
-            source_path: path.to_path_buf(),
-            relative_path: relative,
+        let after = frontmatter::set_category(raw, category)?.into_bytes();
+        rewrites.push(crate::vault::relocation::DirectoryRewrite {
+            relative_path,
             before,
             after,
-            title,
         });
     }
-    preflight_wikilink_reads(vault_path, &src)?;
+    preflight_wikilink_reads(vault_path, src)?;
 
     let mut quick_access = load_quick_access_entries(vault_path)?;
     let original_quick_access = quick_access.clone();
-    let old_relative = src
-        .strip_prefix(vault_path)
-        .map_err(|_| "Notebook must stay inside the active vault".to_string())?
-        .to_string_lossy()
-        .replace('\\', "/");
-    let new_relative = dest
-        .strip_prefix(vault_path)
-        .map_err(|_| "Notebook destination escaped the active vault".to_string())?
-        .to_string_lossy()
-        .replace('\\', "/");
     let old_prefix = format!("{old_relative}/");
     let mut quick_access_changed = false;
     for entry in &mut quick_access {
-        if entry.relative_path.starts_with(&old_prefix) {
-            entry.relative_path = format!(
-                "{new_relative}/{}",
-                &entry.relative_path[old_prefix.len()..]
-            );
+        if let Some(rest) = entry.relative_path.strip_prefix(&old_prefix) {
+            entry.relative_path = format!("{new_relative}/{rest}");
             quick_access_changed = true;
         }
     }
@@ -2357,51 +2405,41 @@ pub fn move_notebook_with_active(
     let updated_icons = remap_notebook_icons(&original_icons, &old_relative, &new_relative);
     let icons_changed = updated_icons != original_icons;
 
-    let rewrites = notes
-        .iter()
-        .map(|note| crate::vault::relocation::DirectoryRewrite {
-            relative_path: note.relative_path.clone(),
-            before: note.before.clone(),
-            after: note.after.clone(),
-        })
-        .collect();
     let mut transaction =
-        crate::vault::relocation::relocate_directory(Path::new(vault_path), &src, &dest, rewrites)?;
+        crate::vault::relocation::relocate_directory(&vault, src, dest, rewrites)?;
     if let Err(error) = transaction.forget_record() {
         let rollback = transaction.rollback().err().into_iter().collect();
         return Err(notebook_move_failure(error, rollback, false));
     }
 
-    let mut link_updates = Vec::new();
-    for note in &notes {
-        let new_path = dest.join(&note.relative_path);
-        match update_wikilinks_after_rename(
-            vault_path,
-            &note.source_path.to_string_lossy(),
-            &new_path.to_string_lossy(),
-            &note.title,
-            &note.title,
-        ) {
-            Ok(update) => link_updates.push(update),
-            Err(error) => {
-                let rollback = rollback_notebook_move(
-                    vault_path,
-                    transaction,
-                    &link_updates,
-                    &original_quick_access,
-                    &original_icons,
-                );
-                return Err(notebook_move_failure(error, rollback, false));
-            }
+    let link_update = match update_wikilinks_after_notebook_move(
+        vault_path,
+        &old_relative,
+        &new_relative,
+        &notes,
+    ) {
+        Ok(update) => update,
+        Err(error) => {
+            let rollback = rollback_notebook_move(
+                vault_path,
+                transaction,
+                &WikilinkUpdate {
+                    vault_root: vault.clone(),
+                    notes: Vec::new(),
+                },
+                &original_quick_access,
+                &original_icons,
+            );
+            return Err(notebook_move_failure(error, rollback, false));
         }
-    }
+    };
 
     if quick_access_changed {
         if let Err(error) = save_quick_access_entries(vault_path, &quick_access) {
             let rollback = rollback_notebook_move(
                 vault_path,
                 transaction,
-                &link_updates,
+                &link_update,
                 &original_quick_access,
                 &original_icons,
             );
@@ -2417,7 +2455,7 @@ pub fn move_notebook_with_active(
             let rollback = rollback_notebook_move(
                 vault_path,
                 transaction,
-                &link_updates,
+                &link_update,
                 &original_quick_access,
                 &original_icons,
             );
@@ -2442,7 +2480,7 @@ pub fn move_notebook_with_active(
                     let rollback = rollback_notebook_move(
                         vault_path,
                         transaction,
-                        &link_updates,
+                        &link_update,
                         &original_quick_access,
                         &original_icons,
                     );
@@ -2461,14 +2499,6 @@ pub fn move_notebook_with_active(
         path: dest.to_string_lossy().to_string(),
         active_note,
     })
-}
-
-struct NotebookMoveNote {
-    source_path: PathBuf,
-    relative_path: PathBuf,
-    before: Vec<u8>,
-    after: Vec<u8>,
-    title: String,
 }
 
 fn notebook_move_failure(
@@ -2495,19 +2525,20 @@ fn remap_notebook_icons(
     let old_key = normalize_notebook_icon_key(old_relative);
     let new_key = normalize_notebook_icon_key(new_relative);
     let old_prefix = format!("{old_key}/");
-    icons
-        .iter()
-        .map(|(key, value)| {
-            let key = if key == &old_key {
-                new_key.clone()
-            } else if key.starts_with(&old_prefix) {
-                format!("{new_key}/{}", &key[old_prefix.len()..])
-            } else {
-                key.clone()
-            };
-            (key, value.clone())
-        })
-        .collect()
+    let (moved, mut remapped): (
+        std::collections::HashMap<_, _>,
+        std::collections::HashMap<_, _>,
+    ) = icons
+        .clone()
+        .into_iter()
+        .partition(|(key, _)| *key == old_key || key.starts_with(&old_prefix));
+    // Last, because a deleted notebook can have left an icon under the new name.
+    remapped.extend(
+        moved
+            .into_iter()
+            .map(|(key, value)| (format!("{new_key}{}", &key[old_key.len()..]), value)),
+    );
+    remapped
 }
 
 fn save_notebook_icons(
@@ -2525,15 +2556,13 @@ fn save_notebook_icons(
 fn rollback_notebook_move(
     vault_path: &str,
     transaction: crate::vault::relocation::DirectoryRelocation,
-    link_updates: &[WikilinkUpdate],
+    link_update: &WikilinkUpdate,
     quick_access: &[QuickAccessEntry],
     icons: &std::collections::HashMap<String, String>,
 ) -> Vec<String> {
     let mut failures = Vec::new();
-    for update in link_updates.iter().rev() {
-        if let Err(error) = update.rollback() {
-            failures.push(error);
-        }
+    if let Err(error) = link_update.rollback() {
+        failures.push(error);
     }
     if let Err(error) = transaction.rollback() {
         failures.push(error);
@@ -2827,7 +2856,7 @@ fn restore_note_inner(
     if manifest.is_some() {
         // Too late to take the restore back, and a power cut could only bring back metadata for a
         // note that is no longer in Trash.
-        if let Err(error) = sync_parent_directory(&manifest_path) {
+        if let Err(error) = crate::durable::sync_folder_of(&manifest_path) {
             log::warn!("Could not sync the removal of Trash restore metadata: {error}");
         }
     }
@@ -2851,7 +2880,7 @@ pub fn restore_notebook(vault_path: &str, trash_path: &str) -> Result<String, St
     let meta_path = src
         .with_extension("")
         .with_file_name(format!("{}.meta", dirname));
-    let relative = if let Ok(original) = fs::read_to_string(&meta_path) {
+    let relative = if let Some(original) = read_if_present(&meta_path)? {
         original
     } else {
         // Fallback for notebooks trashed before .meta files existed:
@@ -2873,7 +2902,10 @@ pub fn restore_notebook(vault_path: &str, trash_path: &str) -> Result<String, St
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
-    fs::rename(src, &dest).map_err(|error| crate::durable::explain_rename(&error))?;
+    crate::durable::rename_new(src, &dest).map_err(|error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => format!("There is already something at {relative}"),
+        _ => crate::durable::explain_rename(&error),
+    })?;
     // Clean up .meta file
     let _ = fs::remove_file(&meta_path);
     Ok(dest.to_string_lossy().to_string())
@@ -2892,6 +2924,11 @@ pub fn permanent_delete(vault_path: &str, path: &str) -> Result<(), String> {
         None
     };
     if p.is_dir() {
+        // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the user deletes this item of the trash for good"
+        )]
         fs::remove_dir_all(p).map_err(|e| e.to_string())?;
     } else {
         fs::remove_file(p).map_err(|e| e.to_string())?;
@@ -2917,6 +2954,8 @@ pub fn permanent_delete(vault_path: &str, path: &str) -> Result<(), String> {
 pub fn empty_trash(vault_path: &str) -> Result<(), String> {
     let trash_dir = helixnotes_dir(vault_path).join("trash");
     if trash_dir.exists() {
+        // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
+        #[expect(clippy::disallowed_methods, reason = "the user empties the trash")]
         fs::remove_dir_all(&trash_dir).map_err(|e| e.to_string())?;
         fs::create_dir_all(&trash_dir).map_err(|e| e.to_string())?;
     }
@@ -2991,16 +3030,17 @@ pub fn save_attachment(vault_path: &str, name: &str, data: &[u8]) -> Result<Stri
     let attachments_dir = helixnotes_dir(vault_path).join("attachments");
     fs::create_dir_all(&attachments_dir).map_err(|e| e.to_string())?;
 
-    let timestamp = Utc::now().format("%Y%m%d%H%M%S");
-    let safe_name = sanitize_filename(name);
-    let filename = format!("{}_{}", timestamp, safe_name);
-    let dest = attachments_dir.join(&filename);
-
-    fs::write(&dest, data).map_err(|e| e.to_string())?;
+    // Two files pasted at once can have the same name in the same second.
+    let name = format!(
+        "{}_{}",
+        Utc::now().format("%Y%m%d%H%M%S"),
+        sanitize_filename(name)
+    );
+    let path = create_file(&attachments_dir, &name, data)?;
 
     // Return relative path from vault root
-    let relative = format!(".helixnotes/attachments/{}", filename);
-    Ok(relative)
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    Ok(format!(".helixnotes/attachments/{name}"))
 }
 
 pub(crate) fn normalize_notebook_icon_key(path: &str) -> String {
@@ -3070,12 +3110,14 @@ enum StoredQuickAccess {
     Legacy(Vec<String>),
 }
 
-fn quick_access_note_id(vault_path: &str, relative_path: &str) -> Option<String> {
+fn quick_access_note_id(vault_path: &str, relative_path: &str) -> Result<Option<String>, String> {
     let path = Path::new(vault_path).join(relative_path);
-    let raw = fs::read_to_string(&path).ok()?;
-    let filename = path.file_name()?.to_string_lossy();
+    let Some(raw) = read_if_present(&path)? else {
+        return Ok(None);
+    };
+    let filename = path.file_name().unwrap_or_default().to_string_lossy();
     let id = frontmatter::parse_note(&raw, &filename).0.id;
-    (!id.is_empty()).then_some(id)
+    Ok((!id.is_empty()).then_some(id))
 }
 
 fn save_quick_access_entries(vault_path: &str, entries: &[QuickAccessEntry]) -> Result<(), String> {
@@ -3099,17 +3141,17 @@ fn load_quick_access_entries(vault_path: &str) -> Result<Vec<QuickAccessEntry>, 
             "Unsupported Quick Access version: {}",
             file.version
         )),
-        StoredQuickAccess::Legacy(paths) => {
-            let entries = paths
-                .into_iter()
-                .map(|relative_path| QuickAccessEntry {
-                    note_id: quick_access_note_id(vault_path, &relative_path),
-                    relative_path,
-                })
-                .collect::<Vec<_>>();
-            save_quick_access_entries(vault_path, &entries)?;
-            Ok(entries)
-        }
+        // Not saved here: the list is also read in the background, where saving it could undo what a
+        // move has just written. Whoever changes the list next saves it in the current form.
+        StoredQuickAccess::Legacy(paths) => Ok(paths
+            .into_iter()
+            .map(|relative_path| QuickAccessEntry {
+                note_id: quick_access_note_id(vault_path, &relative_path)
+                    .ok()
+                    .flatten(),
+                relative_path,
+            })
+            .collect()),
     }
 }
 
@@ -3120,15 +3162,43 @@ pub fn load_quick_access(vault_path: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-pub fn save_quick_access(vault_path: &str, paths: &[String]) -> Result<(), String> {
+fn save_quick_access(vault_path: &str, paths: &[String]) -> Result<(), String> {
+    let stored = load_quick_access_entries(vault_path)?;
     let entries = paths
         .iter()
-        .map(|relative_path| QuickAccessEntry {
-            note_id: quick_access_note_id(vault_path, relative_path),
-            relative_path: relative_path.clone(),
+        .map(|relative_path| {
+            let known = stored
+                .iter()
+                .find(|entry| entry.relative_path == *relative_path);
+            let note_id = match (quick_access_note_id(vault_path, relative_path), known) {
+                (Ok(Some(id)), _) => Some(id),
+                // The note cannot be read or is away. Its id is what finds it again, so it stays.
+                (_, Some(known)) => known.note_id.clone(),
+                (id, None) => id?,
+            };
+            Ok(QuickAccessEntry {
+                note_id,
+                relative_path: relative_path.clone(),
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, String>>()?;
     save_quick_access_entries(vault_path, &entries)
+}
+
+/// Only changes the order. The caller read the list a while ago, and it shows no note that is away,
+/// so every note it does not name keeps its place, and a name that is no longer in it is refused.
+pub fn reorder_quick_access(vault_path: &str, paths: &[String]) -> Result<(), String> {
+    let mut list = load_quick_access(vault_path)?;
+    let places: Vec<usize> = (0..list.len())
+        .filter(|&place| paths.contains(&list[place]))
+        .collect();
+    if places.len() != paths.len() || paths.iter().any(|path| !list.contains(path)) {
+        return Err("Quick Access has changed since it was shown".to_string());
+    }
+    for (place, path) in places.into_iter().zip(paths) {
+        list[place] = path.clone();
+    }
+    save_quick_access(vault_path, &list)
 }
 
 pub fn add_quick_access(vault_path: &str, note_relative: &str) -> Result<(), String> {
@@ -3800,10 +3870,93 @@ mod tests {
     }
 
     #[test]
+    fn attachments_of_one_name_and_second_are_both_kept() {
+        let vault = scaffolded_vault("attachment-names");
+        let vault_str = vault.to_string_lossy().to_string();
+        let saved = ["one", "two", "three"].map(|text| {
+            let path = super::save_attachment(&vault_str, "a.b.png", text.as_bytes()).unwrap();
+            (path, text)
+        });
+        for (path, text) in saved {
+            assert!(path.ends_with(".png"), "{path}");
+            assert_eq!(fs::read_to_string(vault.join(path)).unwrap(), text);
+        }
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    /// The trash puts the time before the name and `.meta` after it.
+    #[test]
+    fn a_notebook_with_the_longest_name_can_be_deleted_and_restored() {
+        let vault = scaffolded_vault("longest-name");
+        let vault_str = vault.to_string_lossy().to_string();
+        // 255 bytes on Linux, and 128 characters on Windows, which counts those.
+        let kit = vault.join("Projects").join(format!("a{}", "é".repeat(127)));
+        fs::create_dir(&kit).unwrap();
+        fs::write(kit.join("One.md"), "The text.").unwrap();
+        let deleted = super::delete_notebook(&vault_str, &kit.to_string_lossy());
+        assert_eq!(deleted, Ok(()));
+        assert!(!kit.exists());
+        let trashed = fs::read_dir(vault.join(".helixnotes/trash"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap();
+        restore_notebook(&vault_str, &trashed.to_string_lossy()).unwrap();
+        assert_eq!(fs::read_to_string(kit.join("One.md")).unwrap(), "The text.");
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn a_restored_notebook_never_takes_the_place_of_another() {
+        let vault = scaffolded_vault("restore-taken");
+        let vault_str = vault.to_string_lossy().to_string();
+        let kit = vault.join("Projects/Kit");
+        fs::create_dir(&kit).unwrap();
+        super::delete_notebook(&vault_str, &kit.to_string_lossy()).unwrap();
+        let trashed = fs::read_dir(vault.join(".helixnotes/trash"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap();
+        fs::create_dir(&kit).unwrap();
+
+        let error = restore_notebook(&vault_str, &trashed.to_string_lossy()).unwrap_err();
+
+        assert!(error.contains("Projects/Kit"), "{error}");
+        assert!(trashed.is_dir());
+        fs::remove_dir(&kit).unwrap();
+        restore_notebook(&vault_str, &trashed.to_string_lossy()).unwrap();
+        assert!(kit.is_dir());
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_notebook_deleted_in_a_vault_behind_a_symlink_can_be_restored() {
+        let vault = scaffolded_vault("symlinked-restore");
+        let link = vault.with_extension("link");
+        std::os::unix::fs::symlink(&vault, &link).unwrap();
+        let link_str = link.to_str().unwrap();
+        fs::create_dir(vault.join("Projects/Kit")).unwrap();
+        super::delete_notebook(link_str, link.join("Projects/Kit").to_str().unwrap()).unwrap();
+        let trashed = fs::read_dir(vault.join(".helixnotes/trash"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap();
+
+        restore_notebook(link_str, trashed.to_str().unwrap()).unwrap();
+
+        assert!(vault.join("Projects/Kit").is_dir());
+        fs::remove_file(link).unwrap();
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
     fn a_new_file_can_have_the_longest_name_there_is() {
         let vault = scaffolded_vault("longest-name");
         let path = vault.join("Areas").join("n".repeat(255));
-        super::write_new_file_durable(&path, b"text", None).unwrap();
+        crate::durable::create(&path, b"text", &super::Readers::Default).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"text");
         fs::remove_dir_all(vault).unwrap();
     }
@@ -3823,6 +3976,36 @@ mod tests {
 
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(fs::read_to_string(&real).unwrap(), "See [[Renamed]].");
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_note_outside_the_vault_is_never_changed() {
+        let vault = scaffolded_vault("rename-backlink-outside");
+        let vault_str = vault.to_string_lossy().to_string();
+        create_notebook(&vault_str, Some("Projects"), "Kit").unwrap();
+        let target = create_note(&vault_str, Some("Projects/Kit"), "Target").unwrap();
+        let near = create_note(&vault_str, Some("Areas"), "Near").unwrap().path;
+        let outside = vault.with_extension("outside.md");
+        let text = "See [[Projects/Kit/Target]].";
+        fs::write(&near, text).unwrap();
+        fs::write(&outside, text).unwrap();
+        std::os::unix::fs::symlink(&outside, vault.join("Areas/Link.md")).unwrap();
+
+        let kit = vault.join("Projects/Kit").to_string_lossy().to_string();
+        super::rename_notebook_with_active(&vault_str, &kit, "Set", None).unwrap();
+        assert_eq!(
+            fs::read_to_string(&near).unwrap(),
+            "See [[Projects/Set/Target]]."
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), text);
+
+        let moved = target.path.replace("Kit", "Set");
+        fs::write(&outside, "See [[Target]].").unwrap();
+        super::rename_note(&moved, "Renamed", &vault_str).unwrap();
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "See [[Target]].");
+        fs::remove_file(outside).unwrap();
         fs::remove_dir_all(vault).unwrap();
     }
 
@@ -3891,6 +4074,7 @@ mod tests {
             }
         };
         let update = super::WikilinkUpdate {
+            vault_root: vault.canonicalize().unwrap(),
             notes: vec![note("Ours.md", "new"), note("Theirs.md", "newer")],
         };
 
@@ -4785,23 +4969,63 @@ mod tests {
         let first = create_note(&vault_str, Some("Projects"), "First").unwrap();
         let second = create_note(&vault_str, Some("Resources"), "Second").unwrap();
         let legacy = vec!["Resources/Second.md", "Projects/First.md"];
-        fs::write(
-            helixnotes_dir(&vault_str).join("quick_access.json"),
-            serde_json::to_vec(&legacy).unwrap(),
-        )
-        .unwrap();
+        let file = helixnotes_dir(&vault_str).join("quick_access.json");
+        let old = serde_json::to_vec(&legacy).unwrap();
+        fs::write(&file, &old).unwrap();
 
         assert_eq!(super::load_quick_access(&vault_str).unwrap(), legacy);
         let stored = super::load_quick_access_entries(&vault_str).unwrap();
         assert_eq!(stored.len(), 2);
         assert_eq!(stored[0].note_id.as_deref(), Some(second.meta.id.as_str()));
         assert_eq!(stored[1].note_id.as_deref(), Some(first.meta.id.as_str()));
-        let disk: serde_json::Value = serde_json::from_slice(
-            &fs::read(helixnotes_dir(&vault_str).join("quick_access.json")).unwrap(),
-        )
-        .unwrap();
+        assert_eq!(super::get_quick_access_notes(&vault_str).unwrap().len(), 2);
+        // It is read in the background too, so only a change of the list writes it.
+        assert_eq!(fs::read(&file).unwrap(), old);
+
+        let paths = super::load_quick_access(&vault_str).unwrap();
+        save_quick_access(&vault_str, &paths).unwrap();
+        let disk: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(disk["version"], 1);
-        assert!(disk["entries"].is_array());
+        assert_eq!(disk["entries"][0]["note_id"], second.meta.id);
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn a_reorder_of_quick_access_never_drops_a_pin() {
+        let vault = scaffolded_vault("quick-access-reorder");
+        let vault_str = vault.to_string_lossy().to_string();
+        create_notebook(&vault_str, Some("Projects"), "Kit").unwrap();
+        for title in ["One", "Two", "Three"] {
+            create_note(&vault_str, Some("Projects/Kit"), title).unwrap();
+            super::add_quick_access(&vault_str, &format!("Projects/Kit/{title}.md")).unwrap();
+        }
+        let list = || super::load_quick_access(&vault_str).unwrap();
+        let reorder = |titles: &[&str]| {
+            let paths: Vec<String> = titles
+                .iter()
+                .map(|title| format!("Projects/Kit/{title}.md"))
+                .collect();
+            super::reorder_quick_access(&vault_str, &paths)
+        };
+
+        // The list does not show a note that is away.
+        let two = vault.join("Projects/Kit/Two.md");
+        fs::rename(&two, vault.join("away")).unwrap();
+        reorder(&["Three", "One"]).unwrap();
+        let kept = ["Three", "Two", "One"];
+        assert_eq!(list(), kept.map(|title| format!("Projects/Kit/{title}.md")));
+        fs::rename(vault.join("away"), &two).unwrap();
+
+        assert!(reorder(&["One", "One", "Two"]).is_err());
+
+        // The order was read before the notebook got another name.
+        let kit = vault.join("Projects/Kit").to_string_lossy().to_string();
+        super::rename_notebook_with_active(&vault_str, &kit, "Tools", None).unwrap();
+        assert!(reorder(&["One", "Two", "Three"]).is_err());
+        assert_eq!(
+            list(),
+            kept.map(|title| format!("Projects/Tools/{title}.md"))
+        );
         fs::remove_dir_all(vault).unwrap();
     }
 
@@ -5026,7 +5250,7 @@ mod tests {
         let vault_str = vault.to_string_lossy().to_string();
         let projects = vault.join("Projects").to_string_lossy().to_string();
 
-        assert!(super::rename_notebook(&vault_str, &projects, "Stuff").is_err());
+        assert!(super::rename_notebook_with_active(&vault_str, &projects, "Stuff", None).is_err());
         assert!(super::delete_notebook(&vault_str, &projects).is_err());
         let areas = vault.join("Areas").to_string_lossy().to_string();
         assert!(super::move_notebook_with_active(&vault_str, &projects, &areas, None).is_err());
@@ -5045,10 +5269,44 @@ mod tests {
         create_notebook(&vault_str, Some("Projects"), "Launch").unwrap();
         let sub = vault.join("Projects/Launch").to_string_lossy().to_string();
 
-        let renamed = super::rename_notebook(&vault_str, &sub, "Relaunch").unwrap();
+        let renamed = super::rename_notebook_with_active(&vault_str, &sub, "Relaunch", None)
+            .unwrap()
+            .path;
 
         assert!(std::path::Path::new(&renamed).is_dir());
         assert!(vault.join("Projects/Relaunch").is_dir());
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_vault_opened_through_a_symlink_keeps_its_categories_and_moves_its_notebooks() {
+        let vault = scaffolded_vault("symlinked-notebooks");
+        let link = vault.with_extension("link");
+        std::os::unix::fs::symlink(&vault, &link).unwrap();
+        let link_str = link.to_str().unwrap();
+        fs::create_dir(vault.join("Projects/Launch")).unwrap();
+        super::set_notebook_icon(link_str, "Projects/Launch", Some("box")).unwrap();
+        let at = |path: &str| link.join(path).to_string_lossy().into_owned();
+
+        let projects = at("Projects");
+        assert!(super::delete_notebook(link_str, &projects).is_err());
+        assert!(
+            super::rename_notebook_with_active(link_str, &projects, "Stuff", None).is_err(),
+            "a category got another name"
+        );
+        assert!(
+            super::move_notebook_with_active(link_str, &projects, &at("Areas"), None).is_err(),
+            "a category was moved"
+        );
+        assert!(vault.join("Projects").is_dir());
+
+        super::rename_notebook_with_active(link_str, &at("Projects/Launch"), "Set", None).unwrap();
+        super::move_notebook_with_active(link_str, &at("Projects/Set"), &at("Areas"), None)
+            .unwrap();
+        let icons = super::load_notebook_icons(link_str).unwrap();
+        assert_eq!(icons.get("Areas/Set").map(String::as_str), Some("box"));
+        fs::remove_file(link).unwrap();
         fs::remove_dir_all(vault).unwrap();
     }
 

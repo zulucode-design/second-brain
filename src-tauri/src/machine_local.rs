@@ -101,7 +101,7 @@ const ERROR_SHARING_VIOLATION: i32 = 32;
 /// `flock` on Unix, and `ERROR_LOCK_VIOLATION` (33) from `LockFileEx` on Windows. Windows has
 /// always counted `ERROR_SHARING_VIOLATION` as contention here too, and still does. Elsewhere
 /// no raw error number is contention: on Linux, 32 and 33 are `EPIPE` and `EDOM`.
-fn is_lock_contention(error: &std::fs::TryLockError) -> bool {
+pub(crate) fn is_lock_contention(error: &std::fs::TryLockError) -> bool {
     match error {
         std::fs::TryLockError::WouldBlock => true,
         std::fs::TryLockError::Error(error) => {
@@ -139,12 +139,17 @@ pub(crate) fn vault_id(vault_path: &Path) -> Result<String, String> {
     // settle: has anyone started a claim here at all? Only one process is ever the creator,
     // so only it may write into a file no one else can be holding — which is what keeps a
     // lockless filesystem working exactly as it did before locks existed.
-    match std::fs::OpenOptions::new()
+    // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ADR 0006: whoever creates this file decides the identity, and an empty one is taken over"
+    )]
+    let created = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
-        .open(&path)
-    {
+        .open(&path);
+    match created {
         Ok(file) => {
             // Hold the lock across the write so a process that opens the file in the gap
             // waits for this claim instead of reading it as abandoned.
@@ -371,6 +376,15 @@ pub fn relocation_dir(vault_path: &Path) -> Result<PathBuf, String> {
     machine_local_dir(vault_path, "relocation")
 }
 
+/// Records of the backups that this machine is writing. No vault's own: a backup folder can serve
+/// several.
+pub fn unfinished_backups_dir() -> Result<PathBuf, String> {
+    let dir = machine_root()?.join("unfinished-backups");
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("Could not create machine-local state: {error}"))?;
+    Ok(dir)
+}
+
 /// Directory holding this machine's Tantivy index for the vault.
 pub fn search_dir(vault_path: &Path) -> Result<PathBuf, String> {
     machine_local_dir(vault_path, "search")
@@ -452,6 +466,11 @@ pub fn migrate(vault_path: &Path) -> Result<(), String> {
 
     // Derived state is deleted rather than moved: the index rebuilds from the notes, and
     // carrying a stale copy across would only delay the rebuild.
+    // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the index is made from the notes and rebuilt"
+    )]
     let _ = std::fs::remove_dir_all(metadata_dir.join("search_index"));
     let _ = std::fs::remove_file(metadata_dir.join("search_index.version"));
     let _ = std::fs::remove_file(metadata_dir.join("repair_issues.json.tmp"));
@@ -552,20 +571,30 @@ fn move_path(source: &Path, destination: &Path) -> Result<(), String> {
         let _ = remove_any(source);
         return Ok(());
     }
-    if std::fs::rename(source, destination).is_ok() {
+    if crate::durable::rename_new(source, destination).is_ok() {
         return Ok(());
     }
-    // It gets its name once all of it is there, because one that is there counts as moved.
+    move_by_copy(source, destination)
+}
+
+/// The destination gets its name once all of it is there: `move_path` takes one that exists for a
+/// finished move, and deletes the source.
+fn move_by_copy(source: &Path, destination: &Path) -> Result<(), String> {
     let copy = destination.with_file_name(crate::durable::temporary_name());
     copy_recursively(source, &copy)
-        .and_then(|()| std::fs::rename(&copy, destination))
-        .map_err(|error| {
+        .and_then(|()| crate::durable::rename_new(&copy, destination))
+        .inspect_err(|_| {
             let _ = remove_any(&copy);
-            format!("Could not migrate vault state out of the vault: {error}")
-        })?;
+        })
+        .map_err(|error| format!("Could not migrate vault state out of the vault: {error}"))?;
     remove_any(source).map_err(|error| format!("Could not clear migrated vault state: {error}"))
 }
 
+// guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
+#[expect(
+    clippy::disallowed_methods,
+    reason = "only given state that was moved, or an unfinished copy of it"
+)]
 fn remove_any(path: &Path) -> std::io::Result<()> {
     if path.is_dir() {
         std::fs::remove_dir_all(path)
@@ -583,15 +612,89 @@ fn copy_recursively(source: &Path, destination: &Path) -> std::io::Result<()> {
         }
         Ok(())
     } else {
-        let mut copy = crate::durable::create_private(destination)?;
-        std::io::Write::write_all(&mut copy, &std::fs::read(source)?)?;
-        copy.sync_all()
+        // It can hold text of notes, and `copy` would keep it open to everybody who could read it.
+        let data = std::fs::read(source)?;
+        crate::durable::replace(destination, &data, crate::durable::Mode::Private)
+            .map_err(std::io::Error::other)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another window of the app has moved it after this one has looked.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn state_that_appears_meanwhile_is_not_replaced() {
+        use crate::fault_sweep::libc_hooks::{watch, Fault};
+        let act = |step: &str| {
+            let Some((from, to)) = step.split_once(" -> ") else {
+                return;
+            };
+            if ["rename ", "publish "]
+                .iter()
+                .any(|how| from.starts_with(how))
+            {
+                std::fs::write(to, "theirs").unwrap();
+            }
+        };
+        for move_it in [move_path, move_by_copy] {
+            let folder =
+                std::env::temp_dir().join(format!("machine-taken-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&folder).unwrap();
+            let (old, new) = (folder.join("old.json"), folder.join("new.json"));
+            std::fs::write(&old, "ours").unwrap();
+            let roots = std::slice::from_ref(&folder);
+            let result = watch(roots, Fault::Meanwhile(act), false, || move_it(&old, &new)).result;
+            assert_eq!(std::fs::read_to_string(&new).unwrap(), "theirs");
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), "ours");
+            assert!(result.is_err());
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn state_copied_to_another_disk_is_there_whole_or_not_at_all() {
+        crate::fault_sweep::interrupt(
+            |folder| {
+                std::fs::create_dir(folder.join("old")).unwrap();
+                std::fs::write(folder.join("old/one.json"), "one").unwrap();
+                std::fs::write(folder.join("old/two.json"), "two").unwrap();
+            },
+            |folder| drop(move_by_copy(&folder.join("old"), &folder.join("new"))),
+            |folder, step| {
+                let read = |path: &str| std::fs::read_to_string(folder.join(path)).ok();
+                let new = folder.join("new");
+                if new.exists() {
+                    // The next start takes what is there for all of it, and drops the old one.
+                    assert_eq!(read("new/one.json").as_deref(), Some("one"), "{step}");
+                    assert_eq!(read("new/two.json").as_deref(), Some("two"), "{step}");
+                } else {
+                    assert_eq!(read("old/one.json").as_deref(), Some("one"), "{step}");
+                    assert_eq!(read("old/two.json").as_deref(), Some("two"), "{step}");
+                }
+            },
+        );
+    }
+
+    /// It can hold the text of a private note, and the vault may be on a disk without permissions.
+    #[cfg(unix)]
+    #[test]
+    fn state_copied_to_another_disk_can_only_be_read_by_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(format!("state-mode-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(folder.join("old")).unwrap();
+        let (old, new) = (folder.join("old/one.json"), folder.join("new/one.json"));
+        std::fs::write(&old, "text of a note").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        move_by_copy(&folder.join("old"), &folder.join("new")).unwrap();
+        let mode = std::fs::metadata(&new).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(new).unwrap(), "text of a note");
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     /// A vault directory with the legacy layout: machine-local state still inside
     /// `.helixnotes/`, exactly as an app built before this change would leave it.

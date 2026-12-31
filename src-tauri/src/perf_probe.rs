@@ -36,6 +36,11 @@ fn append(path: &std::path::Path, sample: &mut serde_json::Value) {
             chrono::Utc::now().timestamp_millis().into(),
         );
     }
+    // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a log for developers that only grows"
+    )]
     let written = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

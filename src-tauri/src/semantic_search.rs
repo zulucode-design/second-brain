@@ -92,7 +92,7 @@ impl OllamaEmbeddingBackend {
         if let Some(client) = self.client.get() {
             return Ok(client);
         }
-        let client = reqwest::blocking::Client::builder()
+        let client = crate::tls::blocking_client_builder()
             .connect_timeout(crate::ai_health::REQUEST_CONNECT_TIMEOUT)
             .timeout(crate::ai_health::REQUEST_STALL_TIMEOUT)
             .build()
@@ -3937,6 +3937,47 @@ mod tests {
         assert!(crate::commands::reconcile_bulk_projections(&app, vault).is_err());
         assert_eq!(index.paths_of_note("restored-id").unwrap().len(), 1);
         drop(app);
+        drop(index);
+        cleanup(root);
+    }
+
+    #[test]
+    fn a_resolved_conflict_is_not_called_failed_when_it_cannot_be_indexed() {
+        use tauri::Manager;
+        let root = scratch("conflict-index-fails");
+        let index = Arc::new(
+            SemanticIndex::open_at(&root.join("semantic.sqlite3"), Arc::new(MeaningBackend))
+                .unwrap(),
+        );
+        index
+            .database
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE notes")
+            .unwrap();
+        assert!(index.reconcile_from_notes(&root).is_err());
+        let state = AppState::new(AppConfig {
+            active_vault: Some(root.to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        *state.semantic_index.lock().unwrap() = Some(index.clone());
+        let app = tauri::test::mock_app();
+        app.manage(state);
+        let conflict = root.join("Plan.sync-conflict-20260913-142233-ABCDEF.md");
+        std::fs::write(root.join("Plan.md"), "current").unwrap();
+        std::fs::write(&conflict, "conflict").unwrap();
+
+        let said = crate::sync_conflicts::resolve_sync_conflict(
+            app.state(),
+            conflict.to_string_lossy().into_owned(),
+            "conflict".into(),
+        );
+
+        assert_eq!(said, Ok(()));
+        let plan = std::fs::read_to_string(root.join("Plan.md")).unwrap();
+        assert_eq!(plan, "conflict");
+        // The app keeps its state when it is dropped.
+        *app.state::<AppState>().semantic_index.lock().unwrap() = None;
         drop(index);
         cleanup(root);
     }
