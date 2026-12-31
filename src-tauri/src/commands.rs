@@ -3389,7 +3389,9 @@ pub fn remove_quick_access(
 
 #[tauri::command]
 pub fn reorder_quick_access(state: State<'_, AppState>, paths: Vec<String>) -> Result<(), String> {
-    change_quick_access(&state, |vault| operations::save_quick_access(vault, &paths))
+    change_quick_access(&state, |vault| {
+        operations::reorder_quick_access(vault, &paths)
+    })
 }
 
 #[cfg(test)]

@@ -3143,7 +3143,7 @@ pub fn load_quick_access(vault_path: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-pub fn save_quick_access(vault_path: &str, paths: &[String]) -> Result<(), String> {
+fn save_quick_access(vault_path: &str, paths: &[String]) -> Result<(), String> {
     let stored = load_quick_access_entries(vault_path)?;
     let entries = paths
         .iter()
@@ -3164,6 +3164,22 @@ pub fn save_quick_access(vault_path: &str, paths: &[String]) -> Result<(), Strin
         })
         .collect::<Result<Vec<_>, String>>()?;
     save_quick_access_entries(vault_path, &entries)
+}
+
+/// Only changes the order. The caller read the list a while ago, and it shows no note that is away,
+/// so every note it does not name keeps its place, and a name that is no longer in it is refused.
+pub fn reorder_quick_access(vault_path: &str, paths: &[String]) -> Result<(), String> {
+    let mut list = load_quick_access(vault_path)?;
+    let places: Vec<usize> = (0..list.len())
+        .filter(|&place| paths.contains(&list[place]))
+        .collect();
+    if places.len() != paths.len() || paths.iter().any(|path| !list.contains(path)) {
+        return Err("Quick Access has changed since it was shown".to_string());
+    }
+    for (place, path) in places.into_iter().zip(paths) {
+        list[place] = path.clone();
+    }
+    save_quick_access(vault_path, &list)
 }
 
 pub fn add_quick_access(vault_path: &str, note_relative: &str) -> Result<(), String> {
@@ -4921,6 +4937,45 @@ mod tests {
         let disk: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(disk["version"], 1);
         assert_eq!(disk["entries"][0]["note_id"], second.meta.id);
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn a_reorder_of_quick_access_never_drops_a_pin() {
+        let vault = scaffolded_vault("quick-access-reorder");
+        let vault_str = vault.to_string_lossy().to_string();
+        create_notebook(&vault_str, Some("Projects"), "Kit").unwrap();
+        for title in ["One", "Two", "Three"] {
+            create_note(&vault_str, Some("Projects/Kit"), title).unwrap();
+            super::add_quick_access(&vault_str, &format!("Projects/Kit/{title}.md")).unwrap();
+        }
+        let list = || super::load_quick_access(&vault_str).unwrap();
+        let reorder = |titles: &[&str]| {
+            let paths: Vec<String> = titles
+                .iter()
+                .map(|title| format!("Projects/Kit/{title}.md"))
+                .collect();
+            super::reorder_quick_access(&vault_str, &paths)
+        };
+
+        // The list does not show a note that is away.
+        let two = vault.join("Projects/Kit/Two.md");
+        fs::rename(&two, vault.join("away")).unwrap();
+        reorder(&["Three", "One"]).unwrap();
+        let kept = ["Three", "Two", "One"];
+        assert_eq!(list(), kept.map(|title| format!("Projects/Kit/{title}.md")));
+        fs::rename(vault.join("away"), &two).unwrap();
+
+        assert!(reorder(&["One", "One", "Two"]).is_err());
+
+        // The order was read before the notebook got another name.
+        let kit = vault.join("Projects/Kit").to_string_lossy().to_string();
+        super::rename_notebook_with_active(&vault_str, &kit, "Tools", None).unwrap();
+        assert!(reorder(&["One", "Two", "Three"]).is_err());
+        assert_eq!(
+            list(),
+            kept.map(|title| format!("Projects/Tools/{title}.md"))
+        );
         fs::remove_dir_all(vault).unwrap();
     }
 
