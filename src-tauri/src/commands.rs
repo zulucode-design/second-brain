@@ -472,6 +472,28 @@ fn vault_open_refusal(legacy_move_incomplete: bool, path: &Path) -> Option<Strin
     ))
 }
 
+/// How the key of a repair issue begins that stands for something [`recover_interrupted`] could not do.
+const INTERRUPTED_MOVE: &str = "reconciliation:notebook-move:";
+
+/// Finish what an app that died left half done, and record what could not be. Returns how many notes
+/// were put back, and whether notes may be filed now.
+fn recover_interrupted(path: &str, status: &mut repair::RepairStatus) -> (usize, bool) {
+    let (restored, failures) = crate::vault::relocation::recover_interrupted(Path::new(path));
+    if restored > 0 {
+        log::warn!("Restored {restored} note(s) that an interrupted operation left aside");
+    }
+    let settled = failures.is_empty();
+    for (index, failure) in failures.into_iter().enumerate() {
+        status.record(repair::RepairIssue {
+            key: format!("{INTERRUPTED_MOVE}{index}"),
+            stage: repair::RepairStage::Reconciliation,
+            message: format!("Could not recover an interrupted move: {}", failure.message),
+            paths: failure.paths,
+        });
+    }
+    (restored, settled)
+}
+
 fn open_vault_path(
     app: AppHandle,
     state: &State<'_, AppState>,
@@ -497,7 +519,7 @@ fn open_vault_path(
         })?;
     operations::ensure_vault_structure(&path)?;
     // Before anything reads state: pull machine-local state out of the vault if this is
-    // an older vault, and drop staging left behind by an interrupted note rewrite.
+    // an older vault.
     crate::machine_local::migrate(Path::new(&path))?;
     let legacy_max_versions = state
         .config
@@ -506,10 +528,6 @@ fn open_vault_path(
         .max_versions_per_note;
     let shared_settings =
         crate::vault_settings::load_or_create(Path::new(&path), legacy_max_versions)?;
-    let restored = crate::vault::relocation::sweep_staging(Path::new(&path));
-    if restored > 0 {
-        log::warn!("Restored {restored} note(s) left in staging by an interrupted rewrite");
-    }
     let (mut repair_status, ledger_error) = match repair::load(&path) {
         Ok(status) => (status, None),
         Err(error) => (repair::RepairStatus::default(), Some(error)),
@@ -547,20 +565,7 @@ fn open_vault_path(
         repair_status.record(repair::unreadable_ledger_issue(&path, &error));
     }
 
-    let directory_recovery_failures =
-        crate::vault::relocation::recover_directory_relocations(Path::new(&path));
-    let directory_recovery_blocked = !directory_recovery_failures.is_empty();
-    for (index, failure) in directory_recovery_failures.into_iter().enumerate() {
-        repair_status.record(repair::RepairIssue {
-            key: format!("reconciliation:notebook-move:{index}"),
-            stage: repair::RepairStage::Reconciliation,
-            message: format!(
-                "Could not recover an interrupted notebook move: {}",
-                failure.message
-            ),
-            paths: failure.paths,
-        });
-    }
+    let recovery_blocked = !recover_interrupted(&path, &mut repair_status).1;
 
     let search = std::sync::Arc::new(SearchIndex::new(&path)?);
     // A vault that gained many notes since it was last open reads them in the background,
@@ -570,10 +575,8 @@ fn open_vault_path(
     // Put any note an external program misplaced back under its own category before the
     // search index is built, so the index never records a note at a path it is about to
     // move away from.
-    if directory_recovery_blocked {
-        log::warn!(
-            "Skipped category reconciliation because an interrupted notebook move needs repair"
-        );
+    if recovery_blocked {
+        log::warn!("Skipped category reconciliation because an interrupted move needs repair");
     } else {
         let deferred = backlog.as_ref().map(Backlog::paths).unwrap_or_default();
         match crate::vault::para::reconcile_vault_except(&path, &deferred) {
@@ -706,7 +709,7 @@ fn open_vault_path(
             path.clone(),
             search,
             backlog,
-            !directory_recovery_blocked,
+            !recovery_blocked,
             reconcile_semantic,
         )),
         None => {
@@ -1891,10 +1894,29 @@ pub fn move_note(
         .lock()
         .map_err(|error| error.to_string())?;
     refuse_while_catching_up(&state)?;
-    let config = state.config.lock().map_err(|e| e.to_string())?;
-    let vault_path = config.active_vault.as_ref().ok_or("No active vault")?;
+    let vault_path = {
+        let config = state.config.lock().map_err(|e| e.to_string())?;
+        config
+            .active_vault
+            .as_ref()
+            .ok_or("No active vault")?
+            .clone()
+    };
 
-    let outcome = operations::move_note_with_outcome(vault_path, &note_path, &dest_notebook)?;
+    let outcome = match operations::move_note_with_outcome(&vault_path, &note_path, &dest_notebook)
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            record_transaction_repair_if_needed(
+                &state,
+                &vault_path,
+                "move-note",
+                vec![note_path, dest_notebook],
+                &error,
+            );
+            return Err(error);
+        }
+    };
 
     let mut warnings = Vec::new();
     record_projection_warning(
@@ -1902,7 +1924,7 @@ pub fn move_note(
         "Search projection",
         reindex_moved_note_now(
             &state,
-            vault_path,
+            &vault_path,
             &note_path,
             &outcome.path,
             &outcome.rewritten_paths,
@@ -2690,7 +2712,12 @@ pub async fn retry_repairs(state: State<'_, AppState>) -> Result<repair::RepairS
         .active_vault
         .clone()
         .ok_or("No active vault")?;
-    let mut status = repair::load(&vault_path)?;
+    repair_vault(&state, &vault_path)
+}
+
+/// Try everything in the repair status again. The caller holds the note lock.
+fn repair_vault(state: &AppState, vault_path: &str) -> Result<repair::RepairStatus, String> {
+    let mut status = repair::load(vault_path)?;
 
     if status.has_stage(repair::RepairStage::Search) {
         let search = state
@@ -2701,35 +2728,42 @@ pub async fn retry_repairs(state: State<'_, AppState>) -> Result<repair::RepairS
             .ok_or("Search index not initialized")?;
         settle_search(
             &mut status,
-            vec![vault_path.clone()],
-            search.rebuild(&vault_path),
+            vec![vault_path.to_string()],
+            search.rebuild(vault_path),
             "Search rebuild failed",
         );
     }
 
+    let was_interrupted = status
+        .issues
+        .iter()
+        .any(|issue| issue.key.starts_with(INTERRUPTED_MOVE));
     status.clear_stage(repair::RepairStage::Reconciliation);
-    let mut reconciliation_moved_notes = false;
-    match operations::reconcile_categories(&vault_path) {
-        Ok(report) => {
-            reconciliation_moved_notes = report.relocated > 0 || report.moved_to_holding > 0;
-            for failure in report.failures {
-                status.record(repair::RepairIssue {
-                    key: format!("reconciliation:{}", failure.path),
-                    stage: repair::RepairStage::Reconciliation,
-                    message: failure.message,
-                    paths: vec![failure.path],
-                });
+    let (restored, settled) = recover_interrupted(vault_path, &mut status);
+    let mut notes_moved = was_interrupted || restored > 0;
+    if settled {
+        match operations::reconcile_categories(vault_path) {
+            Ok(report) => {
+                notes_moved |= report.relocated > 0 || report.moved_to_holding > 0;
+                for failure in report.failures {
+                    status.record(repair::RepairIssue {
+                        key: format!("reconciliation:{}", failure.path),
+                        stage: repair::RepairStage::Reconciliation,
+                        message: failure.message,
+                        paths: vec![failure.path],
+                    });
+                }
             }
+            Err(error) => status.record(repair::RepairIssue {
+                key: "reconciliation:vault".to_string(),
+                stage: repair::RepairStage::Reconciliation,
+                message: error,
+                paths: vec![vault_path.to_string()],
+            }),
         }
-        Err(error) => status.record(repair::RepairIssue {
-            key: "reconciliation:vault".to_string(),
-            stage: repair::RepairStage::Reconciliation,
-            message: error,
-            paths: vec![vault_path.clone()],
-        }),
     }
 
-    if reconciliation_moved_notes {
+    if notes_moved {
         let search = state
             .search_index
             .lock()
@@ -2738,14 +2772,14 @@ pub async fn retry_repairs(state: State<'_, AppState>) -> Result<repair::RepairS
             .ok_or("Search index not initialized")?;
         settle_search(
             &mut status,
-            vec![vault_path.clone()],
-            search.rebuild(&vault_path),
+            vec![vault_path.to_string()],
+            search.rebuild(vault_path),
             "Search rebuild after reconciliation failed",
         );
     }
 
-    repair::save(&vault_path, &status)?;
-    publish_repair_status(&state, status.clone())?;
+    repair::save(vault_path, &status)?;
+    publish_repair_status(state, status.clone())?;
     Ok(status)
 }
 
@@ -3435,6 +3469,36 @@ mod catch_up_outcome_tests {
         assert!(saved.has_stage(repair::RepairStage::Reconciliation));
         let shown = state.repair_status.lock().unwrap().issues.len();
         assert_eq!(shown, 1);
+        std::fs::remove_dir_all(&vault).unwrap();
+    }
+
+    /// A misfiled note waits as long as an interrupted move cannot be read, also at a retry.
+    #[test]
+    fn a_retry_files_no_note_before_interrupted_moves_are_recovered() {
+        let vault = std::env::temp_dir().join(format!("sb-retry-{}", uuid::Uuid::new_v4()));
+        let path = vault.to_str().unwrap();
+        crate::vault::operations::ensure_vault_structure(path).unwrap();
+        let misfiled = vault.join("Projects").join("Plan.md");
+        std::fs::write(&misfiled, "---\nid: plan\ncategory: Areas\n---\nbody\n").unwrap();
+        // A manifest that is there, but cannot be read as a file.
+        let moves = crate::machine_local::relocation_dir(&vault).unwrap();
+        let manifest = moves.join("1").join("directory-move.json");
+        std::fs::create_dir_all(&manifest).unwrap();
+        let state = AppState::new(AppConfig::default());
+        *state.search_index.lock().unwrap() =
+            Some(std::sync::Arc::new(SearchIndex::new(path).unwrap()));
+
+        for _ in 0..2 {
+            let status = repair_vault(&state, path).unwrap();
+            assert_eq!(status.issues.len(), 1, "{:?}", status.issues);
+            assert!(status.issues[0].message.contains("directory-move.json"));
+            assert!(misfiled.is_file());
+        }
+
+        std::fs::remove_dir(&manifest).unwrap();
+        assert!(repair_vault(&state, path).unwrap().issues.is_empty());
+        assert!(vault.join("Areas").join("Plan.md").is_file() && !misfiled.exists());
+        *state.search_index.lock().unwrap() = None;
         std::fs::remove_dir_all(&vault).unwrap();
     }
 }

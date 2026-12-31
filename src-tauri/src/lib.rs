@@ -11,6 +11,7 @@ mod commands;
 mod diagnostic_export;
 mod durable;
 mod events;
+mod fault_sweep;
 mod history;
 mod hotkey;
 mod image_proxy;

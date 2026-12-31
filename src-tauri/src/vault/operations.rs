@@ -753,6 +753,8 @@ fn preserve_draft(note: &Path, requested: Option<&str>, raw: &[u8]) -> Result<Pa
         crate::durable::replace(&copy, raw, crate::durable::Mode::Shared)?;
         return Ok(copy);
     }
+    // The copy is as private as the note.
+    let permissions = crate::durable::permissions_of(note).map_err(|error| error.to_string())?;
     let folder = note.parent().ok_or("Note has no folder")?;
     create_folders_durable(folder)?;
     let stem = note
@@ -767,7 +769,7 @@ fn preserve_draft(note: &Path, requested: Option<&str>, raw: &[u8]) -> Result<Pa
             Utc::now().format("%Y%m%d-%H%M%S")
         );
         let copy = folder.join(name);
-        match write_new_file_durable(&copy, raw) {
+        match write_new_file_durable(&copy, raw, permissions.as_ref()) {
             Ok(()) => return Ok(copy),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
@@ -1088,15 +1090,28 @@ pub(crate) fn content_sha256(content: &[u8]) -> String {
         .collect()
 }
 
-fn write_new_file_durable(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    if let Err(error) = file.write_all(content).and_then(|_| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(path);
+/// Create a file that nobody ever sees a part of, with these permissions or those that any new file
+/// gets. Fails with `AlreadyExists` if there is one.
+fn write_new_file_durable(
+    path: &Path,
+    content: &[u8],
+    permissions: Option<&fs::Permissions>,
+) -> std::io::Result<()> {
+    let temporary = path.with_file_name(crate::durable::temporary_name());
+    let written = match permissions {
+        Some(permissions) => crate::durable::create_private(&temporary)
+            .and_then(|file| file.set_permissions(permissions.clone()).map(|_| file)),
+        None => fs::File::create_new(&temporary),
+    }
+    .and_then(|mut file| file.write_all(content).and_then(|_| file.sync_all()))
+    .and_then(|_| crate::durable::publish_new(&temporary, path));
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temporary);
         return Err(error);
     }
-    drop(file);
-    sync_parent_directory(path)
+    sync_parent_directory(path).inspect_err(|_| {
+        let _ = fs::remove_file(path);
+    })
 }
 
 #[cfg(unix)]
@@ -1206,6 +1221,10 @@ fn delete_note_inner(
     };
     let manifest_data = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
 
+    let restore_quick_access = || match quick_access_index {
+        Some(_) => save_quick_access_entries(vault_path, &original_quick_access),
+        None => Ok(()),
+    };
     if let Some(index) = quick_access_index {
         quick_access.remove(index);
         save_quick_access_entries(vault_path, &quick_access)?;
@@ -1236,15 +1255,11 @@ fn delete_note_inner(
     ) {
         Ok(path) => path,
         Err(error) => {
-            if quick_access_index.is_some() {
-                save_quick_access_entries(vault_path, &original_quick_access).map_err(
-                    |rollback_error| {
-                        format!(
-                            "Could not delete note ({error}); Quick Access rollback also failed: {rollback_error}"
-                        )
-                    },
-                )?;
-            }
+            restore_quick_access().map_err(|rollback_error| {
+                format!(
+                    "Repair required: Could not delete note ({error}); Quick Access rollback also failed: {rollback_error}"
+                )
+            })?;
             return Err(error);
         }
     };
@@ -1253,9 +1268,20 @@ fn delete_note_inner(
         match read_file_snapshot(&dest, "the note in Trash") {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                return Err(format!(
-                "Repair required: the note reached Trash, but it could not be verified: {error}"
-            ));
+                let note_rollback = rollback_note_relocation(
+                    &vault_root.to_string_lossy(),
+                    &dest,
+                    raw.as_bytes(),
+                    src,
+                    raw.as_bytes(),
+                );
+                let quick_access_rollback = restore_quick_access();
+                return Err(rolled_back(
+                    "Could not verify the note in Trash",
+                    &error,
+                    &note_rollback,
+                    &quick_access_rollback,
+                ));
             }
         };
     let expected_hash = manifest.content_sha256.as_deref().unwrap_or_default();
@@ -1275,7 +1301,7 @@ fn delete_note_inner(
             "the note in Trash",
         )
         .and_then(|_| {
-            write_new_file_durable(&manifest_path, &manifest_data)
+            write_new_file_durable(&manifest_path, &manifest_data, None)
                 .map_err(|error| error.to_string())
         })
         .and_then(|_| {
@@ -1296,20 +1322,12 @@ fn delete_note_inner(
             src,
             raw.as_bytes(),
         );
-        let quick_access_rollback = if quick_access_index.is_some() {
-            save_quick_access_entries(vault_path, &original_quick_access)
-        } else {
-            Ok(())
-        };
-        let repair_prefix = if note_rollback.is_err() || quick_access_rollback.is_err() {
-            "Repair required: "
-        } else {
-            ""
-        };
-        return Err(format!(
-            "{repair_prefix}Could not save Trash restore metadata: {error}. Note rollback: {}. Quick Access rollback: {}",
-            rollback_result(&note_rollback),
-            rollback_result(&quick_access_rollback)
+        let quick_access_rollback = restore_quick_access();
+        return Err(rolled_back(
+            "Could not save Trash restore metadata",
+            &error,
+            &note_rollback,
+            &quick_access_rollback,
         ));
     }
     Ok(())
@@ -1342,8 +1360,10 @@ pub fn delete_notebook(vault_path: &str, notebook_path: &str) -> Result<(), Stri
     let meta_path = trash_dir.join(format!("{}.meta", trash_name));
     let _ = fs::write(&meta_path, &relative);
 
-    fs::rename(src, dest).map_err(|e| e.to_string())?;
-    Ok(())
+    fs::rename(src, dest).map_err(|error| {
+        let _ = fs::remove_file(&meta_path);
+        crate::durable::explain_rename(&error)
+    })
 }
 
 /// Return every Markdown note below a validated notebook path.
@@ -1471,8 +1491,13 @@ fn rename_note_with_outcome_inner(
         )?
     };
     if !same_file_target && published_path != new_path {
-        let rollback =
-            rollback_note_relocation(&canonical_vault, &published_path, src, raw.as_bytes());
+        let rollback = rollback_note_relocation(
+            &canonical_vault,
+            &published_path,
+            updated.as_bytes(),
+            src,
+            raw.as_bytes(),
+        );
         let repair_prefix = if rollback.is_err() {
             "Repair required: "
         } else {
@@ -1501,7 +1526,13 @@ fn rename_note_with_outcome_inner(
                     Ok(raw.as_bytes().to_vec())
                 })
             } else {
-                rollback_note_relocation(&canonical_vault, &published_path, src, raw.as_bytes())
+                rollback_note_relocation(
+                    &canonical_vault,
+                    &published_path,
+                    updated.as_bytes(),
+                    src,
+                    raw.as_bytes(),
+                )
             };
             let repair_prefix = if note_rollback.is_err() {
                 "Repair required: "
@@ -1525,24 +1556,42 @@ fn rename_note_with_outcome_inner(
     );
     Ok(NoteMoveOutcome {
         path: new_path_str,
-        rewritten_paths: link_update.rewritten_paths,
+        rewritten_paths: link_update.rewritten_paths(),
         note: authoritative_note,
     })
 }
 
-/// Walk all .md files in the vault and update wikilink references after a note rename.
-/// Updates both HTML data-attributes (data-path, data-title) and raw [[old_title]] references.
+/// A linked note as it was before its links were changed, and as it was written.
+struct RewrittenNote {
+    path: PathBuf,
+    before: String,
+    after: String,
+}
+
+/// The notes whose links were changed, to put back if a later step fails.
 struct WikilinkUpdate {
-    rewritten_paths: Vec<String>,
-    before_images: Vec<(PathBuf, String)>,
+    notes: Vec<RewrittenNote>,
 }
 
 impl WikilinkUpdate {
+    fn rewritten_paths(&self) -> Vec<String> {
+        self.notes
+            .iter()
+            .map(|note| note.path.to_string_lossy().to_string())
+            .collect()
+    }
+
     fn rollback(&self) -> Result<(), String> {
         let mut failures = Vec::new();
-        for (path, content) in self.before_images.iter().rev() {
-            if let Err(error) = fs::write(path, content) {
-                failures.push(format!("{}: {error}", path.display()));
+        for note in self.notes.iter().rev() {
+            let restored = match fs::read_to_string(&note.path) {
+                Ok(text) if text == note.before => Ok(()),
+                Ok(text) if text == note.after => replace_linked_note(&note.path, &note.before),
+                Ok(_) => Err("it was changed by another writer, so it was kept".to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            if let Err(error) = restored {
+                failures.push(format!("{}: {error}", note.path.display()));
             }
         }
         if failures.is_empty() {
@@ -1556,6 +1605,59 @@ impl WikilinkUpdate {
     }
 }
 
+/// Replace a note whose links change, so that it is only ever its old or its new text. A symlink
+/// stays one, and the note it names is replaced. A read-only note is refused on every platform:
+/// replacing a file needs no write permission on it on Unix.
+fn replace_linked_note(path: &Path, text: &str) -> Result<(), String> {
+    let target = canonicalize_path(path, "linked note")?;
+    let metadata = fs::metadata(&target).map_err(|error| error.to_string())?;
+    if metadata.permissions().readonly() {
+        return Err("the note is read-only".to_string());
+    }
+    crate::durable::replace(&target, text.as_bytes(), crate::durable::Mode::Shared)
+}
+
+/// Whether a walked entry is a Markdown file, by the type the walk already has. A symlink that
+/// leads nowhere is not one, but a symlink that cannot be followed is an error, because taking it
+/// for something else would leave the note out unnoticed.
+pub(super) fn is_walked_note(entry: &walkdir::DirEntry) -> Result<bool, String> {
+    if entry.path().extension().and_then(|value| value.to_str()) != Some("md") {
+        return Ok(false);
+    }
+    if !entry.path_is_symlink() {
+        return Ok(entry.file_type().is_file());
+    }
+    match fs::metadata(entry.path()) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "Could not look at {}: {error}",
+            entry.path().display()
+        )),
+    }
+}
+
+/// Every note in the vault that can link to another one.
+fn linking_notes(vault_path: &str) -> Result<Vec<PathBuf>, String> {
+    let helixnotes = helixnotes_dir(vault_path);
+    let mut notes = Vec::new();
+    // Sorted, so that a change that is cut off leaves the same notes changed on every filesystem.
+    for entry in WalkDir::new(vault_path)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|entry| !is_hidden(entry.path()) && !entry.path().starts_with(&helixnotes))
+    {
+        let entry = entry.map_err(|error| format!("Could not scan note links: {error}"))?;
+        if is_walked_note(&entry)? {
+            notes.push(entry.into_path());
+        }
+    }
+    Ok(notes)
+}
+
+/// Update the wikilinks to a note that was renamed or moved, in every note of the vault. On an
+/// error every note it had already changed has its old text again, or the error starts with
+/// "Repair required".
 fn update_wikilinks_after_rename(
     vault_path: &str,
     old_path: &str,
@@ -1577,7 +1679,6 @@ fn update_wikilinks_after_rename_with_fault(
     fail_on_write: Option<usize>,
 ) -> Result<WikilinkUpdate, String> {
     let vault = Path::new(vault_path);
-    let hn_dir = helixnotes_dir(vault_path);
 
     // Vault-relative path ref (without .md), normalized to forward slashes so it
     // matches [[folder/note]] wikilinks on Windows (OS paths use backslashes there).
@@ -1598,20 +1699,8 @@ fn update_wikilinks_after_rename_with_fault(
     let old_rel_ref = rel_ref(old_path);
     let new_rel_ref = rel_ref(new_path);
 
-    let mut note_paths = Vec::new();
-    for entry in WalkDir::new(vault)
-        .into_iter()
-        .filter_entry(|entry| !is_hidden(entry.path()) && !entry.path().starts_with(&hn_dir))
-    {
-        let entry = entry.map_err(|error| format!("Could not scan note links: {error}"))?;
-        let path = entry.path();
-        if path.is_file()
-            && path.extension().and_then(|extension| extension.to_str()) == Some("md")
-            && path.to_string_lossy().as_ref() != new_path
-        {
-            note_paths.push(path.to_path_buf());
-        }
-    }
+    let mut note_paths = linking_notes(vault_path)?;
+    note_paths.retain(|path| path.to_string_lossy() != new_path);
 
     // Check if another note with the same old_title exists in the vault.
     // If so, title-based replacements (rules 1-3) are ambiguous and must be skipped,
@@ -1625,11 +1714,19 @@ fn update_wikilinks_after_rename_with_fault(
             .unwrap_or(false)
     });
 
-    let mut rewritten_paths = Vec::new();
-    let mut before_images = Vec::new();
+    let mut update = WikilinkUpdate { notes: Vec::new() };
+    let undo = |update: WikilinkUpdate, error: String| match update.rollback() {
+        Ok(()) => error,
+        Err(rollback_error) => format!("Repair required: {error}. {rollback_error}"),
+    };
     for path in note_paths {
-        let content = fs::read_to_string(&path)
-            .map_err(|error| format!("Could not read links in {}: {error}", path.display()))?;
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) => {
+                let error = format!("Could not read links in {}: {error}", path.display());
+                return Err(undo(update, error));
+            }
+        };
 
         let mut result = content.clone();
 
@@ -1674,62 +1771,41 @@ fn update_wikilinks_after_rename_with_fault(
         }
 
         if result != content {
-            before_images.push((path.clone(), content));
-            let write_result = if fail_on_write == Some(rewritten_paths.len()) {
-                Err(std::io::Error::other("injected backlink write failure"))
+            let written = if fail_on_write == Some(update.notes.len()) {
+                Err("injected backlink write failure".to_string())
             } else {
-                fs::write(&path, &result)
+                replace_linked_note(&path, &result)
             };
-            if let Err(error) = write_result {
-                let rollback = WikilinkUpdate {
-                    rewritten_paths,
-                    before_images,
-                }
-                .rollback();
-                return match rollback {
-                    Ok(()) => Err(format!(
-                        "Could not update links in {}: {error}",
-                        path.display()
-                    )),
-                    Err(rollback_error) => Err(format!(
-                        "Could not update links in {} ({error}); {rollback_error}",
-                        path.display()
-                    )),
-                };
+            if let Err(error) = written {
+                let error = format!("Could not update links in {}: {error}", path.display());
+                return Err(undo(update, error));
             }
-            rewritten_paths.push(path.to_string_lossy().to_string());
+            update.notes.push(RewrittenNote {
+                path,
+                before: content,
+                after: result,
+            });
         }
     }
-    Ok(WikilinkUpdate {
-        rewritten_paths,
-        before_images,
-    })
+    Ok(update)
 }
 
 fn preflight_wikilink_reads(vault_path: &str, source_path: &Path) -> Result<(), String> {
-    let vault = Path::new(vault_path);
-    let helixnotes = helixnotes_dir(vault_path);
-    for entry in WalkDir::new(vault)
-        .into_iter()
-        .filter_entry(|entry| !is_hidden(entry.path()) && !entry.path().starts_with(&helixnotes))
-    {
-        let entry = entry.map_err(|error| format!("Could not scan note links: {error}"))?;
-        let path = entry.path();
-        if path == source_path
-            || !path.is_file()
-            || path.extension().and_then(|extension| extension.to_str()) != Some("md")
-        {
-            continue;
+    for path in linking_notes(vault_path)? {
+        if path != source_path {
+            fs::read_to_string(&path)
+                .map_err(|error| format!("Could not read links in {}: {error}", path.display()))?;
         }
-        fs::read_to_string(path)
-            .map_err(|error| format!("Could not read links in {}: {error}", path.display()))?;
     }
     Ok(())
 }
 
+/// Take a moved note back to `original_path` with its old text, unless it no longer holds the
+/// `moved_bytes` that the move gave it.
 fn rollback_note_relocation(
     vault_path: &str,
     moved_path: &Path,
+    moved_bytes: &[u8],
     original_path: &Path,
     original_bytes: &[u8],
 ) -> Result<(), String> {
@@ -1750,7 +1826,16 @@ fn rollback_note_relocation(
         moved_path,
         original_parent,
         original_name,
-        |_| Ok(original_bytes.to_vec()),
+        |current| {
+            if current == moved_bytes {
+                Ok(original_bytes.to_vec())
+            } else {
+                Err(format!(
+                    "the note was changed by another writer and remains at {}",
+                    moved_path.display()
+                ))
+            }
+        },
     )?;
     if restored != original_path {
         let returned = crate::vault::relocation::relocate_file(
@@ -1783,7 +1868,13 @@ fn rollback_owned_note_relocation(
     original_bytes: &[u8],
 ) -> Result<(), String> {
     ensure_file_identity(moved_path, expected_identity, "the relocated note")?;
-    rollback_note_relocation(vault_path, moved_path, original_path, original_bytes)
+    rollback_note_relocation(
+        vault_path,
+        moved_path,
+        original_bytes,
+        original_path,
+        original_bytes,
+    )
 }
 
 pub fn rename_notebook(vault_path: &str, path: &str, new_name: &str) -> Result<String, String> {
@@ -1899,12 +1990,13 @@ fn move_note_with_outcome_inner(
             return match rollback_note_relocation(
                 &canonical_vault,
                 &dest,
+                published_raw.as_bytes(),
                 Path::new(&old_path),
                 &original_bytes,
             ) {
                 Ok(()) => Err(error),
                 Err(rollback_error) => Err(format!(
-                    "{error}; the note relocation could not be fully rolled back: {rollback_error}"
+                    "Repair required: {error}; the note relocation could not be fully rolled back: {rollback_error}"
                 )),
             };
         }
@@ -1921,13 +2013,22 @@ fn move_note_with_outcome_inner(
             let note_rollback = rollback_note_relocation(
                 &canonical_vault,
                 &dest,
+                published_raw.as_bytes(),
                 Path::new(&old_path),
                 &original_bytes,
             );
             let quick_access_rollback =
                 save_quick_access_entries(vault_path, &original_quick_access);
+            let repair_prefix = if link_rollback.is_err()
+                || note_rollback.is_err()
+                || quick_access_rollback.is_err()
+            {
+                "Repair required: "
+            } else {
+                ""
+            };
             return Err(format!(
-                "Could not update Quick Access after moving the note: {error}. Backlink rollback: {}. Note rollback: {}. Quick Access rollback: {}",
+                "{repair_prefix}Could not update Quick Access after moving the note: {error}. Backlink rollback: {}. Note rollback: {}. Quick Access rollback: {}",
                 rollback_result(&link_rollback),
                 rollback_result(&note_rollback),
                 rollback_result(&quick_access_rollback),
@@ -1941,9 +2042,28 @@ fn move_note_with_outcome_inner(
     );
     Ok(NoteMoveOutcome {
         path: new_path,
-        rewritten_paths: link_update.rewritten_paths,
+        rewritten_paths: link_update.rewritten_paths(),
         note: authoritative_note,
     })
+}
+
+/// What to tell the user about a delete or restore that failed after the note had moved.
+fn rolled_back(
+    failure: &str,
+    error: &str,
+    note: &Result<(), String>,
+    quick_access: &Result<(), String>,
+) -> String {
+    let repair_prefix = if note.is_err() || quick_access.is_err() {
+        "Repair required: "
+    } else {
+        ""
+    };
+    format!(
+        "{repair_prefix}{failure}: {error}. Note rollback: {}. Quick Access rollback: {}",
+        rollback_result(note),
+        rollback_result(quick_access)
+    )
 }
 
 fn rollback_result(result: &Result<(), String>) -> &str {
@@ -2181,10 +2301,10 @@ pub fn move_notebook_with_active(
     }
 
     let mut notes = Vec::new();
-    for entry in WalkDir::new(&src) {
+    for entry in WalkDir::new(&src).sort_by_file_name() {
         let entry = entry.map_err(|error| format!("Could not scan notebook: {error}"))?;
         let path = entry.path();
-        if !path.is_file() || path.extension().and_then(|value| value.to_str()) != Some("md") {
+        if !is_walked_note(&entry)? {
             continue;
         }
         let before = fs::read(path)
@@ -2245,8 +2365,12 @@ pub fn move_notebook_with_active(
             after: note.after.clone(),
         })
         .collect();
-    let transaction =
+    let mut transaction =
         crate::vault::relocation::relocate_directory(Path::new(vault_path), &src, &dest, rewrites)?;
+    if let Err(error) = transaction.forget_record() {
+        let rollback = transaction.rollback().err().into_iter().collect();
+        return Err(notebook_move_failure(error, rollback, false));
+    }
 
     let mut link_updates = Vec::new();
     for note in &notes {
@@ -2306,7 +2430,7 @@ pub fn move_notebook_with_active(
     }
 
     // Acquire the active document's final category/backlink-rewritten bytes while the
-    // directory transaction can still roll back. After commit, commands must not fail in a
+    // directory transaction can still roll back. After that, commands must not fail in a
     // way that strands the frontend on the vanished source path.
     let active_note = match active_relative {
         Some(relative) => {
@@ -2333,8 +2457,8 @@ pub fn move_notebook_with_active(
         None => None,
     };
 
-    transaction.commit().map(|path| MoveNotebookOutcome {
-        path: path.to_string_lossy().to_string(),
+    Ok(MoveNotebookOutcome {
+        path: dest.to_string_lossy().to_string(),
         active_note,
     })
 }
@@ -2391,8 +2515,11 @@ fn save_notebook_icons(
     icons: &std::collections::HashMap<String, String>,
 ) -> Result<(), String> {
     let data = serde_json::to_string_pretty(icons).map_err(|error| error.to_string())?;
-    fs::write(helixnotes_dir(vault_path).join("notebook_icons.json"), data)
-        .map_err(|error| error.to_string())
+    crate::durable::replace(
+        &helixnotes_dir(vault_path).join("notebook_icons.json"),
+        data.as_bytes(),
+        crate::durable::Mode::Shared,
+    )
 }
 
 fn rollback_notebook_move(
@@ -2513,10 +2640,9 @@ fn restore_note_inner(
     let source_filename = src.file_name().unwrap_or_default().to_string_lossy();
     let source_meta = frontmatter::parse_note(&raw, &source_filename).0;
     let manifest_path = trashed_note_manifest_path(src);
-    let manifest = if manifest_path.exists() {
-        let data = fs::read(&manifest_path).map_err(|error| error.to_string())?;
+    let manifest = if let Some(data) = read_if_present(&manifest_path)? {
         let manifest: TrashedNoteManifest =
-            serde_json::from_slice(&data).map_err(|error| error.to_string())?;
+            serde_json::from_str(&data).map_err(|error| error.to_string())?;
         // Byte-identical to what was trashed, so an id that reads differently now is the parser's.
         let unchanged = manifest.content_sha256.as_ref() == Some(&source_hash);
         if !unchanged && manifest.note_id != source_meta.id {
@@ -2571,8 +2697,18 @@ fn restore_note_inner(
         match read_file_snapshot(&dest, "the restored note") {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                return Err(format!(
-                    "Repair required: the note left Trash, but it could not be verified: {error}"
+                let note_rollback = rollback_note_relocation(
+                    &vault_root.to_string_lossy(),
+                    &dest,
+                    raw.as_bytes(),
+                    src,
+                    raw.as_bytes(),
+                );
+                return Err(rolled_back(
+                    "Could not verify the restored note",
+                    &error,
+                    &note_rollback,
+                    &Ok(()),
                 ));
             }
         };
@@ -2647,15 +2783,11 @@ fn restore_note_inner(
                 .as_ref()
                 .map(|original| save_quick_access_entries(vault_path, original))
                 .unwrap_or(Ok(()));
-            let repair_prefix = if note_rollback.is_err() || quick_access_rollback.is_err() {
-                "Repair required: "
-            } else {
-                ""
-            };
-            return Err(format!(
-                "{repair_prefix}Could not restore Quick Access with the note: {error}. Note rollback: {}. Quick Access rollback: {}",
-                rollback_result(&note_rollback),
-                rollback_result(&quick_access_rollback)
+            return Err(rolled_back(
+                "Could not restore Quick Access with the note",
+                &error,
+                &note_rollback,
+                &quick_access_rollback,
             ));
         }
     }
@@ -2670,7 +2802,6 @@ fn restore_note_inner(
                 "the restored note",
             )
             .and_then(|_| fs::remove_file(&manifest_path).map_err(|error| error.to_string()))
-            .and_then(|_| sync_parent_directory(&manifest_path).map_err(|error| error.to_string()))
         };
         if let Err(error) = manifest_remove {
             let note_rollback = rollback_owned_note_relocation(
@@ -2684,16 +2815,20 @@ fn restore_note_inner(
                 .as_ref()
                 .map(|original| save_quick_access_entries(vault_path, original))
                 .unwrap_or(Ok(()));
-            let repair_prefix = if note_rollback.is_err() || quick_access_rollback.is_err() {
-                "Repair required: "
-            } else {
-                ""
-            };
-            return Err(format!(
-                "{repair_prefix}Could not remove Trash restore metadata: {error}. Note rollback: {}. Quick Access rollback: {}",
-                rollback_result(&note_rollback),
-                rollback_result(&quick_access_rollback)
+            return Err(rolled_back(
+                "Could not remove Trash restore metadata",
+                &error,
+                &note_rollback,
+                &quick_access_rollback,
             ));
+        }
+    }
+
+    if manifest.is_some() {
+        // Too late to take the restore back, and a power cut could only bring back metadata for a
+        // note that is no longer in Trash.
+        if let Err(error) = sync_parent_directory(&manifest_path) {
+            log::warn!("Could not sync the removal of Trash restore metadata: {error}");
         }
     }
 
@@ -2738,7 +2873,7 @@ pub fn restore_notebook(vault_path: &str, trash_path: &str) -> Result<String, St
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
-    fs::rename(src, &dest).map_err(|e| e.to_string())?;
+    fs::rename(src, &dest).map_err(|error| crate::durable::explain_rename(&error))?;
     // Clean up .meta file
     let _ = fs::remove_file(&meta_path);
     Ok(dest.to_string_lossy().to_string())
@@ -2872,15 +3007,23 @@ pub(crate) fn normalize_notebook_icon_key(path: &str) -> String {
     path.replace('\\', "/")
 }
 
+/// The text of a file, or `None` only when there is no such file: whoever saves next would
+/// replace one that merely could not be read.
+fn read_if_present(path: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("Could not read {}: {error}", path.display())),
+    }
+}
+
 pub fn load_notebook_icons(
     vault_path: &str,
 ) -> Result<std::collections::HashMap<String, String>, String> {
     let icons_path = helixnotes_dir(vault_path).join("notebook_icons.json");
-    if !icons_path.exists() {
+    let Some(data) = read_if_present(&icons_path)? else {
         return Ok(std::collections::HashMap::new());
-    }
-
-    let data = fs::read_to_string(&icons_path).map_err(|e| e.to_string())?;
+    };
     let icons: std::collections::HashMap<String, String> =
         serde_json::from_str(&data).map_err(|e| e.to_string())?;
     Ok(icons
@@ -2904,10 +3047,7 @@ pub fn set_notebook_icon(
             icons.remove(&notebook_key);
         }
     }
-    let icons_path = helixnotes_dir(vault_path).join("notebook_icons.json");
-    let data = serde_json::to_string_pretty(&icons).map_err(|e| e.to_string())?;
-    fs::write(&icons_path, data).map_err(|e| e.to_string())?;
-    Ok(())
+    save_notebook_icons(vault_path, &icons)
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -2945,15 +3085,14 @@ fn save_quick_access_entries(vault_path: &str, entries: &[QuickAccessEntry]) -> 
         entries: entries.to_vec(),
     })
     .map_err(|error| error.to_string())?;
-    fs::write(&qa_path, data).map_err(|error| error.to_string())
+    crate::durable::replace(&qa_path, data.as_bytes(), crate::durable::Mode::Shared)
 }
 
 fn load_quick_access_entries(vault_path: &str) -> Result<Vec<QuickAccessEntry>, String> {
     let qa_path = helixnotes_dir(vault_path).join("quick_access.json");
-    if !qa_path.exists() {
+    let Some(data) = read_if_present(&qa_path)? else {
         return Ok(Vec::new());
-    }
-    let data = fs::read_to_string(&qa_path).map_err(|error| error.to_string())?;
+    };
     match serde_json::from_str::<StoredQuickAccess>(&data).map_err(|error| error.to_string())? {
         StoredQuickAccess::Current(file) if file.version == 1 => Ok(file.entries),
         StoredQuickAccess::Current(file) => Err(format!(
@@ -3657,6 +3796,110 @@ mod tests {
         assert_eq!(fs::read(&first.path).unwrap(), first_before);
         assert_eq!(fs::read(&second.path).unwrap(), second_before);
         assert!(!vault.join("Projects/Renamed Target.md").exists());
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn a_new_file_can_have_the_longest_name_there_is() {
+        let vault = scaffolded_vault("longest-name");
+        let path = vault.join("Areas").join("n".repeat(255));
+        super::write_new_file_durable(&path, b"text", None).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"text");
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_note_that_is_a_symlink_stays_one() {
+        let vault = scaffolded_vault("rename-backlink-symlink");
+        let vault_str = vault.to_string_lossy().to_string();
+        let target = create_note(&vault_str, Some("Projects"), "Target").unwrap();
+        let real = vault.join(".helixnotes/elsewhere.md");
+        fs::write(&real, "See [[Target]].").unwrap();
+        let link = vault.join("Areas/Link.md");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        super::rename_note(&target.path, "Renamed", &vault_str).unwrap();
+
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "See [[Renamed]].");
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn links_change_in_notes_with_any_name_the_filesystem_takes() {
+        let vault = scaffolded_vault("rename-backlink-names");
+        let vault_str = vault.to_string_lossy().to_string();
+        let target = create_note(&vault_str, Some("Projects"), "Target").unwrap();
+        #[cfg_attr(any(windows, target_os = "macos"), allow(unused_mut))]
+        let mut linked = vec![vault.join("Areas").join("n".repeat(251) + ".md")];
+        // macOS refuses such a name itself.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            linked.push(
+                vault
+                    .join("Areas")
+                    .join(std::ffi::OsStr::from_bytes(b"caf\xe9.md")),
+            );
+        }
+        for path in &linked {
+            fs::write(path, "See [[Target]].").unwrap();
+        }
+
+        super::rename_note(&target.path, "Renamed", &vault_str).unwrap();
+
+        for path in &linked {
+            assert_eq!(fs::read_to_string(path).unwrap(), "See [[Renamed]].");
+        }
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn a_read_only_linked_note_undoes_the_rename() {
+        let vault = scaffolded_vault("rename-backlink-read-only");
+        let vault_str = vault.to_string_lossy().to_string();
+        let target = create_note(&vault_str, Some("Projects"), "Target").unwrap();
+        let before = fs::read(&target.path).unwrap();
+        let locked = vault.join("Areas/Locked.md");
+        fs::write(&locked, "See [[Target]].").unwrap();
+        let writable = fs::metadata(&locked).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&locked, read_only).unwrap();
+
+        let error = super::rename_note(&target.path, "Renamed", &vault_str).unwrap_err();
+
+        assert!(error.contains("read-only"), "{error}");
+        assert_eq!(fs::read_to_string(&locked).unwrap(), "See [[Target]].");
+        assert_eq!(fs::read(&target.path).unwrap(), before);
+        assert!(!vault.join("Projects/Renamed.md").exists());
+        fs::set_permissions(&locked, writable).unwrap();
+        fs::remove_dir_all(vault).unwrap();
+    }
+
+    #[test]
+    fn a_rollback_keeps_a_linked_note_that_another_writer_changed() {
+        let vault = scaffolded_vault("rollback-other-writer");
+        let note = |name: &str, now: &str| {
+            let path = vault.join("Areas").join(name);
+            fs::write(&path, now).unwrap();
+            super::RewrittenNote {
+                path,
+                before: "old".to_string(),
+                after: "new".to_string(),
+            }
+        };
+        let update = super::WikilinkUpdate {
+            notes: vec![note("Ours.md", "new"), note("Theirs.md", "newer")],
+        };
+
+        let error = update.rollback().unwrap_err();
+
+        assert!(error.contains("Theirs.md") && !error.contains("Ours.md"));
+        let text = |name: &str| fs::read_to_string(vault.join("Areas").join(name)).unwrap();
+        assert_eq!(text("Ours.md"), "old");
+        assert_eq!(text("Theirs.md"), "newer");
         fs::remove_dir_all(vault).unwrap();
     }
 

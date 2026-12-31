@@ -621,10 +621,10 @@ fn collect_snapshot(
 /// arrived yet (ADR-0002).
 pub fn note_deleted(vault_path: &Path, note_path: &str) -> Result<(), String> {
     // Vaults that never set Notion up pay nothing for this.
-    if !config::notion_dir(vault_path).exists() {
+    if !has_notion(vault_path)? {
         return Ok(());
     }
-    let Some(note_id) = note_id_at(note_path) else {
+    let Some(note_id) = note_id_at(note_path)? else {
         return Ok(());
     };
     map::tombstone(vault_path, &note_id).map_err(|error| {
@@ -637,10 +637,10 @@ pub fn note_deleted(vault_path: &Path, note_path: &str) -> Result<(), String> {
 /// Costs no API call and keeps the page identity: the page was never touched, so a restore
 /// that happens before the publisher runs nets out to nothing at all.
 pub fn note_restored(vault_path: &Path, note_path: &str) -> Result<(), String> {
-    if !config::notion_dir(vault_path).exists() {
+    if !has_notion(vault_path)? {
         return Ok(());
     }
-    let Some(note_id) = note_id_at(note_path) else {
+    let Some(note_id) = note_id_at(note_path)? else {
         return Ok(());
     };
     map::restore(vault_path, &note_id)
@@ -736,10 +736,30 @@ pub fn with_notes_restored<T>(
     }
 }
 
-fn note_id_at(note_path: &str) -> Option<String> {
-    let raw = std::fs::read_to_string(note_path).ok()?;
+/// The note's id, or `None` when it has none or is gone.
+fn note_id_at(note_path: &str) -> Result<Option<String>, String> {
+    let raw = match std::fs::read_to_string(note_path) {
+        Ok(raw) => raw,
+        // Text that is not UTF-8 has no id either, and will not have one on another try.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(format!("Could not read {note_path}: {error}")),
+    };
     let (meta, _) = crate::vault::frontmatter::parse_note(&raw, "");
-    Some(meta.id).filter(|id| !id.trim().is_empty())
+    Ok(Some(meta.id).filter(|id| !id.trim().is_empty()))
+}
+
+/// Whether Notion was ever set up for this vault.
+fn has_notion(vault_path: &Path) -> Result<bool, String> {
+    config::notion_dir(vault_path)
+        .try_exists()
+        .map_err(|error| format!("Could not look for the vault's Notion folder: {error}"))
 }
 
 // ── the last run, recorded where both the app and #57's process can read it ──
