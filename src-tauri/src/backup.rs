@@ -1397,18 +1397,14 @@ mod tests {
         done()
     }
 
-    /// The folder of the backups can be in the vault, which can be opened through a symlink.
+    /// The folder of the backups can be in the vault, whose path can be spelled another way, as by
+    /// a symlink.
     #[test]
     fn a_backup_does_not_have_a_part_of_itself_in_it() {
         let (root, vault, _, _) = restore_fixture("backup-in-vault");
         let backups = vault.join("Backups");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&vault, root.join("link")).unwrap();
-        for vault in [
-            &vault,
-            #[cfg(unix)]
-            &root.join("link"),
-        ] {
+        let respelled = vault.join("..").join(vault.file_name().unwrap());
+        for vault in [vault, respelled] {
             let backup = create_backup(vault.to_str().unwrap(), &backups, true).unwrap();
             let archive = ZipArchive::new(fs::File::open(&backup.path).unwrap()).unwrap();
             let itself: Vec<_> = archive
