@@ -68,7 +68,8 @@ Each finding names its form in [docs/agents/defects/forms.json](docs/agents/defe
 Before a change goes to any review, whoever wrote it answers the guide again against the diff and fixes
 what turns up. A commit that fixes a defect has type `fix` and a test that fails on an assertion without
 the fix; `pnpm fix-proof` checks that before a review and in CI. Where no test can, the last paragraph of
-the commit message says `Fix-Proof: none, <reason>`. To settle an older commit, a later one says
+the commit message says `Fix-Proof: none, <reason>`. A fix that updates a Node package needs that line too,
+because the check never installs the old package. To settle an older commit, a later one says
 `Fix-Proof-For: <sha> none, <reason>`, or `Fix-Proof-For: <sha>` when its own tests prove that fix. Keep
 the reason on one line, or indent the lines after it; git drops the rest otherwise.
 
