@@ -147,7 +147,10 @@ export const testFunctions = (path, text) => new Map(testSpans(path, text).map((
 
 /** A text without its tests, and without the space before each, so that another test changes nothing in it. */
 function withoutTests(path, text) {
-  return testSpans(path, text).reverse().reduce((rest, { start, end }) => rest.slice(0, start).trimEnd() + rest.slice(end), text);
+  const spans = testSpans(path, text);
+  // One within another goes with it.
+  const outer = spans.filter(({ start }) => !spans.some((other) => other.start < start && start < other.end));
+  return outer.reverse().reduce((rest, { start, end }) => rest.slice(0, start).trimEnd() + rest.slice(end), text);
 }
 
 /** The names of the tests that differ between two texts of a file. */

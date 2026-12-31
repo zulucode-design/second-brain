@@ -593,6 +593,9 @@ test('the Rust tests that may use changed test code are those of its file, or al
   assert.deepEqual(sharingTests('src-tauri/src/vault.rs', sample(' '), sample(''), true), ['vault::smoke']);
   const mixed = (space) => `fn a() {}\n#[cfg(test)]\nmod tests {\n${sample(space)}}\n`;
   assert.deepEqual(sharingTests('src-tauri/src/vault.rs', mixed(' '), mixed(''), false), ['vault::tests::smoke']);
+  const nested = (value) => `#[test]\nfn outer() {\n#[test]\nfn inner() { assert_eq!(1, 1); assert_eq!(2, 2); }\n}\nconst EXPECTED: u8 = ${value};\n`;
+  assert.deepEqual(sharingTests('src-tauri/src/vault.rs', nested(1), nested(0), true), ['vault::outer', 'vault::inner']);
+  assert.deepEqual(sharingTests('src-tauri/src/vault.rs', `#[cfg(test)]\nmod tests {\n${nested(1)}}\n`, `#[cfg(test)]\nmod tests {\n${nested(0)}}\n`, false), ['vault::tests::outer', 'vault::tests::inner']);
   const more = file('').replace('}\n}\n', '}\n\n    #[test]\n    fn two() {}\n}\n');
   assert.deepEqual(sharing(more), []);
   assert.deepEqual(sharing('fn help() {}\n#[test]\nfn two() {}\n', true), ['vault::two']);
