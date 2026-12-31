@@ -116,9 +116,11 @@ fn create_backup_of_kind(
         let backup_path = backup_dir.join(&filename);
         match crate::durable::publish_new(&unfinished.archive, &backup_path) {
             Ok(()) => break (filename, backup_path),
-            // Names count in seconds, so another backup has this one. Never write over it.
+            // Names count in seconds, so another backup has this one. Never write over it, and never
+            // take a later time than it is: the clean-up would keep this one in place of a newer one.
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                now += chrono::Duration::seconds(1);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                now = Utc::now();
             }
             Err(error) => return Err(format!("Failed to create backup file: {error}")),
         }
@@ -1468,6 +1470,20 @@ mod tests {
         drop(running);
         assert!(!archive.exists() && !record.exists());
         fs::remove_file(away_record).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_newest_backup_stays_however_fast_they_follow_each_other() {
+        let root = std::env::temp_dir().join(format!("sb-backup-pace-{}", Uuid::new_v4()));
+        let (vault, backups) = (root.join("vault"), root.join("backups"));
+        fs::create_dir_all(&vault).unwrap();
+        for _ in 0..3 {
+            let newest = create_backup(vault.to_str().unwrap(), &backups, true).unwrap();
+            assert!(newest.created <= chrono::Utc::now().to_rfc3339());
+            cleanup_old_backups(&backups, 1).unwrap();
+            assert!(Path::new(&newest.path).exists());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
