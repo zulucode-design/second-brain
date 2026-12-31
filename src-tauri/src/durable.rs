@@ -470,26 +470,31 @@ pub fn publish_new(source: &Path, destination: &Path) -> std::io::Result<()> {
 /// know, so a file that cannot give it up has not moved.
 #[cfg(not(windows))]
 pub fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
-    if name_new(source, destination)? {
-        std::fs::remove_file(source).map_err(|error| {
-            use std::os::unix::fs::MetadataExt;
-            let file =
-                |path: &Path| std::fs::symlink_metadata(path).map(|file| (file.dev(), file.ino()));
-            // Two names of one file, so nothing goes with the new one.
-            let taken_back = remove_if(destination, |new| Ok(file(source)? == file(new)?));
-            let stays = match taken_back {
-                Ok(true) => return error,
-                Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => return error,
-                Ok(false) => "another program changed one of the two".to_string(),
-                Err(why) => why.to_string(),
-            };
-            std::io::Error::new(
-                error.kind(),
-                format!("{error}; {} stays: {stays}", destination.display()),
-            )
-        })?;
+    if !name_new(source, destination)? {
+        return Ok(());
     }
-    Ok(())
+    use std::os::unix::fs::MetadataExt;
+    let file = |path: &Path| std::fs::symlink_metadata(path).map(|file| (file.dev(), file.ino()));
+    // While both are names of one file, nothing goes with either.
+    let drop_name = |name, other| remove_if(name, |hidden| Ok(file(other)? == file(hidden)?));
+    let changed = "another program changed one of the two";
+    let error = match drop_name(source, destination) {
+        Ok(true) => return Ok(()),
+        // Another program has removed the old name, so the file has moved.
+        Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(false) => std::io::Error::other(changed),
+        Err(error) => error,
+    };
+    let stays = match drop_name(destination, source) {
+        Ok(true) => return Err(error),
+        Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => return Err(error),
+        Ok(false) => changed.to_string(),
+        Err(why) => why.to_string(),
+    };
+    Err(std::io::Error::new(
+        error.kind(),
+        format!("{error}; {} stays: {stays}", destination.display()),
+    ))
 }
 
 #[cfg(windows)]
@@ -661,7 +666,9 @@ pub(crate) mod tests {
         use crate::fault_sweep::libc_hooks::{watch, without, Act, Fault};
         const THEIRS: &str = "what another program wrote";
         fn the_old_one_cannot_go(step: &str) -> bool {
-            step.starts_with("remove ") && step.ends_with("/old.md")
+            // In two steps, or in one.
+            step.starts_with("rename ") && step.contains("/old.md -> ")
+                || step.starts_with("remove ") && step.ends_with("/old.md")
         }
         /// The folder, before the new name goes, in one step or in two.
         fn before_the_new_one_goes(step: &str) -> Option<&Path> {
@@ -692,12 +699,20 @@ pub(crate) mod tests {
             }
             the_old_one_cannot_go(step)
         };
-        let cases: [(Act, _, _); 4] = [
+        let old_saved_before_it_goes = |step: &str| {
+            if the_old_one_cannot_go(step) {
+                let old = &step["rename ".len()..].split(" -> ").next().unwrap();
+                save(Path::new(old));
+            }
+            false
+        };
+        let cases: [(Act, _, _); 5] = [
             (the_old_one_cannot_go, "text", None),
             // It is one file, so the edit is there under the old name.
             (edited, THEIRS, None),
             (new_saved, "text", Some(THEIRS)),
             (old_saved, THEIRS, Some("text")),
+            (old_saved_before_it_goes, THEIRS, Some("text")),
         ];
         for (act, at_old, at_new) in cases {
             let dir = scratch();
