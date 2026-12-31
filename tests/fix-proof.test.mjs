@@ -649,25 +649,46 @@ test('a brace in the type a Rust helper returns is not taken for its body', () =
   assert.ok(kept && !kept.includes('super::b()') && kept.includes('fn one() {}'), String(kept));
 });
 
-test('a fix is not taken out of a file whose tests have a macro that Rust reads by its place', () => {
+test('a fix is not taken out of a file where moving the tests could change which macro is called', () => {
   const path = 'src-tauri/src/a.rs';
   const taken = (text) => withTests(path, bodyOf(path, text), text);
   const value = 'macro_rules! value { () => { 1 } }';
-  const refused = { message: /src-tauri\/src\/a\.rs.*macro outside a module/, kind: 'covered' };
-  for (const tests of [
+  const refused = { message: /src-tauri\/src\/a\.rs.*has a macro outside/, kind: 'covered' };
+  for (const macro of [
+    value,
     `#[cfg(test)]\n${value}`,
-    `#[cfg(test)]\n#[allow(unused_macros)]\n${value}`,
+    `#[cfg(test)]\n#[doc = concat! { "a" }]\n${value}`,
+    `#[cfg_attr(test, doc = concat! { "a" })]\n#[cfg(test)]\n${value}`,
     `#[cfg(test)]\n#[macro_use]\nmod help {\n    ${value}\n}`,
-    `#[macro_use]\n#[cfg(test)]\nmod help {\n    ${value}\n}`,
-    '#[cfg(test)]\n#[macro_use]\nmod help;',
+    '#[macro_use]\nmod help;',
+    '#[macro_use]\nextern crate help;',
+    'crate::defines_value! { 1 }',
+    'include!("help.rs");',
   ]) {
-    for (const first of ['', '#![allow(dead_code)]\n', 'macro_rules! value { () => { 0 } }\n']) {
-      assert.throws(() => taken(`${first}${tests}\nfn b() -> u8 { value!() }\n`), refused, first + tests);
+    for (const first of ['', '#![allow(dead_code)]\n', 'use std::fmt;\n', 'fn a() {}\n']) {
+      assert.throws(() => taken(`${first}${macro}\nfn b() {}\n#[cfg(test)]\nmod tests {}\n`), refused, first + macro);
     }
   }
-  // A macro of the app stays where it is, and one inside a module of the tests moves with it.
-  const text = `${value}\nfn b() -> u8 { value!() }\n#[cfg(test)]\nmod tests {\n    ${value}\n    #[test]\n    fn one() { assert_eq!(value!(), 1); }\n}`;
+  // The code before the fix counts too, and what only calls or holds a macro does not.
+  assert.throws(() => withTests(path, value, 'fn b() {}\n#[cfg(test)]\nmod tests {}'), refused);
+  const text = `const A: &str = concat!("a");\nfn b() -> u8 {\n    ${value}\n    value!()\n}\n#[cfg(test)]\nthread_local! {\n}\n#[cfg(test)]\nmod tests {\n    ${value}\n    #[test]\n    fn one() { assert_eq!(value!(), 1); }\n}`;
   assert.equal(taken(text).trim(), text);
+});
+
+test('a Rust test that would fail only because it was moved is no proof', (t) => {
+  const { commit, prove } = makeRepo(t);
+  const value = (number) => `macro_rules! value { () => { ${number} } }\n`;
+  const add = (body) => `pub fn add(a: i32, b: i32) -> i32 {\n    ${body}\n}\n`;
+  const tests = (check) => `#[cfg(test)]\nmod tests {\n${check}}\n`;
+  const shadowed = (body, check) => ({ 'src-tauri/src/lib.rs': `${value(0)}#[cfg(test)]\n#[doc = concat! { "a" }]\n${value(1)}pub fn b() -> i32 {\n    value!()\n}\n${add(body)}${tests(check)}` });
+  const between = (body, check) => ({ 'src-tauri/src/lib.rs': `${value(1)}${tests(check)}${value(0)}pub fn b() -> i32 {\n    value!()\n}\n${add(body)}` });
+  commit('feat: crate', { 'src-tauri/Cargo.toml': CARGO, 'src-tauri/Cargo.lock': LOCK, ...shadowed('a - b', '') });
+  commit('fix: shadowed', shadowed('a + b', rustTest('one', 'assert_eq!(super::b(), 1);')));
+  commit('feat: between', between('a - b', ''));
+  commit('fix: between', between('a + b', rustTest('one', 'assert_eq!(value!(), 1);')));
+  const { status, report, verdicts } = prove();
+  assert.equal(status, 1);
+  assert.deepEqual(verdicts, ['covered', 'covered'], JSON.stringify(report.commits, null, 1));
 });
 
 test('where a Rust test panicked is read from what cargo prints', () => {

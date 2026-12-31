@@ -121,14 +121,17 @@ export function oldBody(path, now, old, diff, keepItems) {
 
 export const bodyOf = (path, text) => split(path, text).body.map(({ line }) => line).join('\n');
 
+// What defines a macro where it stands, or may: any macro called between the items, but one of the standard library.
+const MACRO = /\bmacro_(?:rules|use)\b|(?:^|[;}\]])\s*(?!(?:std\s*::\s*)?thread_local\b)(?:\w+\s*::\s*)*\w+\s*!\s*[({[]/g;
+
 /**
- * The body with the tests of `text` after it. The place of a macro says who can call it and which one of that name they
- * get, so tests with a macro of their own outside a module cannot move. A wrong place could fail a test that proves nothing.
+ * The body with the tests of `text` after it. The place of code says which macros it can call, and which one of a name
+ * it gets. So where a file has a macro outside its functions and modules, moving the tests could fail one that proves
+ * nothing, and the fix is refused.
  */
 export function withTests(path, body, text) {
-  const code = maskRust(path, text);
-  const placed = testRanges(path, code).some(([start, end]) => depthAt(code, start) === 0 && /\bmacro_(?:rules|use)\b/.test(code.slice(start, end).split(/[{;]/)[0]));
-  if (placed) throw Object.assign(new Error(`the fix cannot be taken out of ${path}, because its tests have a macro outside a module, and Rust reads that by its place`), { kind: 'covered' });
+  const placed = [text, body].map((each) => maskRust(path, each)).some((code) => [...code.matchAll(MACRO)].some(({ index, 0: found }) => depthAt(code, index + found.search(/\w/)) === 0));
+  if (placed) throw Object.assign(new Error(`the fix cannot be taken out of ${path}, because the file has a macro outside its functions and modules, and moving the tests could change which macro is called`), { kind: 'covered' });
   return `${body}\n${split(path, text).tests.join('\n')}\n`;
 }
 
