@@ -130,6 +130,9 @@ export function oldBody(path, now, old, diff, keepItems) {
 
 export const bodyOf = (path, text) => split(path, text).body.map(({ line }) => line).join('\n');
 
+// The only ways for code to learn its line: `line!` and `column!` under their name or imported, a caller, and a panic.
+const OWN_LINE = /\b(?:line|column)\s*!|\buse\s[^;]*\b(?:line|column)\b|::\s*(?:line|column|caller)\b|\.\s*location\s*\(/;
+
 /**
  * The body with the tests of `text` after it. In Rust the place of an item says nothing, but for a macro: what stands
  * after it can call it, and gets the last one of its name. So a file with one outside its functions and modules is refused.
@@ -140,7 +143,7 @@ export function withTests(path, body, text) {
   const codes = [text, body].map((each) => maskRust(path, each));
   const placed = codes.some((code) => [...code.matchAll(/\bmacro_(?:rules|use)\b/g)].some(({ index }) => depthAt(code, index) === 0));
   if (placed) throw cannot(path, 'the file has a macro outside its functions and modules, and moving the tests could change which macro is called');
-  if (codes.some((code) => /\b(?:line|column)\s*!\s*[([{]|\bstd\s*::\s*(?:line|column)\b|\bpanic\s*::\s*(?:\{[^}]*\b)?Location\b|\bLocation\s*::\s*caller\b/.test(code))) throw cannot(path, 'the file asks for the line of its own code, and moving the tests changes it');
+  if (codes.some((code) => OWN_LINE.test(code))) throw cannot(path, 'the file asks for the line of its own code, and moving the tests changes it');
   return `${body}\n${split(path, text).tests.join('\n')}\n`;
 }
 

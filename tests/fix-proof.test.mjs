@@ -671,9 +671,13 @@ test('a fix is not taken out where a Rust test could fail only because code move
     refused('import between two macros', `${value(0)}${value(1)}${add('a - b')}`, `${value(0)}use value as chosen;\n${value(1)}${add('a + b')}${tests(rustTest('first', 'assert_eq!(super::chosen!(), 0);'))}`, macro),
     refused('macro of the old code', `${value(1)}${add('a - b')}`, `${add('a + b')}${tests(adds)}`, macro),
     refused('macro of a module', `mod help {}\n${add('a - b')}`, `#[macro_use]\nmod help {\n    ${value(0)}}\n${add('a + b')}${tests(adds)}`, macro),
-    refused('line of a test', `pub fn zero() -> i32 {\n    0\n}\n${add('a - b')}`, `${tests(rustTest('own_line', 'assert_eq!(line!(), 5);'))}pub fn zero() -> i32 {\n    0\n}\n${add('a + b')}`, line),
-    refused('line of a new item', add('a - b'), `pub fn source_line() -> u32 { std::line!() }\n${add('a + b')}${tests(rustTest('first', 'assert_eq!(super::source_line(), 1);'))}`, line),
-    refused('line of a caller', add('a - b'), `${tests(rustTest('caller', 'assert_eq!(std::panic::Location::caller().line(), 5);'))}${add('a + b')}`, line),
+    ...[
+      ['', 'std::line!()'], ['use std::{line as at};\n    ', 'at!()'], ['use core::line as at;\n    ', 'at!()'], ['', 'std::panic::Location::caller().line()'],
+      ['use std::panic as p;\n    use p::Location as Here;\n    ', 'Here::caller().line()'],
+    ].flatMap(([use, own], index) => [
+      refused(`line of a test ${index}`, `pub fn zero() -> i32 {\n    0\n}\n${add('a - b')}`, `${tests(`    ${use}${rustTest('own_line', `assert_eq!(${own}, ${use.split('\n').length + 4});`)}`)}pub fn zero() -> i32 {\n    0\n}\n${add('a + b')}`, line),
+      refused(`line of a new item ${index}`, add('a - b'), `${use}pub fn source_line() -> u32 { ${own} }\n${add('a + b')}${tests(rustTest('first', `assert_eq!(super::source_line(), ${use.split('\n').length});`))}`, line),
+    ]),
     ...['3', '9'].map((last) => refused(`hook before ${last}`,
       'pub fn log() -> Vec<u8> {\n    let mut log = vec![];\n    log.push(1);\n    log.push(4);\n    log\n}\n',
       `pub fn log() -> Vec<u8> {\n    let mut log = vec![];\n    log.push(2);\n    #[cfg(test)]\n    log.push(9);\n    log.push(${last});\n    log\n}\n${tests(rustTest('second', 'assert_eq!(super::log()[1], 9);'))}`, hook)),
