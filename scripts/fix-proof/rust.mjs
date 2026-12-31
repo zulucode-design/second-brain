@@ -3,7 +3,8 @@ import { closing, functionParts, isTestOnly, lineAt, maskRust, testRanges } from
 
 /**
  * Whether only test builds compile a file. `read` gives the text of a file of the same commit, or undefined. A file says
- * so itself now. In commits from before that rule only the `mod` line in its parent file does.
+ * so itself now. In commits from before that rule only the `mod` lines in its parent files do, and then all of them must:
+ * one for the shipped app, beside one for tests, ships the file.
  */
 export function isTestFile(path, read) {
   const text = read(path);
@@ -12,11 +13,12 @@ export function isTestFile(path, read) {
   // The crate's root has no parent, and the folder of a module lies beside its file.
   if (!folder?.startsWith('src-tauri/src') || (folder === 'src-tauri/src' && ['lib', 'main'].includes(name))) return false;
   const parents = folder === 'src-tauri/src' ? ['lib', 'main'].map((root) => `${folder}/${root}.rs`) : [`${folder}.rs`, `${folder}/mod.rs`];
-  return parents.some((parent) => {
+  const declared = parents.flatMap((parent) => {
     const code = maskRust(parent, read(parent) ?? '');
-    const line = code.search(new RegExp(`\\bmod\\s+${name}\\s*;`));
-    return line >= 0 && (testRanges(parent, code).some(([start, end]) => start <= line && line < end) || isTestFile(parent, read));
+    const ranges = testRanges(parent, code);
+    return [...code.matchAll(new RegExp(`\\bmod\\s+(?:r#)?${name}\\s*;`, 'g'))].map(({ index }) => ranges.some(([start, end]) => start <= index && index < end) || isTestFile(parent, read));
   });
+  return declared.length > 0 && declared.every(Boolean);
 }
 
 /** The text with `#[cfg(test)]` before each `mod` line whose file says it is a test, so that the line stays with the tests. */
@@ -40,7 +42,8 @@ function holder(code, offset) {
 
 /**
  * A file as its lines: `tests` are the test items at the top level, and `body` is the rest. In `body`
- * a line that only test builds compile, such as a hook inside a function, names its `holder` line.
+ * a line that only test builds compile, such as a hook inside a function, names its `holder` line. A line with both
+ * test code and shipped code is refused, since either half would go where the other belongs.
  */
 export function split(path, text) {
   const code = maskRust(path, text);
@@ -50,6 +53,13 @@ export function split(path, text) {
   for (const [number, line] of text.split('\n').entries()) {
     const first = offset + Math.max(0, line.search(/\S/));
     const range = ranges.find(({ start, end }) => start <= first && first < end);
+    const [here, last] = [offset, offset + line.length];
+    if (ranges.some(({ start, end }) => start < last && here < end)) {
+      // The comma or semicolon that ends a test item is not shipped code.
+      const shipped = [...code.slice(here, last).matchAll(/[^\s,;]/g)].map(({ index }) => here + index).filter((at) => !ranges.some(({ start, end }) => start <= at && at < end));
+      const tested = code.slice(here, last).replace(/[\s,;]/g, '').length > shipped.length;
+      if (shipped.length && tested) throw cannot(path, `its line ${number + 1} has both test code and shipped code`);
+    }
     if (range?.top) tests.push(line);
     else body.push({ line, number, holder: range?.holder });
     offset += line.length + 1;

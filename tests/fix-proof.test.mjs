@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bodyOf, changedTests, CRATE, readResults, sharingTests, withoutBroken } from '../scripts/fix-proof/rust.mjs';
+import { changedTests, CRATE, readResults, sharingTests, withoutBroken } from '../scripts/fix-proof/rust.mjs';
 import { missingImport, withoutImport } from '../scripts/fix-proof/script.mjs';
 
 const script = fileURLToPath(new URL('../scripts/fix-proof.mjs', import.meta.url));
@@ -635,6 +635,32 @@ test('a Rust file that is all tests stays, whether it or, in older commits, its 
   const { report, verdicts } = prove();
   assert.deepEqual(verdicts, ['proven', 'none', 'proven'], JSON.stringify(report.commits, null, 1));
   assert.deepEqual([0, 2].map((index) => report.commits[index].test), ['sums::live::adds', 'sums::own::adds']);
+});
+
+test('a fix of code that ships is never taken for a change of tests only', (t) => {
+  const { commit, prove } = makeRepo(t);
+  const value = (number) => `pub fn value() -> i32 {\n    ${number}\n}\n`;
+  const crateWith = (lib, main) => ({ 'src-tauri/Cargo.toml': CARGO, 'src-tauri/Cargo.lock': LOCK, 'src-tauri/src/lib.rs': lib, 'src-tauri/src/main.rs': main });
+  const roots = [
+    ['#[cfg(test)]\nmod value;\n#[cfg(not(test))]\nmod value;\n', 'fn main() {}\n'],
+    ['#[cfg(test)]\nmod value;\n', 'mod value;\nfn main() {}\n'],
+    ['#[cfg(test)]\nmod value;\n', 'mod r#value;\nfn main() {}\n'],
+  ];
+  for (const [index, [lib, main]] of roots.entries()) {
+    commit(`feat: roots ${index}`, { ...crateWith(lib, main), 'src-tauri/src/value.rs': value(1) });
+    commit(`fix: roots ${index}`, { 'src-tauri/src/value.rs': value(2) });
+  }
+  const lines = [(number) => `#[test] fn smoke() {} pub fn value() -> i32 { ${number} }\n`, (number) => `pub fn value() -> i32 {\n    #[cfg(test)] hook(); return ${number};\n}\n#[cfg(test)]\nfn hook() {}\n`, (number) => `pub fn value() -> i32 { ${number} } #[test] fn smoke() {}\n`];
+  for (const [index, line] of lines.entries()) {
+    commit(`feat: line ${index}`, { ...crateWith(line(1), 'fn main() {}\n'), 'src-tauri/src/value.rs': '' });
+    commit(`fix: line ${index}`, { 'src-tauri/src/lib.rs': line(2) });
+  }
+  // In a commit from before the rule that a test file says so itself, its one declaration does.
+  commit('feat: tests', { ...crateWith('#[cfg(test)]\nmod value;\n', 'fn main() {}\n'), 'src-tauri/src/value.rs': value(1) });
+  commit('fix: tests', { 'src-tauri/src/value.rs': value(2) });
+  const { report, verdicts } = prove();
+  assert.deepEqual(verdicts, ['none', 'none', 'none', 'covered', 'covered', 'covered', 'nothing'], JSON.stringify(report.commits, null, 1));
+  assert.match(report.commits[3].reason, /its line 1 has both test code and shipped code/);
 });
 
 test('what this machine cannot build is reported apart from what is unproven', (t) => {
