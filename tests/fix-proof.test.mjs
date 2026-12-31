@@ -118,6 +118,20 @@ test('tests of what the fix added do not hide the test beside them, nor count as
   assert.equal(report.commits[0].test, 'the sum');
 });
 
+test('a new file that is only missing is no defect, in a Node test or a Rust one', (t) => {
+  const { commit, prove } = makeRepo(t);
+  const runs = (name) => `import assert from 'node:assert/strict';\nimport { spawnSync } from 'node:child_process';\nimport test from 'node:test';\ntest('it runs', () => assert.equal(spawnSync(process.execPath, ['${name}']).status, 0));\n`;
+  commit('fix: a script', { 'scripts/new.mjs': '', 'tests/new.test.mjs': runs('scripts/new.mjs') });
+  commit('fix: a script and what it runs', { 'scripts/two.mjs': "import '../src/two.mjs';\n", 'src/add.mjs': RIGHT, 'tests/new.test.mjs': runs('scripts/two.mjs'), 'src/two.mjs': "import { add } from './add.mjs';\nif (add(1, 2) !== 3) process.exit(1);\n" });
+  const reads = 'assert_eq!(std::fs::read_to_string("rules.txt").unwrap(), "one");';
+  commit('feat: crate', { 'src-tauri/Cargo.toml': CARGO, 'src-tauri/Cargo.lock': LOCK, ...crate('pub fn one() -> i32 {\n    2\n}\n', '') });
+  commit('fix: a data file', { 'src-tauri/rules.txt': 'one', ...crate('pub fn one() -> i32 {\n    1 + 1\n}\n', rustTest('reads', reads)) });
+  // The new item leans on a constant that goes back too, so only the file can stay.
+  commit('fix: a data file and an item', { 'src-tauri/more.txt': 'one', ...crate('pub const TWO: i32 = 2;\npub fn one() -> i32 {\n    1 + 1\n}\npub fn three() -> i32 {\n    one() + TWO\n}\n', rustTest('reads', reads.replace('rules', 'more'))) });
+  const { report, verdicts } = prove();
+  assert.deepEqual(verdicts, ['new-only', 'proven', 'new-only', 'new-only'], JSON.stringify(report.commits, null, 1));
+});
+
 test('a function that the fix added is still missing inside assert.throws', (t) => {
   const { commit, prove } = makeRepo(t);
   const throwing = (name) => `export const ${name} = () => { throw Object.assign(new Error('denied'), { code: 'BAD' }); };\n`;

@@ -139,13 +139,13 @@ function merge(folder, now, from, to) {
 
 /**
  * The changes a fix made to files that are not tests, each with the content it had before, tests kept.
- * With `keepNew` the files and the Rust items it added stay, so that only what was there before goes back.
+ * `keep` says what it added and stays: 'files' other than Rust, or 'all' new files and Rust items.
  */
-function shippedChanges(folder, changes, keepNew) {
-  return changes.filter(({ path, old, test }) => !test && !isDocument(path) && !(keepNew && old === null)).map((change) => {
+function shippedChanges(folder, changes, keep) {
+  return changes.filter(({ path, old, test }) => !test && !isDocument(path) && !(old === null && (keep === 'all' || (keep && !isRust(path))))).map((change) => {
     if (!isRust(change.path) || !change.old || !change.now) return { ...change, differs: true };
     const now = lf(change.now);
-    const body = oldBody(change.path, now, lf(change.old), diffIn(folder), keepNew);
+    const body = oldBody(change.path, now, lf(change.old), diffIn(folder), keep === 'all');
     return { ...change, body, differs: body !== bodyOf(change.path, now) };
   }).filter(({ differs }) => differs);
 }
@@ -213,6 +213,7 @@ function dropImports(checkout, files, missing) {
 
 // Both runners return { results } with one entry for each test, or { stopped, detail } when no test could run.
 // With `narrow` they take the tests that need what is missing out of the checkout, and run the others.
+// `last` is what stays of a fix in a last try, see `prove`.
 const runners = {
   node: {
     select: (changes) => changes.filter(({ path, now }) => isNodeTest(path) && now !== null).map(({ path }) => path),
@@ -230,6 +231,7 @@ const runners = {
     },
   },
   rust: {
+    last: ['files'],
     select: (changes) => changes.filter(({ path, now }) => isRust(path) && now !== null).flatMap(({ path, now, old, test }) => changedTests(path, lf(now), old ? lf(old) : '', test)),
     async run(checkout, names, env, narrow) {
       const cargo = (args, limit) => run(process.execPath, [own('test-rust.mjs'), '--lib', '--offline', ...args], { cwd: checkout.tree, env, limit });
@@ -318,7 +320,7 @@ const ADVICE = {
 const no = (kind, reason) => ({ kind, reason });
 
 /** What a run without the fix shows. `passed` holds the tests that pass with it. */
-function judge(without, passed, keepNew) {
+function judge(without, passed, keep) {
   if (without.stopped) {
     const kind = without.stopped === 'packages' ? 'import' : without.stopped;
     return no(kind, `without the fix, ${STOPPED[kind](without.detail)}`);
@@ -329,7 +331,7 @@ function judge(without, passed, keepNew) {
   if (without.hidden) return no(without.kind, `some of its tests need something the fix added (${without.hidden}), and no other test fails on an assertion without it`);
   if (failed.length) return no(failed[0].timeout ? 'timeout' : 'error', `without the fix, "${failed[0].name}" fails: ${firstLine(failed[0].message)}`);
   if (without.broken) return no('import', `without the fix, ${STOPPED.import(without.detail)}`);
-  if (keepNew) return no('new-only', 'its tests need something the fix added, and pass while the code that was there before is as it was');
+  if (keep === 'all') return no('new-only', 'its tests need something the fix added, and pass while the code that was there before is as it was');
   return no('passes', `the tests it changed also pass without the fix (${without.results.length} run)`);
 }
 
@@ -338,7 +340,7 @@ async function prove(checkout, sha, prover, env) {
   const changes = readChanges(prover);
   const fix = readChanges(sha);
   const misses = [];
-  for (const { select, run: runTests } of kinds) {
+  for (const { select, run: runTests, last = [] } of kinds) {
     const tests = select(changes, prover);
     if (!tests.length) continue;
     checkout.fill(prover);
@@ -356,17 +358,20 @@ async function prove(checkout, sha, prover, env) {
       continue;
     }
     // First everything goes back. When the tests then need what the fix added, new files and items stay, unused
-    // by the old code, which tells a test of the app from one that only reaches the new helper. Those may lean on
-    // code that went back, so at last they go as well.
+    // by the old code, which tells a test of the app from one that only reaches the new helper. They also stay when
+    // a red test may only miss a new file, which is no defect. New Rust items may lean on code that went back, so at
+    // last those go as well.
+    const addsFiles = shippedChanges(checkout.folder, fix).some(({ old }) => old === null);
     let miss;
-    for (const { keepNew, narrow } of [{}, { keepNew: true, narrow: true }, { narrow: true }]) {
-      if (narrow) checkout.fill(prover);
-      const obstacle = takeOut(checkout, shippedChanges(checkout.folder, fix, keepNew), prover);
+    for (const keep of [undefined, 'all', ...last]) {
+      if (keep) checkout.fill(prover);
+      const obstacle = takeOut(checkout, shippedChanges(checkout.folder, fix, keep), prover);
       if (obstacle) return no('covered', `the fix cannot be taken out, because ${obstacle}`);
-      const result = judge(await runTests(checkout, tests, env, narrow), passed, keepNew);
-      if (result.proven) return result;
+      const result = judge(await runTests(checkout, tests, env, Boolean(keep)), passed, keep);
+      if (result.proven && (keep || !addsFiles)) return result;
+      if (result.proven) continue;
       // What still stands in the way with the new items in place says more than their absence.
-      miss = keepNew || !miss ? result : miss;
+      miss = keep === 'all' || !miss ? result : miss;
       if (!['compile', 'import'].includes(result.kind)) break;
     }
     misses.push(miss);
