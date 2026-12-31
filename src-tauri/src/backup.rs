@@ -81,12 +81,25 @@ pub fn create_backup(
         backup_dir,
         include_attachments,
         BackupKind::Backup,
+        time_after,
     )
 }
 
 /// Create the identifiable, full-vault recovery point required before incoming sync.
 pub fn create_pre_sync_backup(vault_path: &str, backup_dir: &Path) -> Result<BackupEntry, String> {
-    create_backup_of_kind(vault_path, backup_dir, true, BackupKind::PreSync)
+    create_backup_of_kind(
+        vault_path,
+        backup_dir,
+        true,
+        BackupKind::PreSync,
+        time_after,
+    )
+}
+
+/// The time once `wait` is over.
+fn time_after(wait: std::time::Duration) -> chrono::DateTime<Utc> {
+    std::thread::sleep(wait);
+    Utc::now()
 }
 
 fn create_backup_of_kind(
@@ -94,6 +107,7 @@ fn create_backup_of_kind(
     backup_dir: &Path,
     include_attachments: bool,
     kind: BackupKind,
+    mut time_after: impl FnMut(std::time::Duration) -> chrono::DateTime<Utc>,
 ) -> Result<BackupEntry, String> {
     let vault = Path::new(vault_path);
     if !vault.is_dir() {
@@ -108,49 +122,33 @@ fn create_backup_of_kind(
     // as one to keep, and could be restored.
     clear_unfinished_backups();
     let unfinished = Unfinished::start(backup_dir)?;
-    let started = Utc::now();
+    let mut now = time_after(std::time::Duration::ZERO);
     write_archive(vault, &unfinished.archive, include_attachments)?;
-    let (created, backup_path) =
-        publish_in_free_second(&unfinished.archive, backup_dir, kind, started, || {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            Utc::now()
-        })?;
+    let (filename, backup_path) = loop {
+        let timestamp = now.format("%Y-%m-%dT%H-%M-%S").to_string();
+        let filename = format!("{}-{timestamp}.zip", kind.prefix());
+        let backup_path = backup_dir.join(&filename);
+        match crate::durable::publish_new(&unfinished.archive, &backup_path) {
+            Ok(()) => break (filename, backup_path),
+            // Names count in seconds, so another backup has this one. Never write over it, and never
+            // take a later time than it is: the clean-up would keep this one in place of a newer one.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                now = time_after(std::time::Duration::from_millis(50));
+            }
+            Err(error) => return Err(format!("Failed to create backup file: {error}")),
+        }
+    };
     crate::durable::sync_folder_of(&backup_path).map_err(|e| e.to_string())?;
 
     let meta = fs::metadata(&backup_path).map_err(|e| e.to_string())?;
 
     Ok(BackupEntry {
-        filename: backup_path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string(),
+        filename: filename.clone(),
         path: backup_path.to_string_lossy().to_string(),
         size: meta.len(),
-        created: created.to_rfc3339(),
+        created: now.to_rfc3339(),
         kind,
     })
-}
-
-/// Give a whole archive its name, which is its time in seconds. When another backup has that name
-/// this waits with `later`, which tells the time a moment later. It never writes over the other, and
-/// never takes a later time than it is: the clean-up would keep this one in place of a newer one.
-fn publish_in_free_second(
-    archive: &Path,
-    folder: &Path,
-    kind: BackupKind,
-    mut time: chrono::DateTime<Utc>,
-    mut later: impl FnMut() -> chrono::DateTime<Utc>,
-) -> Result<(chrono::DateTime<Utc>, PathBuf), String> {
-    loop {
-        let stamp = time.format("%Y-%m-%dT%H-%M-%S");
-        let path = folder.join(format!("{}-{stamp}.zip", kind.prefix()));
-        match crate::durable::publish_new(archive, &path) {
-            Ok(()) => return Ok((time, path)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => time = later(),
-            Err(error) => return Err(format!("Failed to create backup file: {error}")),
-        }
-    }
 }
 
 /// The archive of a running backup, which can be as large as the vault, and the record that lets a
@@ -1272,10 +1270,10 @@ pub fn cleanup_old_backups(backup_dir: &Path, max_count: u32) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::{
-        cleanup_old_backups, create_backup, create_pre_sync_backup, delete_backup,
-        extract_and_validate_with, list_backups, publish_in_free_second,
-        recover_interrupted_restore, recover_with, restore_backup, restore_backup_with,
-        windows_unsafe_component, Interrupt, RecoveredRestore, RestoreStep, Unfinished,
+        cleanup_old_backups, create_backup, create_backup_of_kind, create_pre_sync_backup,
+        delete_backup, extract_and_validate_with, list_backups, recover_interrupted_restore,
+        recover_with, restore_backup, restore_backup_with, windows_unsafe_component, Interrupt,
+        RecoveredRestore, RestoreStep, Unfinished,
     };
     use crate::types::BackupKind;
     use std::collections::BTreeMap;
@@ -1490,24 +1488,23 @@ mod tests {
 
     #[test]
     fn the_newest_backup_stays_however_fast_they_follow_each_other() {
-        let folder = std::env::temp_dir().join(format!("sb-backup-pace-{}", Uuid::new_v4()));
-        fs::create_dir(&folder).unwrap();
-        let archive = folder.join("unfinished");
+        let root = std::env::temp_dir().join(format!("sb-backup-pace-{}", Uuid::new_v4()));
+        let (vault, backups) = (root.join("vault"), root.join("backups"));
+        fs::create_dir_all(&vault).unwrap();
         let mut clock = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         for _ in 0..3 {
-            fs::write(&archive, "").unwrap();
-            let started = clock;
-            let (time, newest) =
-                publish_in_free_second(&archive, &folder, BackupKind::Backup, started, || {
-                    clock += chrono::Duration::milliseconds(400);
-                    clock
-                })
-                .unwrap();
-            assert!(time <= clock, "{time} has not come yet at {clock}");
-            cleanup_old_backups(&folder, 1).unwrap();
-            assert!(newest.exists());
+            let vault = vault.to_str().unwrap();
+            let newest = create_backup_of_kind(vault, &backups, true, BackupKind::Backup, |wait| {
+                clock += wait;
+                clock
+            })
+            .unwrap();
+            let created = chrono::DateTime::parse_from_rfc3339(&newest.created).unwrap();
+            assert!(created <= clock, "{created} has not come yet at {clock}");
+            cleanup_old_backups(&backups, 1).unwrap();
+            assert!(Path::new(&newest.path).exists());
         }
-        fs::remove_dir_all(folder).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
