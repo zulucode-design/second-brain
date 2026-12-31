@@ -285,6 +285,32 @@ test('what a commit of the branch added to the list stays too', (t) => {
   says([], /forms\.json is missing/);
 });
 
+test('what a merge brings to the list stays too, before it is committed', (t) => {
+  const { git, put, commit, base, guard } = makeRepository(t);
+  const list = JSON.parse(git('show', `HEAD:${FORMS}`));
+  // More than one branch can be merged in one commit.
+  const names = ['one', 'two'];
+  for (const name of names) {
+    git('checkout', '-qb', name, base);
+    put('docs/' + name, 'x');
+    const added = { kinds: [{ id: 'new-kind' }], forms: [form(`new-kind/${name}`, block('none', ['gate:review']))] };
+    if (name === 'two') put(FORMS, JSON.stringify({ kinds: [...list.kinds, ...added.kinds], forms: [...list.forms, ...added.forms] }));
+    commit(name);
+  }
+  git('checkout', '-qb', 'mine', base);
+  put('docs/mine', 'x');
+  commit('mine');
+  git('merge', '-q', '--no-commit', '--no-ff', ...names);
+  assert.equal(guard().status, 0, guard().stdout);
+  put(FORMS, JSON.stringify(list));
+  git('add', '-A');
+  for (const args of [[], ['--staged']]) {
+    const { status, stdout } = guard(...args);
+    assert.equal(status, 1);
+    assert.match(stdout, /the kind new-kind is gone[^]*new-kind\/two is gone/);
+  }
+});
+
 test('a form must show in the guide', () => {
   const lost = (more, paths) => checkForms(listed([form('race/a', more)]), tree({}), paths).join();
   for (const more of [{ title: '' }, { rule: '' }, { globs: [] }]) assert.match(lost(more), /it needs a title, a rule and the files/);
