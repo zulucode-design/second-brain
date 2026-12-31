@@ -182,18 +182,23 @@ function shippedChanges(folder, changes, keep) {
   }).filter(({ differs }) => differs);
 }
 
-/** Takes the fix out of the checkout of `prover`. */
+/** Takes the fix out of the checkout of `prover`, and nothing that a later commit did. */
 function takeOut(checkout, shipped, prover) {
   const covered = (what) => Object.assign(new Error(`the fix cannot be taken out, because a later commit ${what}`), { kind: 'covered' });
-  for (const { path, old, now, oldMode, body } of shipped) {
+  for (const { path, old, now, oldMode, mode, body } of shipped) {
     const target = join(checkout.tree, path);
     if (old === null) {
       rmSync(target, { force: true });
       continue;
     }
-    let bytes = old;
+    let [bytes, back] = [old, oldMode];
+    const [there] = git(['ls-tree', '--full-tree', prover, '--', path]).toString().split(' ');
+    if (now === null && there) throw covered(`added ${path} again`);
     if (now !== null) {
-      if (!git(['ls-tree', '--full-tree', prover, '--', path]).length) throw covered(`removed ${path}`);
+      if (!there) throw covered(`removed ${path}`);
+      // A mode that the fix left alone is that of the later commit, but not when it made a link of the file or a file of the link.
+      if (there !== mode && (oldMode !== mode || [there, mode].includes('120000'))) throw covered(`changed the mode of ${path}`);
+      if (oldMode === mode) back = there;
       const present = git(['cat-file', 'blob', `${prover}:${path}`]);
       if (body === undefined) bytes = merge(checkout.folder, present, now, old);
       else {
@@ -205,10 +210,10 @@ function takeOut(checkout, shipped, prover) {
     }
     rmSync(target, { force: true });
     mkdirSync(dirname(target), { recursive: true });
-    if (oldMode === '120000') symlinkSync(bytes.toString('utf8'), target);
+    if (back === '120000') symlinkSync(bytes.toString('utf8'), target);
     else {
       writeFileSync(target, bytes);
-      chmodSync(target, oldMode === '100755' ? 0o755 : 0o644);
+      chmodSync(target, back === '100755' ? 0o755 : 0o644);
     }
   }
 }

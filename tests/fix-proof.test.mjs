@@ -289,6 +289,38 @@ test('the tests of a later commit prove an older fix, though the file has change
   assert.equal(blocked.verdicts[1], 'covered');
 });
 
+test('what a later commit did to a file of an older fix is not taken out with the fix', (t) => {
+  const { git, commit, prove } = makeRepo(t);
+  const later = (name, fix, files) => commit(`test: ${name}\n\nFix-Proof-For: ${fix}`, files);
+  // The mode goes through the index, so that it is the same on every system.
+  const withMode = (mode, message, files) => {
+    commit('chore: files', files);
+    git('update-index', `--chmod=${mode}`, 'src/run.sh');
+    git('commit', '-q', '--amend', '--allow-empty', '-m', message);
+    git('checkout', '-q', '--', 'src/run.sh');
+    return git('rev-parse', 'HEAD');
+  };
+  const modeTest = (mode) => `import assert from 'node:assert/strict';\nimport { statSync } from 'node:fs';\nimport { test } from 'node:test';\ntest('mode', { skip: process.platform === 'win32' }, () => assert.equal(statSync('src/run.sh').mode & 0o777, ${mode}));\n`;
+
+  commit('feat: value', { 'src/value.mjs': 'export const value = 1;\n', 'src/run.sh': 'echo 1\n' });
+  git('rm', '-q', 'src/value.mjs');
+  const removed = commit('fix: remove');
+  later('again', removed, { 'src/value.mjs': 'export const value = 3;\n', 'tests/value.test.mjs': "import assert from 'node:assert/strict';\nimport { test } from 'node:test';\nimport { value } from '../src/value.mjs';\ntest('value', () => assert.equal(value, 3));\n" });
+
+  const content = commit('fix: content', { 'src/run.sh': 'echo 2\n' });
+  withMode('+x', `test: mode\n\nFix-Proof-For: ${content}`, { 'tests/mode.test.mjs': modeTest('0o755') });
+
+  const plain = withMode('-x', 'fix: mode', {});
+  withMode('+x', `test: mode again\n\nFix-Proof-For: ${plain}`, { 'tests/mode.test.mjs': modeTest('0o755 ') });
+  const own = withMode('-x', 'fix: own mode', { 'tests/mode.test.mjs': modeTest('0o644') });
+
+  const { report, verdicts } = prove();
+  const windows = process.platform === 'win32';
+  assert.deepEqual(verdicts, ['covered', windows ? 'skipped' : 'passes', windows ? 'skipped' : 'covered', windows ? 'skipped' : 'proven'], JSON.stringify(report.commits, null, 1));
+  assert.match(report.commits[0].reason, /a later commit added src\/value\.mjs again/);
+  assert.equal(report.commits[3].sha, own);
+});
+
 test('it stops with 2 when it cannot check', (t) => {
   const { git, commit, prove } = makeRepo(t);
   commit('fix: add', PROVEN);
