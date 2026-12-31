@@ -763,6 +763,22 @@ test('only the import of the very module that lacks something is taken out of a 
   const others = "import { b } from '../src/more/a.mjs';\nconst text = readFileSync('src/a.mjs-extra.mjs');\n";
   const gone = "import { c } from '../src/a.mjs';\nconst own = readFileSync('src/a.mjs');\n";
   assert.equal(without(gone + others, file).trim(), others.trim());
+  // Text that looks like an import is no import.
+  const samples = "const samples = [`\nimport { sum, add } from '../src/a.mjs';\nconst own = readFileSync('src/a.mjs');\n`];\n/*\nimport { sum } from '../src/a.mjs';\n*/\n";
+  for (const errors of [exported, file]) assert.equal(without(samples, errors), samples);
+});
+
+test('a text in the code that looks like an import or a module is not changed, so it fails no test', (t) => {
+  const { commit, prove } = makeRepo(t);
+  const sample = "\nimport { add, sum } from '../src/add.mjs';\n";
+  const own = `${testOf('add(3, 0)', 3).replace('{ add }', '{ add, sum }')}test('sum', () => assert.equal(sum(1, 2), 3));\ntest('sample', () => assert.equal(\`${sample}\`.indexOf('sum'), ${sample.indexOf('sum')}));\n`;
+  commit('fix: node', { 'src/add.mjs': `${RIGHT}export const sum = add;\n`, 'tests/add.test.mjs': own });
+  const text = '\nmod support;\n';
+  const lib = (body) => crate(`mod support;\npub const SAMPLE: &str = r"${text}";\npub fn add(a: i32, b: i32) -> i32 {\n    ${body}\n}`, body === 'a + b' ? rustTest('adds', 'assert_eq!(add(3, 0), 3);') + rustTest('sample', `assert_eq!(SAMPLE.len(), ${text.length});`) : '');
+  commit('feat: crate', { 'src-tauri/Cargo.toml': CARGO, 'src-tauri/Cargo.lock': LOCK, 'src-tauri/src/support.rs': '#![cfg(test)]\n', ...lib('a - b') });
+  commit('fix: rust', lib('a + b'));
+  const { report, verdicts } = prove();
+  assert.deepEqual(verdicts, ['import', 'passes'], JSON.stringify(report.commits, null, 1));
 });
 
 test('a brace in the type a Rust helper returns is not taken for its body', () => {

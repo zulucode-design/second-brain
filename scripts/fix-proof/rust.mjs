@@ -25,7 +25,9 @@ export function isTestFile(path, read) {
 export function markTestModules(path, text, read) {
   const folder = path.replace(/(?:\/(?:lib|main|mod))?\.rs$/, '');
   const isTest = (name) => [`${folder}/${name}.rs`, `${folder}/${name}/mod.rs`].some((child) => isTestOnly(child, maskRust(child, read(child) ?? '')));
-  return text.replace(/^([ \t]*)((?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;)/gm, (line, space, item, name) => (isTest(name) ? `${space}#[cfg(test)] ${item}` : line));
+  // Found in the masked code, so that a string or a comment that looks like such a line stays as it is.
+  const lines = [...maskRust(path, text).matchAll(/^([ \t]*)(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;/gm)].filter(([, , name]) => isTest(name));
+  return lines.reverse().reduce((rest, { 1: space, index }) => `${rest.slice(0, index + space.length)}#[cfg(test)] ${rest.slice(index + space.length)}`, text);
 }
 
 const depthAt = (code, offset) => (code.slice(0, offset).match(/\{/g)?.length ?? 0) - (code.slice(0, offset).match(/\}/g)?.length ?? 0);
