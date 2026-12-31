@@ -62,7 +62,7 @@ pub fn litter(folders: &[&str]) -> Vec<Known> {
     after_a_kill(
         "",
         &files,
-        "no issue yet: no start looks for them in the folders of notes. Sync ignores them",
+        "#302: no start looks for them in the folders of notes. Sync ignores them",
     )
 }
 

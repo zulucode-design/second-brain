@@ -4,7 +4,7 @@
 
 #![cfg(test)]
 
-use super::cases::{self, also_in_trash, half_done, CONFLICT};
+use super::cases::{self, also_in_trash, half_done, litter, CONFLICT};
 use super::libc_hooks::{watch, without, Fault};
 use super::sweep::{vaults, Known};
 
@@ -61,7 +61,11 @@ fn resolve_sync_conflict_with_the_copy() {
             "the note has the chosen text, and the conflict copy it came from is still beside it, \
               as before the command. Choosing again removes it",
     };
-    let both = [also_in_trash("One", archived), vec![chosen]];
+    let both = [
+        also_in_trash("One", archived),
+        vec![chosen],
+        litter(&["Areas"]),
+    ];
     on_each(
         cases::resolve_sync_conflict_with_the_copy_with,
         &both.concat(),
@@ -108,7 +112,7 @@ fn resolve_sync_conflict_with_the_original() {
     let archived = ".helixnotes/trash/<id>_One.sync-conflict-20260101-000000-ABCDEFG.md is new";
     on_each(
         cases::resolve_sync_conflict_with_the_original_with,
-        &also_in_trash("One", archived),
+        &[also_in_trash("One", archived), litter(&["Areas"])].concat(),
     );
 }
 
@@ -126,6 +130,9 @@ fn a_note_moves_where_folders_have_no_flush() {
 
 #[test]
 fn trash_orphaned_attachments() {
-    let both = half_done(&[".helixnotes/trash/<id>_0_attachment_orphan.png is new"]);
-    on_each(cases::trash_orphaned_attachments_with, &both);
+    let both = [
+        half_done(&[".helixnotes/trash/<id>_0_attachment_orphan.png is new"]),
+        litter(&[".helixnotes/attachments"]),
+    ];
+    on_each(cases::trash_orphaned_attachments_with, &both.concat());
 }
