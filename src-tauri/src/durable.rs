@@ -114,7 +114,7 @@ fn stage(
             Name::Free => publish_new(&temporary, path),
         })
         .inspect_err(|_| {
-            let _ = std::fs::remove_file(&temporary);
+            let _ = remove_even_read_only(&temporary);
         })?;
     // The file is there and whole, and the old one is gone, so nothing may be reported as failed.
     if let Err(error) = sync_folder_of(path) {
@@ -186,19 +186,24 @@ fn copy_synced(source: &Path, copy: &Path) -> std::io::Result<()> {
     std::fs::copy(source, copy)?;
     // Windows flushes only a file that is open for writing, which a read-only one cannot be.
     #[cfg(windows)]
-    {
-        let mut permissions = std::fs::metadata(copy)?.permissions();
-        if permissions.readonly() {
-            #[allow(clippy::permissions_set_readonly_false)]
-            permissions.set_readonly(false);
-            std::fs::set_permissions(copy, permissions)?;
-        }
+    let copied = std::fs::metadata(copy)?.permissions();
+    #[cfg(windows)]
+    if copied.readonly() {
+        let mut writable = copied.clone();
+        #[allow(clippy::permissions_set_readonly_false)]
+        writable.set_readonly(false);
+        std::fs::set_permissions(copy, writable)?;
     }
     std::fs::OpenOptions::new()
         .read(true)
         .write(cfg!(windows))
         .open(copy)?
-        .sync_all()
+        .sync_all()?;
+    #[cfg(windows)]
+    if copied.readonly() {
+        std::fs::set_permissions(copy, copied)?;
+    }
+    Ok(())
 }
 
 /// The file to give [`replace`] or [`copy`] for a path that the user chose: the one a symlink leads
@@ -914,6 +919,7 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read(&taken).unwrap(), b"old");
         copy(&source, &taken).unwrap();
         assert_eq!(std::fs::read(&taken).unwrap(), b"new");
+        assert!(std::fs::metadata(&taken).unwrap().permissions().readonly());
         assert_eq!(entries(&dir), 2, "no temporary is left behind");
 
         for path in [&source, &taken] {

@@ -1559,6 +1559,7 @@ struct RewrittenNote {
 
 /// The notes whose links were changed, to put back if a later step fails.
 struct WikilinkUpdate {
+    vault_root: PathBuf,
     notes: Vec<RewrittenNote>,
 }
 
@@ -1575,7 +1576,9 @@ impl WikilinkUpdate {
         for note in self.notes.iter().rev() {
             let restored = match fs::read_to_string(&note.path) {
                 Ok(text) if text == note.before => Ok(()),
-                Ok(text) if text == note.after => replace_linked_note(&note.path, &note.before),
+                Ok(text) if text == note.after => {
+                    replace_linked_note(&self.vault_root, &note.path, &note.before)
+                }
                 Ok(_) => Err("it was changed by another writer, so it was kept".to_string()),
                 Err(error) => Err(error.to_string()),
             };
@@ -1595,10 +1598,13 @@ impl WikilinkUpdate {
 }
 
 /// Replace a note whose links change, so that it is only ever its old or its new text. A symlink
-/// stays one, and the note it names is replaced. A read-only note is refused on every platform:
-/// replacing a file needs no write permission on it on Unix.
-fn replace_linked_note(path: &Path, text: &str) -> Result<(), String> {
+/// stays one, and the note it names is replaced, but only inside the vault. A read-only note is
+/// refused on every platform: replacing a file needs no write permission on it on Unix.
+fn replace_linked_note(vault_root: &Path, path: &Path, text: &str) -> Result<(), String> {
     let target = canonicalize_path(path, "linked note")?;
+    if !target.starts_with(vault_root) {
+        return Err("the note is outside the vault".to_string());
+    }
     let metadata = fs::metadata(&target).map_err(|error| error.to_string())?;
     if metadata.permissions().readonly() {
         return Err("the note is read-only".to_string());
@@ -1727,7 +1733,7 @@ fn update_wikilinks_after_rename_with_fault(
         }
         result
     };
-    rewrite_linking_notes(note_paths, relink, fail_on_write)
+    rewrite_linking_notes(vault_path, note_paths, relink, fail_on_write)
 }
 
 /// Point the wikilinks that name a note by its path to its new path, with or without an alias.
@@ -1760,17 +1766,22 @@ fn update_wikilinks_after_notebook_move(
             )
         })
     };
-    rewrite_linking_notes(linking_notes(vault_path)?, relink, None)
+    rewrite_linking_notes(vault_path, linking_notes(vault_path)?, relink, None)
 }
 
-/// Replace each note that `relink` changes. On an error every note it had already changed has its
+/// Replace each note that `relink` changes. A note outside the vault, which a symlink shows in it, is
+/// left as it is, because the app writes to nothing there. On an error every note it had already changed has its
 /// old text again, or the error starts with "Repair required".
 fn rewrite_linking_notes(
+    vault_path: &str,
     note_paths: Vec<PathBuf>,
     relink: impl Fn(&str) -> String,
     fail_on_write: Option<usize>,
 ) -> Result<WikilinkUpdate, String> {
-    let mut update = WikilinkUpdate { notes: Vec::new() };
+    let mut update = WikilinkUpdate {
+        vault_root: canonicalize_path(Path::new(vault_path), "vault path")?,
+        notes: Vec::new(),
+    };
     let undo = |update: WikilinkUpdate, error: String| match update.rollback() {
         Ok(()) => error,
         Err(rollback_error) => format!("Repair required: {error}. {rollback_error}"),
@@ -1785,10 +1796,16 @@ fn rewrite_linking_notes(
         };
         let result = relink(&content);
         if result != content {
+            if canonicalize_path(&path, "linked note")
+                .is_ok_and(|target| !target.starts_with(&update.vault_root))
+            {
+                log::warn!("Links in {path:?} stay as they are: the note is outside the vault");
+                continue;
+            }
             let written = if fail_on_write == Some(update.notes.len()) {
                 Err("injected backlink write failure".to_string())
             } else {
-                replace_linked_note(&path, &result)
+                replace_linked_note(&update.vault_root, &path, &result)
             };
             if let Err(error) = written {
                 let error = format!("Could not update links in {}: {error}", path.display());
@@ -2407,7 +2424,10 @@ fn relocate_notebook(
             let rollback = rollback_notebook_move(
                 vault_path,
                 transaction,
-                &WikilinkUpdate { notes: Vec::new() },
+                &WikilinkUpdate {
+                    vault_root: vault.clone(),
+                    notes: Vec::new(),
+                },
                 &original_quick_access,
                 &original_icons,
             );
@@ -3960,6 +3980,36 @@ mod tests {
         fs::remove_dir_all(vault).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_note_outside_the_vault_is_never_changed() {
+        let vault = scaffolded_vault("rename-backlink-outside");
+        let vault_str = vault.to_string_lossy().to_string();
+        create_notebook(&vault_str, Some("Projects"), "Kit").unwrap();
+        let target = create_note(&vault_str, Some("Projects/Kit"), "Target").unwrap();
+        let near = create_note(&vault_str, Some("Areas"), "Near").unwrap().path;
+        let outside = vault.with_extension("outside.md");
+        let text = "See [[Projects/Kit/Target]].";
+        fs::write(&near, text).unwrap();
+        fs::write(&outside, text).unwrap();
+        std::os::unix::fs::symlink(&outside, vault.join("Areas/Link.md")).unwrap();
+
+        let kit = vault.join("Projects/Kit").to_string_lossy().to_string();
+        super::rename_notebook_with_active(&vault_str, &kit, "Set", None).unwrap();
+        assert_eq!(
+            fs::read_to_string(&near).unwrap(),
+            "See [[Projects/Set/Target]]."
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), text);
+
+        let moved = target.path.replace("Kit", "Set");
+        fs::write(&outside, "See [[Target]].").unwrap();
+        super::rename_note(&moved, "Renamed", &vault_str).unwrap();
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "See [[Target]].");
+        fs::remove_file(outside).unwrap();
+        fs::remove_dir_all(vault).unwrap();
+    }
+
     #[test]
     fn links_change_in_notes_with_any_name_the_filesystem_takes() {
         let vault = scaffolded_vault("rename-backlink-names");
@@ -4025,6 +4075,7 @@ mod tests {
             }
         };
         let update = super::WikilinkUpdate {
+            vault_root: vault.canonicalize().unwrap(),
             notes: vec![note("Ours.md", "new"), note("Theirs.md", "newer")],
         };
 
