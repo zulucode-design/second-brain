@@ -1,0 +1,5 @@
+Fault class of 850. A comma inside text is not a second argument.
+--- src/lib/a.ts
+export function open(editor: Editor) {
+  editor.commands.setContent('<p>One, two</p>');
+}

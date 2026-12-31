@@ -1,0 +1,5 @@
+The group that holds the lint, switched off for a function, and every warning for a file.
+--- src-tauri/src/vault/import.rs
+#![allow(warnings)]
+#[allow(clippy::style)]
+fn convert(path: &Path) {}

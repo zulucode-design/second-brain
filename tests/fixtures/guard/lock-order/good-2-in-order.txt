@@ -1,0 +1,28 @@
+The note lock, then the config, then the index slot, as saving a note does.
+--- src-tauri/src/state.rs
+pub struct AppState {
+    pub config: Mutex<AppConfig>,
+    /// The background pass reading the open vault's new notes, once it has started one.
+    pub catch_up: Mutex<Option<crate::search::catch_up::CatchUp>>,
+    pub semantic_index: Mutex<Option<Arc<SemanticIndex>>>,
+    pub importing: AtomicBool,
+    pub note_mutation: Mutex<()>,
+    pub vault_transition: tokio::sync::Mutex<()>,
+}
+--- src-tauri/src/commands.rs
+pub fn save_note(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let _note_mutation = state
+        .note_mutation
+        .lock()
+        .map_err(|error| error.to_string())?;
+    let config = state.config.lock().map_err(|e| e.to_string())?;
+    queue_semantic_note(&state, &path);
+    drop(config);
+    Ok(())
+}
+
+fn queue_semantic_note(state: &AppState, path: &str) {
+    if let Ok(Some(index)) = state.semantic_index.lock().as_deref() {
+        index.note_changed(path);
+    }
+}

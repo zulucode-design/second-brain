@@ -1,0 +1,23 @@
+Issue #227, cut down from open_vault_path: every slot is held while the config is taken.
+--- src-tauri/src/state.rs
+pub struct AppState {
+    pub config: Mutex<AppConfig>,
+    /// The background pass reading the open vault's new notes, once it has started one.
+    pub catch_up: Mutex<Option<crate::search::catch_up::CatchUp>>,
+    pub semantic_index: Mutex<Option<Arc<SemanticIndex>>>,
+    pub importing: AtomicBool,
+    pub note_mutation: Mutex<()>,
+    pub vault_transition: tokio::sync::Mutex<()>,
+}
+--- src-tauri/src/commands.rs
+fn open_vault_path(state: &AppState, path: String) -> Result<(), String> {
+    let mut semantic_slot = state
+        .semantic_index
+        .lock()
+        .map_err(|e| e.to_string())?;
+    let mut config = state.config.lock().map_err(|e| e.to_string())?;
+    config.active_vault = Some(path);
+    drop(config);
+    *semantic_slot = None;
+    Ok(())
+}

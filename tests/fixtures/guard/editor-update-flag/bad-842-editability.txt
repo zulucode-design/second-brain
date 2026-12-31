@@ -1,0 +1,7 @@
+Fault 842, before 46134c3: switching to View Mode counted as an edit and rewrote the note.
+--- src/lib/components/Editor.svelte
+<script lang="ts">
+	$effect(() => {
+		if (editor) editor.setEditable(!shouldBeReadOnly);
+	});
+</script>

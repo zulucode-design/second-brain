@@ -1,0 +1,34 @@
+A guard made in the head of a `match` lives until the match ends.
+--- src-tauri/src/state.rs
+pub struct AppState {
+    pub config: Mutex<AppConfig>,
+    /// The background pass reading the open vault's new notes, once it has started one.
+    pub catch_up: Mutex<Option<crate::search::catch_up::CatchUp>>,
+    pub semantic_index: Mutex<Option<Arc<SemanticIndex>>>,
+    pub importing: AtomicBool,
+    pub note_mutation: Mutex<()>,
+    pub vault_transition: tokio::sync::Mutex<()>,
+}
+--- src-tauri/src/similar_notes.rs
+pub(crate) fn rerun(state: &AppState) -> Option<String> {
+    match state.semantic_index.lock().unwrap().as_ref() {
+        Some(_index) => state.config.lock().ok()?.active_vault.clone(),
+        None => None,
+    }
+}
+
+pub(crate) fn resume(state: &AppState, wanted: usize) -> Option<String> {
+    if let Some(_index) = state.semantic_index.lock().unwrap().as_ref().filter(|index| index.id() == wanted) {
+        return state.config.lock().ok()?.active_vault.clone();
+    }
+    None
+}
+
+pub(crate) fn reopen(state: &AppState) -> Option<String> {
+    let slot = match state.semantic_index.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let vault = state.config.lock().ok()?.active_vault.clone()?;
+    slot.as_ref().map(|_index| vault)
+}

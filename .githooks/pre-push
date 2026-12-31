@@ -1,0 +1,23 @@
+#!/bin/sh
+# git passes the remote's name and URL, and one line on stdin for each ref it pushes.
+# GitHub takes the address in any case and with a slash at its end.
+url=$(printf %s "${2%/}" | tr '[:upper:]' '[:lower:]')
+review="$HOME/sb-sol/review.py"
+while read -r _ sha ref _; do
+  # An id of zeros deletes the remote ref.
+  case $sha in *[!0]*) ;; *) continue ;; esac
+  node scripts/guard.mjs --head "$sha" </dev/null || exit 1
+  case $url in
+    *[:/]zulucode-design/second-brain | *[:/]zulucode-design/second-brain.git)
+      # Only review.py knows whether main or a pull request may get this commit, so without it nothing goes there.
+      [ -f "$review" ] || {
+        echo "pre-push: $review is missing, so the final review of $sha cannot be checked" >&2
+        exit 1
+      }
+      python3 "$review" --may-push "$sha" "$ref" </dev/null || {
+        echo "pre-push: review.py does not allow $sha on $ref" >&2
+        exit 1
+      }
+      ;;
+  esac
+done

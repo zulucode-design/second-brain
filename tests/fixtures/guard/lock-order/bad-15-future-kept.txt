@@ -1,0 +1,16 @@
+The lock is taken where the future is awaited, not where it is made.
+--- src-tauri/src/state.rs
+pub struct AppState {
+    pub config: Mutex<AppConfig>,
+    pub semantic_index: Mutex<Option<Arc<SemanticIndex>>>,
+}
+--- src-tauri/src/similar_notes.rs
+async fn read_config(state: &AppState) -> String {
+    state.config.lock().unwrap().name.clone()
+}
+
+async fn open(state: &AppState) {
+    let pending = read_config(state);
+    let slot = state.semantic_index.lock().unwrap();
+    pending.await;
+}

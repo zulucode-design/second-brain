@@ -1,0 +1,16 @@
+More bans, other lints and a new lock are fine. A removal with its reason is too.
+--- base:clippy.toml
+disallowed-methods = ["std::fs::write"]
+--- clippy.toml
+disallowed-methods = ["std::fs::write", "std::fs::copy"]
+--- src-tauri/src/lib.rs
+#[allow(clippy::too_many_arguments)]
+fn run() {}
+--- base:scripts/guard/rules/raw-write.mjs
+export default {};
+--- scripts/guard.mjs
+// guard-allow weakened-guard: rule raw-write: clippy.toml bans these calls since #294
+--- base:scripts/guard/lock-order.json
+{ "order": ["note_mutation", "config", "semantic_index"] }
+--- scripts/guard/lock-order.json
+{ "order": ["note_mutation", "tray", "config", "semantic_index"] }

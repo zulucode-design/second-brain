@@ -1,0 +1,19 @@
+Through the helper, inside it, and in a test.
+--- src-tauri/src/machine_local.rs
+fn repair_vault_id(path: &Path) -> Result<String, String> {
+    let replacement = uuid::Uuid::new_v4().to_string();
+    durable::replace(path, replacement.as_bytes(), durable::Mode::Private)?;
+    Ok(replacement)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_damaged_identity_is_replaced() {
+        std::fs::write(vault.join("vault_id"), "").unwrap();
+    }
+}
+--- src-tauri/src/durable.rs
+fn write_beside(path: &Path, data: &[u8]) -> io::Result<()> {
+    File::create(path)?.write_all(data)
+}
