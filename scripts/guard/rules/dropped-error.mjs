@@ -12,9 +12,16 @@ const DROP = /(?<=[;{}|]|=>|^)drop\(/g;
 const EMPTY = new RegExp(String.raw`\bif let Err\(\w+\)=[^;{}]*${EFFECT}[^;{}]*\{\}|\bmatch [^;{}]*${EFFECT}[^;{}]*\{(?:[^{}]|\{[^{}]*\})*?\bErr\(_\w*\)=>(?:\{\}|\(\))`, 'g');
 const ONLY_OK = new RegExp(String.raw`\bif let Ok\([^;{}=]*\)=[^;{}]*${EFFECT}[^;{}]*\{`, 'g');
 
+/** Whether one of the calls in what `drop` gets has no `?` for its own error. One for an argument or for the receiver does not count. */
+const loses = (code) => [...code.matchAll(new RegExp(EFFECT, 'g'))].some(({ 0: call, index }) => {
+  let at = call.endsWith(')') ? index + call.length : closing(code, index + call.length - 1);
+  for (let next; (next = code.slice(at).match(/^\.(?:await\b|\w+\()/)); ) at = next[0].endsWith('(') ? closing(code, at + next[0].length - 1) : at + next[0].length;
+  return code[at] !== '?';
+});
+
 export default {
   forms: ['error-as-answer/success-over-ignored-errors', 'race/stop-not-confirmed'],
   say: 'Return the error, or log it and report the step as failed. A write, rename, kill or pause that failed must not read as done.',
   scan: (files) => [...statementHits(rustFiles(files), DROPPED), ...matchHits(rustFiles(files), EMPTY), ...matchHits(rustFiles(files), ONLY_OK, (code, end) => !code.startsWith('else', closing(code, end - 1)) && end),
-    ...matchHits(rustFiles(files), DROP, (code, end) => (new RegExp(`^[^?]*${EFFECT}[^?]*$`).test(code.slice(end, closing(code, end - 1))) ? closing(code, end - 1) : undefined))],
+    ...matchHits(rustFiles(files), DROP, (code, end) => (loses(code.slice(end, closing(code, end - 1))) ? closing(code, end - 1) : undefined))],
 };

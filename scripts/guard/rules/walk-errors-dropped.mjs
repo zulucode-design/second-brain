@@ -37,6 +37,9 @@ function chainStart(code, offset) {
   return at;
 }
 
+// Behind this the errors of the walk are dealt with, and what a closure gets is no result any more.
+const COLLECTED = /\.collect::<(?:\w+::)*Result<[^;]*>\(\)(?:\?|\.(?:unwrap|expect|map_err)\()|\.collect(?:::<[^;()]*>)?\(\)\?/;
+
 /** Whether the body of a closure turns an entry that could not be read into nothing, without a word. */
 function leavesOut(body, names) {
   if (/\bErr\(_\w*\)=>(?:\{?return )?None\b/.test(body)) return true;
@@ -64,7 +67,7 @@ export default {
       const chain = file.code.slice(start, match.index);
       // `|e| e.ok()` alone is a hit behind any chain, so `statement` has it.
       const known = /^\w+$/.test(match[1]) && match[0].startsWith('.filter_map') && /^\{?\w+\.ok\(\)\}?\)$/.test(body);
-      return !known && walk.test(chain) && !/\.collect\b/.test(chain) && leavesOut(body, match[1].match(/\w+/g) ?? []) ? [hitAt(file, start, end)] : [];
+      return !known && walk.test(chain) && !COLLECTED.test(chain) && leavesOut(body, match[1].match(/\w+/g) ?? []) ? [hitAt(file, start, end)] : [];
     });
     const hits = [...statementHits([file], statement), ...matchHits([file], givesUp)];
     return [...hits, ...silent];
