@@ -1602,7 +1602,7 @@ impl WikilinkUpdate {
 /// refused on every platform: replacing a file needs no write permission on it on Unix.
 fn replace_linked_note(vault_root: &Path, path: &Path, text: &str) -> Result<(), String> {
     let target = canonicalize_path(path, "linked note")?;
-    if !target.starts_with(vault_root) {
+    if !crate::vault::path::is_inside(&target, vault_root).map_err(|error| error.to_string())? {
         return Err("the note is outside the vault".to_string());
     }
     let metadata = fs::metadata(&target).map_err(|error| error.to_string())?;
@@ -1796,8 +1796,7 @@ fn rewrite_linking_notes(
         };
         let result = relink(&content);
         if result != content {
-            if canonicalize_path(&path, "linked note")
-                .is_ok_and(|target| !target.starts_with(&update.vault_root))
+            if crate::vault::path::is_inside(&path, &update.vault_root).is_ok_and(|inside| !inside)
             {
                 log::warn!("Links in {path:?} stay as they are: the note is outside the vault");
                 continue;
