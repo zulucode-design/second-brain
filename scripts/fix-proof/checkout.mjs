@@ -25,7 +25,10 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {
   if (running) stop(running);
 });
 
-/** Runs a program to its end or to the limit in milliseconds, and leaves none of its processes behind. */
+/**
+ * Runs a program to its end or to the limit in milliseconds, and leaves none of its processes behind. On Windows a
+ * process that the program started and did not end survives a normal end, because nothing links the two any more.
+ */
 export async function run(command, args, { cwd, env, limit }) {
   if (interrupted) throw new Error('interrupted');
   const result = await new Promise((done, fail) => {
@@ -40,6 +43,8 @@ export async function run(command, args, { cwd, env, limit }) {
     });
     const timer = setTimeout(() => { timeout = true; stop(child); }, limit);
     child.on('error', (error) => { clearTimeout(timer); fail(new Error(`${command} did not start: ${error.message}`)); });
+    // Before `close`, which waits for whoever still holds the output.
+    if (!WINDOWS) child.on('exit', () => stop(child));
     child.on('close', (code) => { clearTimeout(timer); done({ code, output: texts.map((chunks) => chunks.join('')).join('\n'), timeout }); });
   }).finally(() => { running = undefined; });
   if (interrupted) throw new Error('interrupted');

@@ -249,6 +249,33 @@ if (process.env.HANG) test('hangs', () => { writeFileSync('node_modules/started'
   assert.ok(existsSync(started));
 });
 
+test('a process that a test left running ends with the run', { skip: process.platform === 'win32' && 'nothing links it to the run there' }, async (t) => {
+  const { root, commit, prove } = makeRepo(t);
+  mkdirSync(join(root, 'node_modules'));
+  commit('fix: add', { ...PROVEN, 'tests/add.test.mjs': `${testOf('add(1, 2)', 3)}import { spawn } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
+const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+child.unref();
+appendFileSync('node_modules/pids', child.pid + '\\n');
+` });
+  assert.deepEqual(prove().verdicts, ['proven']);
+  const pids = readFileSync(join(root, 'node_modules/pids'), 'utf8').trim().split('\n').map(Number);
+  assert.equal(pids.length, 2);
+  const alive = () => pids.filter((pid) => {
+    try {
+      return process.kill(pid, 0);
+    } catch {
+      return false;
+    }
+  });
+  t.after(() => alive().forEach((pid) => process.kill(pid, 'SIGKILL')));
+  const deadline = Date.now() + 5_000;
+  while (alive().length && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.deepEqual(alive(), []);
+});
+
 const CARGO = '[package]\nname = "sample"\nversion = "0.1.0"\nedition = "2021"\n';
 const LOCK = 'version = 4\n\n[[package]]\nname = "sample"\nversion = "0.1.0"\n';
 const crate = (shipped, tests) => ({ 'src-tauri/src/lib.rs': `${shipped}\n#[cfg(test)]\nmod tests {\n    use super::*;\n${tests}}\n` });
