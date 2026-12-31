@@ -436,9 +436,15 @@ async function main() {
         add('proven', { ...known.proof, cached: true, by: known.prover === sha ? undefined : known.prover });
         continue;
       }
-      const changes = readChanges(sha);
-      if (!changes.some(({ path }) => !isDocument(path)) || !shippedChanges(work().folder, changes).length) {
-        add('nothing', { reason: 'it changes only tests or documents' });
+      try {
+        const changes = readChanges(sha);
+        if (!changes.some(({ path }) => !isDocument(path)) || !shippedChanges(work().folder, changes).length) {
+          add('nothing', { reason: 'it changes only tests or documents' });
+          continue;
+        }
+      } catch (error) {
+        // Such as a file that the guard's reader cannot follow, or a commit without a parent.
+        add('UNCHECKED', { reason: `could not check: ${error.message}` });
         continue;
       }
       const misses = [];

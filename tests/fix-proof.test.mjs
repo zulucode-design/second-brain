@@ -343,6 +343,18 @@ test('what this machine cannot build is reported apart from what is unproven', (
   assert.match(report.commits[0].reason, /cargo could not build, which says nothing about the fix/);
 });
 
+test('a fix that cannot be read, or that has no commit before it, stops no other', (t) => {
+  const { git, commit, prove } = makeRepo(t);
+  commit('fix: open', { 'src-tauri/src/lib.rs': 'fn open() {\n' });
+  const root = git('commit-tree', 'HEAD^{tree}', '-m', 'fix: root');
+  git('merge', '-q', '--allow-unrelated-histories', '-s', 'ours', '-m', 'merge', root);
+  commit('fix: add', PROVEN);
+  const { status, report, verdicts } = prove();
+  assert.equal(status, 2);
+  assert.deepEqual([...verdicts].sort(), ['proven', 'unchecked', 'unchecked']);
+  assert.match(report.commits.find(({ subject }) => subject === 'fix: open').reason, /lib\.rs:1 cannot be read/);
+});
+
 test('changed Rust tests are found by their full name', () => {
   const file = (body, helper = '1') => `fn a() {}\n#[cfg(test)]\nmod tests {\n    mod inner {\n        #[tokio::test]\n        async fn waits() {${body}}\n        #[test]\n        fn same() {}\n        const N: u8 = ${helper};\n    }\n}\n`;
   const path = 'src-tauri/src/vault/mod.rs';
