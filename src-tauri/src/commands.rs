@@ -1866,12 +1866,52 @@ pub async fn clip_web_page(
         &article.markdown,
         &canonical_url,
     )?;
+    let new = crate::durable::AsItWas::of(Path::new(&entry.path));
     if let Err(error) = index_note_now(&state, &vault_path, &entry.path) {
-        let _ = std::fs::remove_file(&entry.path);
-        return Err(error);
+        return Err(take_back(new, Path::new(&entry.path), error));
     }
     queue_semantic_note_now(&state, &entry.path);
     Ok(entry)
+}
+
+/// Remove a new note after a failure, unless an editor or sync has changed it since. Then the error
+/// says that it stays.
+fn take_back(new: std::io::Result<crate::durable::AsItWas>, path: &Path, error: String) -> String {
+    let taken_back = new.and_then(|new| new.remove(path));
+    crate::durable::undone(path, std::io::Error::other(error), taken_back).to_string()
+}
+
+#[cfg(test)]
+mod clipping_tests {
+    use super::*;
+
+    #[test]
+    fn a_clipping_that_was_edited_stays_when_it_cannot_be_indexed() {
+        for edit in [None, Some("edited by hand")] {
+            let vault = std::env::temp_dir().join(format!("sb-clipping-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(vault.join("Areas")).unwrap();
+            let entry = operations::create_web_clipping(
+                vault.to_str().unwrap(),
+                "Areas",
+                "Bread",
+                "Flour and water.",
+                "https://example.com/bread",
+            )
+            .unwrap();
+            let note = Path::new(&entry.path);
+            let new = crate::durable::AsItWas::of(note);
+            if let Some(edit) = edit {
+                std::fs::write(note, edit).unwrap();
+            }
+
+            let error = take_back(new, note, "no index".into());
+
+            assert_eq!(std::fs::read_to_string(note).ok().as_deref(), edit);
+            assert!(error.starts_with("no index"));
+            assert_eq!(error.contains(&entry.path), edit.is_some(), "{error}");
+            std::fs::remove_dir_all(vault).unwrap();
+        }
+    }
 }
 
 /// The AI backend's last known reachability.
