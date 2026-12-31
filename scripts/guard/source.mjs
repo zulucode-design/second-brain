@@ -425,23 +425,51 @@ function plain(file) {
   return parts.length ? plain(without(file, parts)) : file;
 }
 
+/** Where the `match`, `if` or `while` begins whose body opens at this offset. `from` is where its surroundings begin. */
+function bodyOf(code, from, at) {
+  let depth = 0;
+  for (let i = at - 1; i >= from; i -= 1) {
+    if (')]}'.includes(code[i])) depth += 1;
+    else if ('([{'.includes(code[i])) depth -= 1;
+    else if (!depth && /[,;]/.test(code[i])) return undefined;
+    else if (!depth && !/[\w.]/.test(code[i - 1] ?? '') && /^(?:match|if|while)\b/.test(code.slice(i, i + 6))) return i;
+  }
+  return undefined;
+}
+
+/** Where the block that opens at this offset ends, with each `else` behind it. */
+function lastBlock(code, at) {
+  let end = closing(code, at);
+  while (/^ ?else\b/.test(code.slice(end, end + 6))) {
+    while (end < code.length && code[end] !== '{') end = /[([]/.test(code[end]) ? closing(code, end) : end + 1;
+    end = closing(code, end);
+  }
+  return end;
+}
+
 /**
  * The file in parts that hold no block inside a call or a closure: what is around those blocks, so that a chain is one
- * statement, and the inside of each, read the same way.
+ * statement, and the inside of each, read the same way. A `match` or an `if` inside a call is such a part as a whole.
  */
 function readings(file) {
   const { code } = file;
   const parts = [];
   const open = [];
   for (let at = 0; at < code.length; at += 1) {
-    if ('([{'.includes(code[at])) {
-      if (code[at] === '{' && (/[([]/.test(open.at(-1)) || /\|(?:->[\w:<>&', ]+)?$/.test(code.slice(Math.max(0, at - 80), at)))) {
-        parts.push([at, closing(code, at)]);
-        at = parts.at(-1)[1] - 1;
-      } else open.push(code[at]);
-    } else if (')]}'.includes(code[at])) open.pop();
+    if (')]}'.includes(code[at])) open.pop();
+    if (!'([{'.includes(code[at])) continue;
+    const inCall = open.length > 0 && code[open.at(-1)] !== '{';
+    if (code[at] !== '{' || !(inCall || /\|(?:->[\w:<>&', ]+)?$/.test(code.slice(Math.max(0, at - 80), at)))) {
+      open.push(at);
+      continue;
+    }
+    const head = inCall ? bodyOf(code, open.at(-1) + 1, at) : undefined;
+    while (head !== undefined && parts.at(-1)?.cut[0] >= head) parts.pop();
+    const end = head === undefined ? closing(code, at) : lastBlock(code, at);
+    parts.push(head === undefined ? { cut: [at, end], inside: [at + 1, end - 1] } : { cut: [head, end], inside: [head, end] });
+    at = end - 1;
   }
-  return [without(file, parts), ...parts.flatMap(([start, end]) => readings(without(file, [[0, start + 1], [end - 1, code.length]])))];
+  return [without(file, parts.map(({ cut }) => cut)), ...parts.flatMap(({ inside: [start, end] }) => readings(without(file, [[0, start], [end, code.length]])))];
 }
 
 /** What `find` finds in the files: it gets the code of each reading and gives [start, end] pairs. */

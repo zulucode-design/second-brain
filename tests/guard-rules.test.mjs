@@ -221,7 +221,7 @@ test('a chain is read whole around blocks, at any depth of closures', () => {
     ['walk-errors-dropped', 'let all = WalkDir::new(path).into_iter().filter_entry(|e| { let name = e.file_name(); shown(name) }).flatten();'],
     ['walk-errors-dropped', 'let all = WalkDir::new(path).into_iter().filter_map(|e| { let e = e.ok()?; Some(e.into_path()) });'],
     ['walk-errors-dropped', 'let all = WalkDir::new(path).into_iter().filter_entry(|e| { let name = e.file_name(); shown(name) }).filter_map(|e| { let e = e.ok()?; Some(e.into_path()) });'],
-    ...['WalkDir::new(path).into_iter()', 'fs::read_dir(path)?'].flatMap((walk) => ['filter_map', 'map_while'].flatMap((step) => ['move |e|', '|mut e|', '|e: io::Result<Entry>|'].flatMap((head) => [`${head} { let e = e.ok()?; Some(e.path()) }`, `${head} e.ok()`]
+    ...['WalkDir::new(path).into_iter()', 'fs::read_dir(path)?'].flatMap((walk) => ['filter_map', 'map_while'].flatMap((step) => ['move |e|', '|mut e|', '|e: io::Result<Entry>|', '|e| -> Option<_>', 'move |e| -> Option<Vec<(u8, u8)>>'].flatMap((head) => [`${head} { let e = e.ok()?; Some(e.path()) }`, `${head} { e.ok() }`, `${head} { let Ok(e) = e else { return None }; Some(e.path()) }`, `${head} { if let Ok(e) = e { Some(e.path()) } else { None } }`, `${head} { match e { Ok(e) => Some(e.path()), Err(_) => None } }`]
       .concat('|(_i, e)| { let e = e.ok()?; Some(e.path()) }', 'move |(_i, e)| e.ok()')).map((closure) => ['walk-errors-dropped', `let all = ${walk}${closure.includes('_i') ? '.enumerate()' : ''}.${step}(${closure});`]))),
     ['walk-errors-dropped', 'keep(WalkDir::new(path).into_iter().filter_map(|mut e| { let e = e.ok()?; Some(e.into_path()) }));'],
     ['dropped-error', 'fs::rename(path, to).map(|_| { let done = (); done }).unwrap_or_default();'],
@@ -255,6 +255,50 @@ test('a block inside a call is not the body of the `if` around it', () => {
       [`let saved = all(${call}, Limit { times: 3 }, fs::write(path, data)).is_ok();`, 0], [`all(${call}, Limit { times: 3 }, fs::write(path, data)).is_ok();`, 1],
       [`match ${call} { Ok(()) => done(), Err(error) => return Err(error) }`, 0], [`match ${call} { Ok(()) => done(), Err(_) => {} }`, 1],
     ]) each({ [A]: `fn run() {\n    ${body}\n}\n` }, (files, how) => assert.equal(count('dropped-error', files), wanted, how));
+  }
+});
+
+test('a `match` or an `if` inside a call or an array is read with what it looks at', () => {
+  for (const [rule, value] of [
+    ['dropped-error', 'match fs::rename(a, b) { Ok(()) => done(), Err(_) => {} }'], ['dropped-error', 'if let Ok(()) = fs::rename(a, b) { done() }'], ['dropped-error', 'if let Err(_) = fs::write(path, json(&Config { a: 1 })) {}'],
+    ['read-becomes-default', 'match fs::read_to_string(path) { Ok(text) => text, Err(_) => String::new() }'], ['read-becomes-default', 'if let Ok(text) = fs::read_to_string(path) { text } else { String::new() }'],
+    ['walk-errors-dropped', 'match fs::read_dir(path) { Ok(all) => all, Err(_) => return Vec::new() }'], ['walk-errors-dropped', 'if let Ok(all) = fs::read_dir(path) { use_it(all) }'],
+    ['raw-write', 'match fs::write(path, data) { Ok(()) => 1, Err(e) => fail(e) }'], ['http-client', 'match reqwest::Client::new() { client => client }'],
+  ]) {
+    for (const body of [`consume(${value});`, `let all = [first, ${value}];`, `consume(Kept { value: ${value} }, last(|x| { a(x); b(x) }));`, `items.iter().for_each(|item| { let one = item; consume(1, ${value}); });`, `if ready(${value}) { go(); }`]) {
+      each({ [A]: `fn run() {\n    ${body}\n}\n` }, (files, how) => assert.equal(count(rule, files), 1, how));
+    }
+  }
+  for (const value of ['match fs::rename(a, b) { Ok(()) => done(), Err(error) => fail(error) }', 'if let Ok(()) = fs::rename(a, b) { done() } else { fail() }', 'if let Err(error) = fs::rename(a, b) { fail(error) } else if ready { go() } else { done() }']) {
+    each({ [A]: `fn run() {\n    consume(${value});\n}\n` }, (files, how) => assert.equal(count('dropped-error', files), 0, how));
+  }
+});
+
+// Each mistake as a value, and honest code that looks like it, in every ordinary place that a value can stand.
+const MISTAKES = {
+  'dropped-error': ['match fs::rename(a, b) { Ok(()) => 1, Err(_) => {} }', 'if let Ok(()) = fs::rename(a, b) { done() }', 'if let Err(_) = fs::write(p, json(&C { a: 1 })) {}'],
+  'read-becomes-default': ['fs::read_to_string(p).unwrap_or_default()', 'fs::read(p).map(|b| { let n = b.len(); n }).unwrap_or(0)', 'match fs::read_to_string(p) { Ok(t) => t, Err(_) => String::new() }', 'serde_json::from_str::<C>(&t).ok()', 'if let Ok(t) = fs::read_to_string(p) { t } else { String::new() }', 'fs::read_to_string(p).map_or(0, |t| { let n = t.len(); n })', 'serde_json::from_value(json!({ "a": 1 })).unwrap_or_else(|_| C { a: 1 })'],
+  'walk-errors-dropped': ['WalkDir::new(p).into_iter().flatten().count()', 'WalkDir::new(p).into_iter().filter_map(|e| e.ok()).map(|e| { let p = e.path(); p }).collect::<Vec<_>>()', 'WalkDir::new(p).into_iter().filter_entry(|e| !hidden(e)).filter_map(Result::ok).count()', 'WalkDir::new(p).min_depth(1).into_iter().filter_map(|e| match e { Ok(e) => Some(e), Err(_) => None }).count()', 'fs::read_dir(p).map(|d| d.flatten().count()).unwrap_or(0)', 'WalkDir::new(p).into_iter().filter_map(|e| { let Ok(e) = e else { return None; }; Some(e) }).count()', 'WalkDir::new(p).into_iter().filter_map(|e| if let Ok(e) = e { Some(e) } else { None }).count()', 'WalkDir::new(p).into_iter().filter(Result::is_ok).count()', 'WalkDir::new(p).into_iter().filter_map(|e| { let e = match e { Ok(e) => e, Err(_) => { return None; } }; Some(e) }).count()', 'WalkDir::new(p).into_iter().flat_map(|e| e.ok()).count()', 'WalkDir::new(p).into_iter().filter_map(|r| r.map(|e| e.path()).ok()).count()'],
+  'raw-write': ['fs::write(p, d)', 'std::fs::write(p, json(&C { a: 1 }))', 'File::create(p)', 'OpenOptions::new().write(true).truncate(true).open(p)', 'retry(|| { let d = d(); fs::write(p, d) })'],
+  'http-client': ['reqwest::Client::new()', 'reqwest::Client::builder().timeout(t).build()', 'built.unwrap_or_else(|_| { log(); reqwest::Client::new() })'],
+};
+const HONEST = {
+  'dropped-error': ['match fs::rename(a, b) { Ok(()) => 1, Err(e) => fail(e) }', 'if let Ok(()) = fs::rename(a, b) { done() } else { fail() }', 'if let Err(e) = fs::write(p, json(&C { a: 1 })) { fail(e) }', 'fs::write(p, json(&C { a: 1 }))?', 'fs::write(p, d).map_err(|e| { let t = e.to_string(); t })', 'fs::write(p, d).is_ok()'],
+  'read-becomes-default': ['fs::read_to_string(p)?', 'fs::read(p).map(|b| { let n = b.len(); n })?', 'match fs::read_to_string(p) { Ok(t) => t, Err(e) => return Err(e.into()) }', 'serde_json::from_str::<C>(&t).map_err(|e| e.to_string())?', 'names.first().cloned().unwrap_or_default()'],
+  'walk-errors-dropped': ['WalkDir::new(p).into_iter().collect::<Result<Vec<_>, _>>()?', 'WalkDir::new(p).into_iter().filter_entry(|e| { let n = e.file_name(); shown(n) }).collect::<Result<Vec<_>, _>>()?', 'WalkDir::new(p).into_iter().map(|e| { let e = e?; note(e) }).collect::<Result<Vec<_>, _>>()?', 'WalkDir::new(p).into_iter().filter_map(|e| match e { Ok(e) => Some(e), Err(e) => { failed.push(e); None } }).count()', 'list.iter().filter_map(|e| e.parse().ok()).count()', 'list.iter().flatten().count()'],
+  'raw-write': ['fs::read(p)', 'durable::replace(p, d, m)', 'vec.truncate(3)'],
+  'http-client': ['tls::client_builder()', 'NotionClient::new()'],
+};
+const PLACES = {
+  plain: (e) => `let v = ${e};`, ret: (e) => `return ${e};`, tail: (e) => `${e}`, ok: (e) => `Ok(${e})`, call: (e) => `consume(${e});`, arr: (e) => `let v = vec![1, ${e}];`, tup: (e) => `let v = (${e}, 1);`, struct: (e) => `let v = Kept { a: 1, value: ${e} };`, structcall: (e) => `keep(Kept { value: ${e}, b: 2 });`,
+  closure: (e) => `list.iter().for_each(|x| { let y = x; consume(${e}); });`, closurebare: (e) => `let v = list.iter().map(|x| ${e}).last();`, closuremove: (e) => `thread::spawn(move || { let one = 1; let v = ${e}; one });`, async: (e) => `tokio::spawn(async move { let one = 1; let v = ${e}; });`, awaited: (e) => `let v = async { let one = 1; ${e} }.await;`,
+  ifc: (e) => `if ready { let v = ${e}; } else { go(); }`, elsev: (e) => `let v = if ready { 1 } else { ${e} };`, arm: (e) => `match kind { A => { let v = ${e}; } _ => go() }`, armbare: (e) => `let v = match kind { A => ${e}, _ => 1 };`, armcall: (e) => `consume(match kind { A => ${e}, B => { let z = 1; z } });`, loop: (e) => `let v = loop { break ${e}; };`, forb: (e) => `for x in list { let v = ${e}; }`, let_else: (e) => `let Some(x) = pick(${e}) else { return; };`, macro: (e) => `log::info!("a {}", show(${e}));`, ref: (e) => `let v = &${e};`, q: (e) => `let v = wrap(${e})?;`, afterblock: (e) => `{ let a = 1; } let v = ${e};`, typed: (e) => `let v: Vec<(u8, u8)> = ${e};`, unsafe: (e) => `let v = unsafe { let a = 1; ${e} };`, cond: (e) => `if check(${e}) { go(); }`, and: (e) => `let v = a && check(${e});`, blockarg: (e) => `consume({ let a = 1; ${e} });`, annotated: (e) => `let f = |x: u8| -> Option<u8> { let a = 1; keep(${e}) };`, impl: (e) => `struct S; impl S { fn go(&self) { let v = ${e}; } }`};
+
+test('a mistake is found once wherever its value stands, and honest code is found nowhere', () => {
+  for (const [values, wanted] of [[MISTAKES, 1], [HONEST, 0]]) {
+    for (const [rule, bodies] of Object.entries(values)) {
+      for (const body of bodies) for (const [place, put] of Object.entries(PLACES)) assert.equal(count(rule, { [A]: `fn run() {\n    ${put(body)}\n}\n` }), wanted, `${rule}, ${place}: ${put(body)}`);
+    }
   }
 });
 
