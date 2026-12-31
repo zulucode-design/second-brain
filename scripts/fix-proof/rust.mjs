@@ -71,7 +71,7 @@ function topItems(path, text) {
     at = code[at] === '{' ? closing(code, at) : at + 1;
     const head = code.slice(start, at);
     const name = keyword === 'impl' ? head.slice(0, head.indexOf('{')).replace(/\s+/g, ' ') : head.match(new RegExp(`\\b${keyword}!?\\s+(\\w+)`))?.[1];
-    items.push({ keyword, name, text: text.slice(start, at) });
+    items.push({ keyword, name, start, text: text.slice(start, at) });
     const next = code.slice(at).search(/\S/);
     start = at = next < 0 ? -1 : at + next;
     if (next < 0) break;
@@ -121,18 +121,30 @@ export function oldBody(path, now, old, diff, keepItems) {
 
 export const bodyOf = (path, text) => split(path, text).body.map(({ line }) => line).join('\n');
 
-/** The body with the tests of `text` after it, but for the macros of the tests: Rust knows a macro only below its place. */
+/**
+ * The body with the tests of `text` after it. Only the macros of the tests go back to their place, before what came
+ * next in `text`, because in Rust the place of a macro says who can call it and which one of that name they get.
+ */
 export function withTests(path, body, text) {
-  const tests = split(path, text).tests.join('\n');
-  const items = topItems(path, tests);
-  const isMacro = ({ keyword, text: item }) => keyword === 'macro_rules' || /#\[macro_use\b/.test(item);
-  if (!items.some(isMacro)) return `${body}\n${tests}\n`;
+  const items = topItems(path, text);
+  const ranges = testRanges(path, maskRust(path, text));
+  const isTest = ({ start }) => ranges.some(([from, to]) => from <= start && start < to);
+  const macros = items.filter((item) => isTest(item) && (item.keyword === 'macro_rules' || /#\[macro_use\b/.test(item.text)));
+  let tests = split(path, text).tests.join('\n');
   const code = maskRust(path, body);
-  // What starts with `#!` or `//!` is about the file, and has to stay first.
-  let first = code.search(/\S/);
-  while (code.startsWith('#![', first)) first = closing(code, first + 2) + code.slice(closing(code, first + 2)).search(/\S/);
-  const textOf = (chosen) => chosen.map(({ text: item }) => item).join('\n');
-  return `${body.slice(0, first)}${textOf(items.filter(isMacro))}\n${body.slice(first)}\n${textOf(items.filter((item) => !isMacro(item)))}\n`;
+  const places = topItems(path, body);
+  const moved = macros.map((macro) => {
+    const next = items.filter((item) => item.start > macro.start && !isTest(item));
+    const same = (item) => places.find((place) => place.text === item.text) ?? places.find((place) => place.keyword === item.keyword && place.name === item.name);
+    let at = next.map(same).find(Boolean)?.start ?? body.length;
+    // What starts with `#!` is about the file, and has to stay first.
+    while (code.startsWith('#![', at)) at = closing(code, at + 2) + code.slice(closing(code, at + 2)).search(/\S/);
+    tests = tests.replace(macro.text, () => '');
+    return { at, text: macro.text };
+  });
+  // From the end, and of two at one place the later first, so that each stays where it belongs.
+  const whole = moved.reverse().sort((a, b) => b.at - a.at).reduce((rest, { at, text: macro }) => `${rest.slice(0, at)}\n${macro}\n${rest.slice(at)}`, body);
+  return `${whole}\n${tests}\n`;
 }
 
 /** Whether the line `number` of masked code, counted from 1, belongs to its tests. */

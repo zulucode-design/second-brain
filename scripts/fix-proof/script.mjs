@@ -13,6 +13,7 @@ export function missingImport(errors) {
  * The test file without the import of what is missing, each other character where it was. The names it
  * brought are then undeclared, so a test that uses one ends in a ReferenceError, which proves nothing. Only what names
  * that very module goes, since the test would fail without any other: `path` is that of the test file in `tree`.
+ * All test files are in tests/ itself, as `pnpm test` runs no others, so in each of them a specifier means the same.
  */
 export function withoutImport(text, { file, module, name }, path, tree) {
   const literals = (statement) => [...statement.matchAll(/(['"`])((?:(?!\1)[^\\\n])+)\1/g)].map((match) => match[2]);

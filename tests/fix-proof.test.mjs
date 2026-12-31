@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { changedTests, CRATE, readResults, sharingTests, withoutBroken, withTests } from '../scripts/fix-proof/rust.mjs';
+import { bodyOf, changedTests, CRATE, readResults, sharingTests, withoutBroken, withTests } from '../scripts/fix-proof/rust.mjs';
 import { missingImport, withoutImport } from '../scripts/fix-proof/script.mjs';
 
 const script = fileURLToPath(new URL('../scripts/fix-proof.mjs', import.meta.url));
@@ -656,6 +656,11 @@ test('a macro of the tests stays above the shipped code that a test hook calls i
   const places = ['//! About.', '#![allow(dead_code)]', 'macro_rules! tracked', 'fn a() {', 'mod tests {'].map((part) => whole.indexOf(part));
   assert.deepEqual(places, places.toSorted((a, b) => a - b));
   assert.ok(places[0] === 0, whole);
+  // Of two macros with one name, the last one above a call answers it.
+  const [shipped, own, more, call] = ['macro_rules! value { () => { 0 } }', '#[cfg(test)]\nmacro_rules! value { () => { 1 } }', '#[cfg(test)]\nmacro_rules! other { () => { 2 } }', 'fn b() -> u8 { value!() }'];
+  const shadowed = [shipped, own, more, call].join('\n');
+  const again = withTests('src-tauri/src/a.rs', bodyOf('src-tauri/src/a.rs', shadowed), shadowed);
+  assert.deepEqual(again.split('\n').filter((line) => /^(?:macro_rules|fn)/.test(line)), [shipped, own.split('\n')[1], more.split('\n')[1], call]);
 });
 
 test('where a Rust test panicked is read from what cargo prints', () => {
