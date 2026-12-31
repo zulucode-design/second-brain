@@ -11,11 +11,14 @@
 // The record is <git dir>/sb-verify/<codehash>-<platform>.json. Its hash leaves out what no check reads: docs/ but its
 // scripts, and Markdown outside the source folders. So a commit of documents keeps the record of the code under it. The record holds the names
 // of the tests that passed, and `--has` compares them with the list as HEAD has it.
+//
+// It guards against an honest slip, such as an edit during the run. It is no proof against someone who tricks it:
+// for that CI runs the same checks on a checkout of its own.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 
 const STEPS = ['guard', 'check', 'test', 'test:rust', 'lint:rust', 'build'];
@@ -43,10 +46,18 @@ function otherPackages() {
   return git('ls-files', 'pnpm-lock.yaml') !== '' && (!existsSync(installed) || readFileSync(installed, 'utf8') !== readFileSync('pnpm-lock.yaml', 'utf8').replace(/\r\n/g, '\n'));
 }
 
-/** When each file of the code and the list of installed packages was last written, so that an edit taken back still shows. */
+/**
+ * When each file of the code, its folders below the root and the list of installed packages last changed, so that an
+ * edit taken back still shows, also one made by moving a folder away and back.
+ */
 function lastWritten() {
   const files = git('ls-files', '-z', '--full-name', ':/').split('\0').filter((path) => path && !isDocument(path));
-  return [...files, 'node_modules/.pnpm/lock.yaml'].map((path) => `${path} ${statSync(path, { throwIfNoEntry: false })?.ctimeMs}`).join('\n');
+  const folders = new Set();
+  for (const file of files) for (let folder = dirname(file); folder !== '.' && !folders.has(folder); folder = dirname(folder)) folders.add(folder);
+  return [...files, ...folders, 'node_modules/.pnpm/lock.yaml'].map((path) => {
+    const { ctimeMs, ino } = lstatSync(path, { throwIfNoEntry: false }) ?? {};
+    return `${path} ${ctimeMs} ${ino}`;
+  }).join('\n');
 }
 const recordPath = (codehash) => join(resolve(git('rev-parse', '--git-common-dir').trim()), 'sb-verify', `${codehash}-${process.platform}.json`);
 

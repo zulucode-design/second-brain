@@ -12,8 +12,12 @@ import { callFinder, canonical, closing, lineAt, maskRust, rustFiles, rustFuncti
 export const STATE = 'src-tauri/src/state.rs';
 const LOCK_CALLS = 'lock|try_lock|blocking_lock|read|write|try_read|try_write';
 const KEEPS_RESULT = /^\.(ok|ok_or|ok_or_else|map_err|inspect|inspect_err|as_deref|as_deref_mut|as_ref|as_mut|filter|or|or_else)\(/;
-const YIELDS_GUARD = /^\.(unwrap|expect|unwrap_or_else)\(/;
+const YIELDS_GUARD = /^\.(unwrap|expect|unwrap_or|unwrap_or_else|unwrap_unchecked)\(/;
 const CONSUMES_RESULT = /^\.(and_then|map|map_or|map_or_else|is_ok_and|is_some_and)\(/;
+// Of a result, these give back nothing that could hold a guard.
+const DROPS_RESULT = /^\.is_\w+\(/;
+// After these the error of a poisoned lock, which holds the guard too, is gone.
+const DROPS_ERROR = /^(?:\?|\.(?:ok|map_err|unwrap|unwrap_or|unwrap_or_else|unwrap_or_default|expect|map_or|map_or_else|is_\w+)\b)/;
 // The marks a walk stops at.
 const MARKS = /=>|[()[\]{};,]|\bdrop\((\w+)\)(?=;)/g;
 const GUARD_TYPE = /\b\w*Guard\b|\b\w*Lease\b|\bDeref(?:Mut)?\b/;
@@ -147,7 +151,7 @@ export function lockPairs(files, locks) {
       const taken = [...new Set([...given, ...call.targets.flatMap((target) => [...facts.get(target).taken])])];
       const guard = call.targets.length ? call.targets.some(returnsGuard) : given.length > 0;
       const held = guard ? [...new Set([...given, ...call.targets.flatMap((target) => [...facts.get(target).returned])])] : [];
-      if (taken.length || held.length) events.push({ start: call.start, end: call.end, locks: held, takes: taken, waits: true, guard: held.length > 0, via: call.name });
+      if (taken.length || held.length) events.push({ start: call.start, end: call.end, locks: held, takes: taken, waits: true, guard: held.length > 0, via: call.name, result: !call.targets.length || call.targets.some(({ returns }) => /\b(?:\w*Result|Option)\b/.test(returns)) });
     }
     // A closure or an async block kept under a name may run wherever the name stands.
     for (const match of code.slice(fn.body, fn.end).matchAll(/\blet (\w+)[^=;]*=(?=(?:async|move)\b|\|)/g)) {
@@ -205,26 +209,30 @@ const onlyReads = (name, code) => !new RegExp(`(?<![*&.\\w])\\b${name}\\b(?![.[]
 /** How long the guard an event yields lives: 'bound' to a name, a 'temporary', or 'until' an offset. */
 function lifetime(code, statement, event) {
   let at = event.end;
-  let result = true;
+  // What a helper returns may be the guard itself.
+  let result = event.result ?? true;
+  let poison = !event.via;
   for (;;) {
     const rest = code.slice(at, at + 200);
     if (rest[0] === '?') { at += 1; result = false; continue; }
-    if (/^\.await\b/.test(rest)) { at += '.await'.length; continue; }
+    if (/^\.await\b/.test(rest)) { at += '.await'.length; if (!event.via) result = false; continue; }
     const step = rest.match(KEEPS_RESULT) ?? rest.match(YIELDS_GUARD);
     if (!step) break;
     if (YIELDS_GUARD.test(rest)) result = false;
+    if (DROPS_ERROR.test(rest)) poison = false;
     at = closing(code, at + step[0].length - 1);
   }
   const rest = code.slice(at, at + 200);
-  const consumed = result && rest.match(CONSUMES_RESULT);
-  if (consumed) {
-    const until = closing(code, at + consumed[0].length - 1);
-    const [, name, inner] = code.slice(at, until).match(/\|(\w+)[^|]*\|([^]*)$/) ?? [];
-    return (name && onlyReads(name, inner)) || /^\.is_/.test(rest) ? { until } : { bound: '(moved)', depth: 1 };
-  }
   const before = code.slice(statement, event.start);
   const target = before.match(/^(?:let (?:(?:Ok|Some)\()?(\w+)\)?(?::[^=]+)?|(\w+))=(?!=)(match\b ?)?(?!\*)[\w.:<> &]*(?:\(\)[\w.:<> ]*)*$/);
   const name = target?.[1] ?? target?.[2];
+  const consumed = result && rest.match(CONSUMES_RESULT);
+  if (consumed) {
+    const until = closing(code, at + consumed[0].length - 1);
+    if (poison && /^\.(?:map|and_then)\(/.test(rest) && name && name !== '_' && !DROPS_ERROR.test(code.slice(until, until + 20))) return { bound: name };
+    const [, given, inner] = code.slice(at, until).match(/\|(\w+)[^|]*\|([^]*)$/) ?? [];
+    return (given && onlyReads(given, inner)) || /^\.is_/.test(rest) ? { until } : { bound: '(moved)', depth: 1 };
+  }
   if (name === '_') return {};
   if (!name) {
     // A guard that is only read through ends with its statement. One that goes into a call, a pattern, a
@@ -234,6 +242,8 @@ function lifetime(code, statement, event) {
     const extended = /^let\b[^=]*=&/.test(lead);
     return read && !extended ? {} : { bound: '(moved)', depth: 1 };
   }
+  // A step this scan does not know may keep the guard in what it makes, as `err` and `into_iter` do.
+  if (result && rest[0] === '.' && !DROPS_RESULT.test(rest)) return target[3] ? { boundLater: name } : { bound: name };
   // `let part = &lock().part;` keeps the guard as long as the name.
   if (!target[3]) return /^(;|else\b)/.test(rest) || /=&/.test(before) ? { bound: name } : {};
   // `let guard = match lock() { Ok(guard) => guard, ... };` hands the guard on.

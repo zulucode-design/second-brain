@@ -415,12 +415,16 @@ export const rustStatements = (pattern, skip = () => false) => (files) => statem
 export function splitArguments(text, types = false) {
   const parts = [''];
   let depth = 0;
+  let angles = 0;
   let last = '';
   for (const char of text) {
-    if ('([{'.includes(char) || (types && char === '<')) depth += 1;
-    if (')]}'.includes(char) || (types && char === '>' && last !== '-')) depth -= 1;
+    if ('([{'.includes(char)) depth += 1;
+    if (')]}'.includes(char)) depth -= 1;
+    // Inside other brackets it may be a shift, as in `[u8; 1 << 4]`, and nothing is split there anyway.
+    if (types && !depth && char === '<') angles += 1;
+    if (types && !depth && char === '>' && last !== '-') angles -= 1;
     last = char;
-    if (char === ',' && depth === 0) parts.push('');
+    if (char === ',' && depth === 0 && angles === 0) parts.push('');
     else parts[parts.length - 1] += char;
   }
   return parts;
@@ -447,7 +451,10 @@ export function rustFunctions(files) {
     for (const match of code.matchAll(/\bfn (\w+)/g)) {
       let open = match.index + match[0].length;
       // The bounds of a type parameter may hold brackets and arrows of their own.
-      for (let depth = 0; open < code.length && (depth || code[open] !== '('); open += 1) depth += code[open] === '<' ? 1 : code[open] === '>' && !/[-=]/.test(code[open - 1]) ? -1 : 0;
+      for (let depth = 0; open < code.length && (depth || code[open] !== '('); open += 1) {
+        if (depth && /[([{]/.test(code[open])) open = closing(code, open) - 1;
+        else depth += code[open] === '<' ? 1 : code[open] === '>' && !/[-=]/.test(code[open - 1]) ? -1 : 0;
+      }
       const afterParameters = closing(code, open);
       let bodyAt = afterParameters;
       while (bodyAt < code.length && !/[{;]/.test(code[bodyAt])) bodyAt = /[([]/.test(code[bodyAt]) ? closing(code, bodyAt) : bodyAt + 1;

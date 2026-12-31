@@ -163,6 +163,7 @@ test('a guard counts as held where the scan cannot tell, however it is written',
     `let later = || { ${config} }; ${slot} later();`, `let later = async { ${config} }; ${slot} later.await;`, `${slot} spawn(state.config.lock().unwrap().clone());`,
     `${slot} read(state).await;`, 'let pending = read(state);', 'join!(read(state), other());', 'timeout(LIMIT, read(state)).await;', 'return read(state);', 'run(read(state)).await;',
     `let slot = state.semantic_index.lock().inspect(|slot| look(slot)); ${config}`, `let slot = state.semantic_index.lock().inspect_err(|error| log(error)).unwrap(); ${config}`, `let slot = state.semantic_index.lock().ok().ok_or(1)?; ${config}`,
+    ...['unwrap_or(fallback)', 'ok().unwrap_or(fallback)', 'into_iter()', 'err()', 'unwrap_err()', 'expect_err("held")', 'map(|slot| slot.len())', 'some_later_adapter()'].map((step) => `let kept = state.semantic_index.lock().${step}; ${config}`),
     'spawn(async move { let pending = read(state); pending.await; });', 'spawn(move || { let pending = read(state); wait(pending); });', 'spawn(name, async move { keep(read(state)); });',
     `while state.semantic_index.lock().unwrap().iter().any(|x| { x.ok() }) && state.config.lock().unwrap().ok { go(); }`, `if state.semantic_index.lock().unwrap().ok(unsafe { 1 }) && state.config.lock().unwrap().ok { go(); }`,
     `if state.semantic_index.lock().unwrap().n == { 1 } && state.config.lock().unwrap().ok { go(); }`, `if unsafe { state.semantic_index.lock().unwrap().n } == state.config.lock().unwrap().n { go(); }`,
@@ -170,7 +171,7 @@ test('a guard counts as held where the scan cannot tell, however it is written',
   ]) each({ [A]: source(body) }, (files, how) => assert.ok(count('lock-order', { ...STATE, ...files }, STATE) > 0, how));
   for (const body of [
     `${slot} drop(slot); ${config}`, `${slot} if done { drop(slot); ${config} return; }`, `{ ${slot} } ${config}`, `let n = state.semantic_index.lock().unwrap().len(); ${config}`,
-    `let kept = *state.semantic_index.lock().unwrap(); ${config}`, `let n = match state.semantic_index.lock() { Ok(one) => one.len(), Err(_) => 0 }; ${config}`, `let n = count(&state.semantic_index.lock().unwrap()); ${config}`, `let n = state.semantic_index.lock().map(|slot| slot.len()); ${config}`,
+    `let kept = *state.semantic_index.lock().unwrap(); ${config}`, `let n = match state.semantic_index.lock() { Ok(one) => one.len(), Err(_) => 0 }; ${config}`, `let n = count(&state.semantic_index.lock().unwrap()); ${config}`, `let n = state.semantic_index.lock().map(|slot| slot.len()).unwrap_or(0); ${config}`, `let n = state.semantic_index.lock().map_err(text).map(|slot| slot.len()); ${config}`, `let free = state.semantic_index.try_lock().is_ok(); ${config}`,
     `let later = || { ${config} }; later(); ${slot}`, `${slot} spawn(move || { ${config} });`, `${slot} Self::spawn(name, async move { ${config} });`,
     `${slot} tauri::async_runtime::spawn(read(state));`, 'read(state).await;', 'runtime.block_on(read(state));', `if let Ok(slot) = state.semantic_index.lock() { slot.len(); } ${config}`,
     `if done { state.semantic_index.lock().unwrap().touch() } else { ${config} }`, `let n = { state.semantic_index.lock().unwrap().len() }; ${config}`, `list.map(|x| { state.semantic_index.lock().unwrap().len() }).max(state.config.lock().unwrap().n);`,
@@ -182,6 +183,7 @@ test('a guard counts as held where the scan cannot tell, however it is written',
   assert.equal(hits(`with_index(state, |slot| { ${config} });`, helper(`{ ${slot} } each(&1);`)), 0);
   const behindTypes = `fn with_index(names: HashMap<String, Vec<String>>, then: fn(u8, u8) -> u8, state: &AppState, each: impl Fn(&S)) {\n${slot} each(&slot);\n}\n`;
   assert.ok(hits(`with_index(names, then, state, |slot| { ${config} });`, behindTypes) > 0);
+  for (const size of ['1 << 4', '16 >> 1']) assert.ok(hits(`with_index(bytes, state, |slot| { ${config} });`, `fn with_index(bytes: [u8; ${size}], state: &AppState, each: impl Fn(&S)) {\n${slot} each(&slot);\n}\n`) > 0, size);
   assert.ok(hits(`${slot} reload(names, &state.config);`, 'fn reload(names: HashMap<String, String>, config: &Mutex<C>) {\n    let config = config.lock();\n}\n') > 0);
   // The lock may come in as a parameter, also through a name and through one more function.
   const given = 'async fn load(config: &Mutex<C>) {\n    let config = config.lock();\n}\nasync fn pass(config: &Mutex<C>) {\n    load(config).await;\n}\n';
@@ -190,7 +192,7 @@ test('a guard counts as held where the scan cannot tell, however it is written',
     for (const body of [`${name}(&state.config).await;`, `let config = &state.config; ${name}(config)\n        .await;`, `spawn(name, ${name}(&state.config));`, `spawn(async move { ${name}(&state.config).await; });`]) assert.equal(hits(body, given), 0, body);
   }
   // What the scan reads of a function: its parameters behind type bounds, and a body behind an array type.
-  const typed = 'fn count<F: Fn(u8) -> u8>(state: &AppState, each: F) -> [u8; 4] {\n    let config = state.config.lock();\n}\n';
+  const typed = 'fn count<F: Fn([u8; 1 << 3]) -> u8>(state: &AppState, each: F) -> [u8; 4] {\n    let config = state.config.lock();\n}\n';
   assert.ok(hits(`${slot} count(state, each);`, typed) > 0);
   assert.ok(hits(`${slot} inner::count(state, each);`, `mod inner {\n${typed}}\n`) > 0);
   assert.ok(count('lock-order', { ...STATE, [A]: `use crate::b as other;\nfn open(state: &AppState) {\n    ${slot}\n    other::count(state, each);\n}\n`, [B]: typed }, STATE) > 0);
@@ -200,7 +202,7 @@ test('a guard counts as held where the scan cannot tell, however it is written',
 const SHAPES = {
   'assign-awaited': ['scripts/a.mjs', ['failure = failure ?? await stop();', 'failure = failure || (await stop());', 'failure ??=\n  await stop();', 'failure = (failure ?? await stop());', 'run.failure = run.failure ?? await stop();',
     'errors[name] = errors[name] ?? await stop();', 'failure ??= reasonOf(await stop());'], ['failure = other ?? await stop();', 'const next = await stop(); failure ??= next;']],
-  'confined-paths': [A, ['mut path: String', 'paths: Vec<String>', 'path : Option<std::path::PathBuf>', 'paths: Option<Vec<String>>', 'path: &str', 'path: Option<&\'_ Path>', 'from: String', 'target: String'].map((parameter) => `#[tauri::command]\nfn read(${parameter}) {\n    open();\n}`), ['#[tauri::command]\nfn read(theme: String, folder_id: String) {\n    open();\n}']],
+  'confined-paths': [A, ['mut path: String', 'paths: Vec<String>', 'path : Option<std::path::PathBuf>', 'paths: Option<Vec<String>>', 'path: &str', 'path: Option<&\'_ Path>', 'from: String', 'target: String', 'bytes: [u8; 1 << 4], path: String', 'names: HashMap<String, u8>, path: String'].map((parameter) => `#[tauri::command]\nfn read(${parameter}) {\n    open();\n}`), ['#[tauri::command]\nfn read(theme: String, folder_id: String) {\n    open();\n}']],
   'dropped-error': [A, ['_ = fs::write(path, data);', 'let _: Result<(), _> = fs :: rename(a, b);', 'let _=fs::write(path,data);', 'let _ = file.write_all(data);', 'file.sync_all().ok();',
     'use crate::durable::replace;\nfn a() {\n    let _ = replace(path, data);\n}', 'fs::write(path, data).is_ok();', 'fs::rename(path, to).unwrap_or_default();', 'fs::rename(path, to).unwrap_or(());', 'fs::rename(path, to).unwrap_or_else(|_| ());', 'drop(fs::rename(path, to));', 'match fs::rename(path, to) { Ok(()) => done(), Err(_) => {} }', 'if let Err(_) = fs::rename(path, to) {}', 'if let Ok(()) = fs::rename(path, to) { moved += 1; }', 'let _ = writer.commit();', 'let _ = fs::create_dir_all(path);', 'let _ = fs::set_permissions(path, mode);'], ['let _ = sender.send(1);', 'fs::write(path, data)?;', 'let _ = fs::write(path, data)?;', 'let saved = fs::write(path, data).is_ok();', 'if let Ok(()) = fs::rename(path, to) { moved += 1; } else { failed += 1; }', 'match fs::rename(path, to) { Ok(()) => {} Err(error) => return Err(error) }']],
   'editor-update-flag': ['src/a.ts', ['e.commands.setContent (html);', 'e.commands\n  .setContent(html);', 'e.commands.setContent(html, { errorOnInvalidContent: emitUpdate });', 'e.commands.setContent(html, { emitUpdate: undefined });', 'e.commands.setContent(html, { parseOptions: { emitUpdate: false } });', 'e.commands.setContent(html, undefined);', 'e.setEditable(true);', 'e.setEditable(true, undefined);', 'e.setEditable (true, );', 'e.setEditable(true, silent);', 'e.commands.setContent(html, { emitUpdate });', 'e.commands.setContent(html, { emitUpdate: quiet });',
