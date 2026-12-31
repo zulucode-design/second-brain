@@ -130,8 +130,9 @@ export function oldBody(path, now, old, diff, keepItems) {
 
 export const bodyOf = (path, text) => split(path, text).body.map(({ line }) => line).join('\n');
 
-// The only ways for code to learn its line: `line!` and `column!` under their name or imported, a caller, and a panic.
-const OWN_LINE = /\b(?:line|column)\s*!|\buse\s[^;]*\b(?:line|column)\b|::\s*(?:line|column|caller)\b|\.\s*location\s*\(/;
+// The words that code needs to learn its line, however it spells the rest: the macros under their name or in an import,
+// the place of a caller, a hook that is told of a panic, a trace, and the `line` that such a place or a log record has.
+const OWN_LINE = /\b(?:line|column)\s*!|\buse\s[^;]*\b(?:line|column)\b|(?:::|\.)\s*(?:r#)?(?:line|column)\b|\b(?:caller|set_hook|update_hook|[Bb]acktrace)\b/;
 
 /**
  * The body with the tests of `text` after it. In Rust the place of an item says nothing, but for a macro: what stands

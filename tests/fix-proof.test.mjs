@@ -674,6 +674,8 @@ test('a fix is not taken out where a Rust test could fail only because code move
     ...[
       ['', 'std::line!()'], ['use std::{line as at};\n    ', 'at!()'], ['use core::line as at;\n    ', 'at!()'], ['', 'std::panic::Location::caller().line()'],
       ['use std::panic as p;\n    use p::Location as Here;\n    ', 'Here::caller().line()'],
+      ['', 'std::panic::Location::r#caller().line()'],
+      ['', '{ use std::panic as p; use std::sync::atomic::*; static AT: AtomicU32 = AtomicU32::new(0); p::set_hook(Box::new(|info| AT.store(p::PanicHookInfo::location(info).unwrap().r#line(), Ordering::SeqCst))); let _ = p::catch_unwind(|| panic!()); let _ = p::take_hook(); AT.load(Ordering::SeqCst) }'],
     ].flatMap(([use, own], index) => [
       refused(`line of a test ${index}`, `pub fn zero() -> i32 {\n    0\n}\n${add('a - b')}`, `${tests(`    ${use}${rustTest('own_line', `assert_eq!(${own}, ${use.split('\n').length + 4});`)}`)}pub fn zero() -> i32 {\n    0\n}\n${add('a + b')}`, line),
       refused(`line of a new item ${index}`, add('a - b'), `${use}pub fn source_line() -> u32 { ${own} }\n${add('a + b')}${tests(rustTest('first', `assert_eq!(super::source_line(), ${use.split('\n').length});`))}`, line),
