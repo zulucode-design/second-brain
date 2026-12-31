@@ -49,7 +49,7 @@ struct NoteMove {
     vault: OsString,
     source: OsString,
     destination: OsString,
-    /// The hidden name that the finished copy has until it is published.
+    /// The hidden name that the finished copy has until it is published, and while it is taken back.
     staged: OsString,
     /// Where the old file may be put when the copy is published.
     claimed: [OsString; 2],
@@ -880,28 +880,32 @@ where
                 }
                 format!("Could not reserve relocation destination: {error}")
             })?;
-        Ok((destination, identity, copy_hash, record))
+        Ok((destination, identity, copy_hash, staged, record))
     });
-    let (destination, destination_identity, copy_hash, record) = match published {
+    let (destination, destination_identity, copy_hash, staged, record) = match published {
         Ok(published) => published,
         Err(error) => {
             let _ = fs::remove_dir(&transaction_dir);
             return Err(error);
         }
     };
-    // The next start needs the record as long as the copy is there beside the source.
+    // The next start needs the record as long as the copy is there beside the source, under either
+    // of its names.
     let forget_if_taken_back = || {
-        if matches!(destination.try_exists(), Ok(false)) {
+        if [&destination, &staged].map(|path| path.try_exists().ok()) == [Some(false); 2] {
             let _ = fs::remove_file(&record);
         }
     };
     let remove_copy = || {
-        ensure_unchanged(&destination, &destination_identity, &copy_hash)
-            .and_then(|_| remove_redundant_file(&destination))
+        crate::durable::remove_through(&destination, &staged, |copy| {
+            ensure_unchanged(copy, &destination_identity, &copy_hash).map_err(io::Error::other)?;
+            Ok(true)
+        })
+        .map_err(|error| error.to_string())
     };
     let take_back = |error| {
         let result = match remove_copy() {
-            Ok(()) => error,
+            Ok(_) => error,
             Err(cleanup) => format!(
                 "{error}; a recovery copy remains at {} because cleanup failed: {cleanup}",
                 destination.display()
@@ -949,7 +953,7 @@ where
         let restore = restore_recovery_source(&recovery_source, &source);
         // Never both: without the source, the next start needs the record and the destination.
         let cleanup = match &restore {
-            Ok(()) => remove_copy(),
+            Ok(()) => remove_copy().map(drop),
             Err(_) => Err("skipped, because the source was not recovered".to_string()),
         };
         forget_if_taken_back();
@@ -1195,24 +1199,24 @@ pub(crate) fn rescue_note(
     })?;
     finish_rescue(source, destination_dir).map_err(|error| {
         // Only while the note is still where it came from: its copy may be all there is.
-        let taken_back = same_bytes(source, &destination)
-            .and_then(|same| {
-                same.then_some(())
-                    .ok_or("the two are not the same".to_string())
-            })
-            .and_then(|_| ensure_unchanged(&destination, &identity, &digest(&bytes)))
-            .and_then(|_| remove_redundant_file(&destination));
-        match taken_back {
-            Ok(()) => error,
-            Err(cleanup) => format!(
-                "{error}; its copy remains at {} because it could not be taken back: {cleanup}",
-                destination.display()
-            ),
-        }
+        let taken_back = crate::durable::remove_if(&destination, |copy| {
+            ensure_unchanged(copy, &identity, &digest(&bytes)).map_err(io::Error::other)?;
+            same_bytes(source, copy).map_err(io::Error::other)
+        });
+        let cleanup = match taken_back {
+            Ok(true) => return error,
+            Ok(false) => "the two are not the same".to_string(),
+            Err(cleanup) => cleanup.to_string(),
+        };
+        format!(
+            "{error}; its copy remains at {} because it could not be taken back: {cleanup}",
+            destination.display()
+        )
     })
 }
 
-/// Remove a stranded note once its published copy is sure to stay.
+/// Remove a stranded note once its published copy is sure to stay. No other program writes to it: it
+/// is in a folder of the app, or has a hidden name that the app gave it.
 fn finish_rescue(source: &Path, destination_dir: &Path) -> Result<(), String> {
     sync_directory(destination_dir)
         .map_err(|error| format!("Could not sync relocation destination: {error}"))?;
@@ -1261,20 +1265,37 @@ fn recover_note_move(vault: &Path, record_path: &Path) -> Result<(), String> {
             None => false,
         };
         if !published {
+            // The app died before the copy got its name, or while it took the copy back. Then the old
+            // file can still be where it was claimed.
+            for claimed in &record.claimed {
+                if let Some(claimed) = recorded_file(vault, Path::new(claimed))? {
+                    put_back(vault, &claimed, Path::new(&record.source))?;
+                }
+            }
+            if !is_copy {
+                // Another program changed it just before it was taken back, and only it has that text.
+                put_back(vault, &staged, Path::new(&record.destination))?;
+                return remove_record();
+            }
             if is_shared {
                 return Ok(());
             }
             // First, because once the staged file is gone, the next start would take whatever has
             // the name of the copy for it.
             remove_record()?;
+            return remove_redundant_file(&staged);
         }
-        if is_copy {
-            remove_redundant_file(&staged)?;
-        }
-        if !published {
-            return Ok(());
-        }
+        // The file keeps its other name, whatever its text is now.
+        remove_redundant_file(&staged)?;
     }
+    // Through the name that the record has for it, which is free now.
+    let take_back = |destination: &Path| {
+        let staged = Path::new(&record.staged).file_name().unwrap_or_default();
+        crate::durable::remove_through(destination, &destination.with_file_name(staged), |copy| {
+            is_as_written(copy, &record.copy_hash).map_err(io::Error::other)
+        })
+        .map_err(|error| format!("could not take back the copy: {error}"))
+    };
     for claimed in &record.claimed {
         let Some(claimed) = recorded_file(vault, Path::new(claimed))? else {
             continue;
@@ -1288,7 +1309,7 @@ fn recover_note_move(vault: &Path, record_path: &Path) -> Result<(), String> {
         // copy has the text from before.
         if let Some(destination) = &destination {
             if is_as_written(destination, &record.copy_hash)? {
-                remove_redundant_file(destination)?;
+                take_back(destination)?;
             }
         }
         put_back(vault, &claimed, Path::new(&record.source))?;
@@ -1300,7 +1321,7 @@ fn recover_note_move(vault: &Path, record_path: &Path) -> Result<(), String> {
             && is_as_written(&source, &record.source_hash)?
             && is_as_written(&destination, &record.copy_hash)?
         {
-            remove_redundant_file(&destination)?;
+            take_back(&destination)?;
             destination
                 .parent()
                 .map_or(Ok(()), sync_directory)
@@ -2073,6 +2094,7 @@ fn cleanup_before_claim_error<T>(
     result
 }
 
+/// Only for the app's own staging folders, where no other program changes a file after this check.
 fn remove_owned_file(path: &Path, identity: &Handle) -> Result<(), String> {
     let current = Handle::from_path(path)
         .map_err(|error| format!("could not identify cleanup target: {error}"))?;
@@ -2082,21 +2104,8 @@ fn remove_owned_file(path: &Path, identity: &Handle) -> Result<(), String> {
     remove_redundant_file(path)
 }
 
-// Clearing the read-only attribute is the correct Windows operation. The Clippy lint
-// guards against Unix mode-bit widening, but this branch is not compiled on Unix.
-#[cfg_attr(windows, allow(clippy::permissions_set_readonly_false))]
 fn remove_redundant_file(path: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let mut permissions = fs::metadata(path)
-            .map_err(|error| error.to_string())?
-            .permissions();
-        if permissions.readonly() {
-            permissions.set_readonly(false);
-            fs::set_permissions(path, permissions).map_err(|error| error.to_string())?;
-        }
-    }
-    fs::remove_file(path).map_err(|error| error.to_string())
+    crate::durable::remove_even_read_only(path).map_err(|error| error.to_string())
 }
 
 fn digest(bytes: &[u8]) -> [u8; 32] {
@@ -4221,6 +4230,238 @@ pub(crate) mod tests {
         }
         assert!(same_bytes(&one, &root.join("none")).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// As in a step of [`crate::fault_sweep::libc_hooks`] before a file goes, in one step or in two.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn before_it_goes<'a>(step: &'a str, end: &str) -> Option<&'a Path> {
+        let (_, path) = step.split_once(' ')?;
+        let path = path.split(" -> ").next()?;
+        let goes = step.starts_with("remove ") || step.starts_with("rename ");
+        (goes && path.ends_with(end)).then_some(Path::new(path))
+    }
+
+    /// Another program changes the copy right before it goes, by an edit or by saving it anew.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    const CHANGES_OF_THE_COPY: [fn(&str); 2] = [
+        |step| {
+            if let Some(copy) = before_it_goes(step, "/Areas/Set/Plan.md") {
+                fs::write(copy, "theirs").unwrap();
+            }
+        },
+        |step| {
+            if let Some(copy) = before_it_goes(step, "/Areas/Set/Plan.md") {
+                fs::remove_file(copy).unwrap();
+                fs::write(copy, "theirs").unwrap();
+            }
+        },
+    ];
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_copy_that_changes_while_its_move_is_taken_back_stays() {
+        use crate::fault_sweep::libc_hooks::{watch, Fault};
+        for change in CHANGES_OF_THE_COPY {
+            for source_text in ["old", "new autosave"] {
+                let root = vault("copy-changes");
+                let (source, copy) = (root.join("Plan.md"), root.join("Areas/Set/Plan.md"));
+                fs::create_dir_all(root.join("Areas/Set")).unwrap();
+                fs::write(&source, "old").unwrap();
+                let roots = std::slice::from_ref(&root);
+                let run = watch(roots, Fault::Meanwhile(change), false, || {
+                    relocate_file_with_hook(
+                        &root,
+                        &source,
+                        &root.join("Areas/Set"),
+                        OsStr::new("Plan.md"),
+                        |_| Ok(b"new".to_vec()),
+                        |path| {
+                            if source_text == "old" {
+                                return Err("injected failure".to_string());
+                            }
+                            fs::write(path, source_text).map_err(|error| error.to_string())
+                        },
+                    )
+                });
+
+                let error = run.result.unwrap_err();
+                assert_eq!(fs::read_to_string(&source).unwrap(), source_text);
+                let left = fs::read_to_string(&copy).ok();
+                assert_eq!(left.as_deref(), Some("theirs"));
+                assert!(error.contains("changed by another writer"), "{error}");
+                assert_eq!(fs::read_dir(root.join("Areas/Set")).unwrap().count(), 1);
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+
+    /// The two places where recovery takes a copy back.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_copy_that_changes_while_recovery_takes_it_back_stays() {
+        use crate::fault_sweep::libc_hooks::{watch, Fault};
+        for change in CHANGES_OF_THE_COPY {
+            for source_text in ["old", "mine"] {
+                let root = vault("copy-changes-again");
+                let (old, new) = died_in_a_note_move(&root);
+                if source_text == "mine" {
+                    fs::write(&old, "mine").unwrap();
+                    fs::rename(&old, root.join(&note_record(&root).1.claimed[0])).unwrap();
+                }
+                let roots = std::slice::from_ref(&root);
+                let run = watch(roots, Fault::Meanwhile(change), false, || {
+                    recover_directory_relocations(&root)
+                });
+
+                assert!(run.result.is_empty(), "{:?}", run.result);
+                assert_eq!(fs::read_to_string(&old).unwrap(), source_text);
+                let left = fs::read_to_string(&new).ok();
+                assert_eq!(left.as_deref(), Some("theirs"));
+                assert_eq!(fs::read_dir(root.join("Areas/Set")).unwrap().count(), 1);
+                assert_eq!(move_records(&root), 0);
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+
+    /// From another filesystem, where the note cannot be removed.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_rescued_copy_that_changes_before_it_is_taken_back_stays() {
+        use crate::fault_sweep::libc_hooks::{apart, watch, Act, Fault};
+        fn stranded_stays(step: &str) -> bool {
+            step.starts_with("remove ") && step.ends_with("/Stranded/Plan.md")
+        }
+        let cases: [(Act, _); 3] = [
+            (stranded_stays, None),
+            (
+                |step| {
+                    CHANGES_OF_THE_COPY[0](step);
+                    stranded_stays(step)
+                },
+                Some("theirs"),
+            ),
+            (
+                |step| {
+                    CHANGES_OF_THE_COPY[1](step);
+                    stranded_stays(step)
+                },
+                Some("theirs"),
+            ),
+        ];
+        for (act, left) in cases {
+            let root = vault("rescued-copy-changes");
+            let (folder, stranded) = (root.join("Areas/Set"), root.join("Stranded/Plan.md"));
+            fs::create_dir_all(&folder).unwrap();
+            fs::create_dir(root.join("Stranded")).unwrap();
+            fs::write(&stranded, "old").unwrap();
+            let roots = std::slice::from_ref(&root);
+            let run = watch(roots, Fault::MeanwhileFailing(act), false, || {
+                apart("Stranded", || {
+                    rescue_note(&stranded, &folder, OsStr::new("Plan.md"))
+                })
+            });
+
+            assert!(run.result.is_err());
+            assert_eq!(fs::read_to_string(&stranded).unwrap(), "old");
+            let copy = fs::read_to_string(folder.join("Plan.md")).ok();
+            assert_eq!(copy.as_deref(), left);
+            let count = fs::read_dir(&folder).unwrap().count();
+            assert_eq!(count, usize::from(left.is_some()));
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// The app dies in each step of a move that fails, also after the copy has lost its name again.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_failed_move_that_is_cut_short_leaves_one_note() {
+        use crate::fault_sweep::libc_hooks::{watch, Fault};
+        for source_text in ["old", "mine"] {
+            for step in 1.. {
+                let root = vault("dead-taking-back");
+                let records = crate::machine_local::relocation_dir(&root).unwrap();
+                let (source, folder) = (root.join("Plan.md"), root.join("Areas/Set"));
+                fs::create_dir_all(&folder).unwrap();
+                fs::write(&source, "old").unwrap();
+                let run = watch(&[root.clone(), records], Fault::Kill(step), false, || {
+                    relocate_file_with_hook(
+                        &root,
+                        &source,
+                        &folder,
+                        OsStr::new("Plan.md"),
+                        |_| Ok(b"new".to_vec()),
+                        |path| {
+                            if source_text == "old" {
+                                return Err("injected failure".to_string());
+                            }
+                            // On another thread, because it is no step of the app.
+                            std::thread::scope(|scope| {
+                                scope.spawn(|| fs::write(path, "mine").unwrap());
+                            });
+                            Ok(())
+                        },
+                    )
+                });
+                let failures = recover_directory_relocations(&root);
+                sweep_staging(&root);
+
+                // Before that the copy is litter, as other files that a crash leaves.
+                let recorded = run.steps[..step.min(run.steps.len()) - 1]
+                    .iter()
+                    .any(|step| step.starts_with("publish "));
+                let context = format!("kill in {step} of {:?}", run.steps);
+                assert!(failures.is_empty(), "{failures:?}, {context}");
+                let text = fs::read_to_string(&source).unwrap();
+                // Where the note and its copy are both there, a changed one is the user's.
+                assert!(text == "old" || text == source_text, "{text}, {context}");
+                assert!(
+                    text == "mine" || !folder.join("Plan.md").exists(),
+                    "{context}"
+                );
+                let is_hidden = |entry: &fs::DirEntry| entry.file_name() != "Plan.md";
+                let mut left = fs::read_dir(&folder).unwrap().flatten();
+                assert!(
+                    !recorded || !left.any(|entry| is_hidden(&entry)),
+                    "{context}"
+                );
+                assert_eq!(move_records(&root), 0, "{context}");
+                fs::remove_dir_all(&root).unwrap();
+                if run.steps.len() < step {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// It lost its name to be taken back, and the app died before it was checked.
+    #[test]
+    fn a_changed_copy_under_its_hidden_name_gets_its_name_again() {
+        for (claimed, copy, left) in [
+            (false, "new", None),
+            (false, "theirs", Some("theirs")),
+            (true, "new", None),
+            (true, "theirs", Some("theirs")),
+        ] {
+            let root = vault("hidden-copy");
+            let (old, new) = died_in_a_note_move(&root);
+            let (_, record) = note_record(&root);
+            fs::write(&new, copy).unwrap();
+            fs::rename(&new, root.join(&record.staged)).unwrap();
+            if claimed {
+                fs::write(&old, "mine").unwrap();
+                fs::rename(&old, root.join(&record.claimed[0])).unwrap();
+            }
+
+            assert!(recover_directory_relocations(&root).is_empty());
+
+            let expected = if claimed { "mine" } else { "old" };
+            assert_eq!(fs::read_to_string(&old).unwrap(), expected);
+            assert_eq!(fs::read_to_string(&new).ok().as_deref(), left);
+            assert!(!root.join(&record.staged).exists());
+            assert_eq!(move_records(&root), 0);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     /// While the note has both its files, and also when the source changes, which ends the move later.
