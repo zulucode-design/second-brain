@@ -71,7 +71,7 @@ function topItems(path, text) {
     at = code[at] === '{' ? closing(code, at) : at + 1;
     const head = code.slice(start, at);
     const name = keyword === 'impl' ? head.slice(0, head.indexOf('{')).replace(/\s+/g, ' ') : head.match(new RegExp(`\\b${keyword}!?\\s+(\\w+)`))?.[1];
-    items.push({ keyword, name, start, text: text.slice(start, at) });
+    items.push({ keyword, name, text: text.slice(start, at) });
     const next = code.slice(at).search(/\S/);
     start = at = next < 0 ? -1 : at + next;
     if (next < 0) break;
@@ -122,29 +122,14 @@ export function oldBody(path, now, old, diff, keepItems) {
 export const bodyOf = (path, text) => split(path, text).body.map(({ line }) => line).join('\n');
 
 /**
- * The body with the tests of `text` after it. Only the macros of the tests go back to their place, before what came
- * next in `text`, because in Rust the place of a macro says who can call it and which one of that name they get.
+ * The body with the tests of `text` after it. The place of a macro says who can call it and which one of that name they
+ * get, so tests with a macro of their own outside a module cannot move. A wrong place could fail a test that proves nothing.
  */
 export function withTests(path, body, text) {
-  const items = topItems(path, text);
-  const ranges = testRanges(path, maskRust(path, text));
-  const isTest = ({ start }) => ranges.some(([from, to]) => from <= start && start < to);
-  const macros = items.filter((item) => isTest(item) && (item.keyword === 'macro_rules' || /#\[macro_use\b/.test(item.text)));
-  let tests = split(path, text).tests.join('\n');
-  const code = maskRust(path, body);
-  const places = topItems(path, body);
-  const moved = macros.map((macro) => {
-    const next = items.filter((item) => item.start > macro.start && !isTest(item));
-    const same = (item) => places.find((place) => place.text === item.text) ?? places.find((place) => place.keyword === item.keyword && place.name === item.name);
-    let at = next.map(same).find(Boolean)?.start ?? body.length;
-    // What starts with `#!` is about the file, and has to stay first.
-    while (code.startsWith('#![', at)) at = closing(code, at + 2) + code.slice(closing(code, at + 2)).search(/\S/);
-    tests = tests.replace(macro.text, () => '');
-    return { at, text: macro.text };
-  });
-  // From the end, and of two at one place the later first, so that each stays where it belongs.
-  const whole = moved.reverse().sort((a, b) => b.at - a.at).reduce((rest, { at, text: macro }) => `${rest.slice(0, at)}\n${macro}\n${rest.slice(at)}`, body);
-  return `${whole}\n${tests}\n`;
+  const code = maskRust(path, text);
+  const placed = testRanges(path, code).some(([start, end]) => depthAt(code, start) === 0 && /\bmacro_(?:rules|use)\b/.test(code.slice(start, end).split(/[{;]/)[0]));
+  if (placed) throw Object.assign(new Error(`the fix cannot be taken out of ${path}, because its tests have a macro outside a module, and Rust reads that by its place`), { kind: 'covered' });
+  return `${body}\n${split(path, text).tests.join('\n')}\n`;
 }
 
 /** Whether the line `number` of masked code, counted from 1, belongs to its tests. */

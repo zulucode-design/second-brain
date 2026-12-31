@@ -649,18 +649,25 @@ test('a brace in the type a Rust helper returns is not taken for its body', () =
   assert.ok(kept && !kept.includes('super::b()') && kept.includes('fn one() {}'), String(kept));
 });
 
-test('a macro of the tests stays above the shipped code that a test hook calls it from', () => {
-  const body = '//! About.\n#![allow(dead_code)]\nfn a() {\n    #[cfg(test)]\n    tracked!();\n}';
-  const tests = '#[cfg(test)]\nmacro_rules! tracked { () => {} }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn one() {}\n}\n';
-  const whole = withTests('src-tauri/src/a.rs', body, tests + body);
-  const places = ['//! About.', '#![allow(dead_code)]', 'macro_rules! tracked', 'fn a() {', 'mod tests {'].map((part) => whole.indexOf(part));
-  assert.deepEqual(places, places.toSorted((a, b) => a - b));
-  assert.ok(places[0] === 0, whole);
-  // Of two macros with one name, the last one above a call answers it.
-  const [shipped, own, more, call] = ['macro_rules! value { () => { 0 } }', '#[cfg(test)]\nmacro_rules! value { () => { 1 } }', '#[cfg(test)]\nmacro_rules! other { () => { 2 } }', 'fn b() -> u8 { value!() }'];
-  const shadowed = [shipped, own, more, call].join('\n');
-  const again = withTests('src-tauri/src/a.rs', bodyOf('src-tauri/src/a.rs', shadowed), shadowed);
-  assert.deepEqual(again.split('\n').filter((line) => /^(?:macro_rules|fn)/.test(line)), [shipped, own.split('\n')[1], more.split('\n')[1], call]);
+test('a fix is not taken out of a file whose tests have a macro that Rust reads by its place', () => {
+  const path = 'src-tauri/src/a.rs';
+  const taken = (text) => withTests(path, bodyOf(path, text), text);
+  const value = 'macro_rules! value { () => { 1 } }';
+  const refused = { message: /src-tauri\/src\/a\.rs.*macro outside a module/, kind: 'covered' };
+  for (const tests of [
+    `#[cfg(test)]\n${value}`,
+    `#[cfg(test)]\n#[allow(unused_macros)]\n${value}`,
+    `#[cfg(test)]\n#[macro_use]\nmod help {\n    ${value}\n}`,
+    `#[macro_use]\n#[cfg(test)]\nmod help {\n    ${value}\n}`,
+    '#[cfg(test)]\n#[macro_use]\nmod help;',
+  ]) {
+    for (const first of ['', '#![allow(dead_code)]\n', 'macro_rules! value { () => { 0 } }\n']) {
+      assert.throws(() => taken(`${first}${tests}\nfn b() -> u8 { value!() }\n`), refused, first + tests);
+    }
+  }
+  // A macro of the app stays where it is, and one inside a module of the tests moves with it.
+  const text = `${value}\nfn b() -> u8 { value!() }\n#[cfg(test)]\nmod tests {\n    ${value}\n    #[test]\n    fn one() { assert_eq!(value!(), 1); }\n}`;
+  assert.equal(taken(text).trim(), text);
 });
 
 test('where a Rust test panicked is read from what cargo prints', () => {
