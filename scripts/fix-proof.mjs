@@ -49,7 +49,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { Checkout, HOME_FOLDERS, run, wasInterrupted } from './fix-proof/checkout.mjs';
-import { asksForLine, bodyOf, buildErrors, changedTests, CRATE, isTestFile, markTestModules, oldBody, readResults, sharingTests, testFunctions, withTests, withoutBroken } from './fix-proof/rust.mjs';
+import { asksForLine, bodyOf, buildErrors, changedTests, CRATE, isTestFile, markTestModules, oldBody, readResults, sharingTests, takesByPath, testFunctions, withTests, withoutBroken } from './fix-proof/rust.mjs';
 import { missingImport, withoutImport } from './fix-proof/script.mjs';
 import { commit, git } from './guard/tree.mjs';
 
@@ -189,8 +189,11 @@ function takeOut(checkout, shipped, prover) {
   if (moved) {
     // A macro or a helper of any file can tell a test its line, and moving the test changes that.
     const source = join(checkout.tree, 'src-tauri/src');
-    const asks = readdirSync(source, { recursive: true }).filter((name) => name.endsWith('.rs')).find((name) => asksForLine(name, lf(readFileSync(join(source, name)))));
-    if (asks) throw Object.assign(new Error(`the fix cannot be taken out of ${moved.path}, because src-tauri/src/${asks.replaceAll('\\', '/')} asks for a line of code, and moving the tests changes that`), { kind: 'covered' });
+    for (const name of readdirSync(source, { recursive: true }).filter((entry) => entry.endsWith('.rs'))) {
+      const text = lf(readFileSync(join(source, name)));
+      const why = asksForLine(name, text) ? 'asks for a line of code, and moving the tests changes that' : takesByPath(name, text) && 'takes in code by a path, and that code may ask for a line, which moving the tests changes';
+      if (why) throw Object.assign(new Error(`the fix cannot be taken out of ${moved.path}, because src-tauri/src/${name.replaceAll('\\', '/')} ${why}`), { kind: 'covered' });
+    }
   }
   for (const { path, old, now, oldMode, mode, body } of shipped) {
     const target = join(checkout.tree, path);

@@ -133,6 +133,9 @@ export const bodyOf = (path, text) => split(path, text).body.map(({ line }) => l
 // The words that code needs to learn its line, however it spells the rest: the macros under their name or in an import,
 // the place of a caller, a hook that is told of a panic, a trace, and the `line` that such a place or a log record has.
 const OWN_LINE = /\b(?:line|column)\s*!|\buse\s[^;]*\b(?:line|column)\b|(?:::|\.)\s*(?:r#)?(?:line|column)\b|\b(?:caller|set_hook|update_hook|[Bb]acktrace)\b/;
+// Code taken in by a path, which may lie anywhere and have any name.
+const BY_PATH = /#!?\[[^\]]*\bpath\s*=|\binclude\s*!|\buse\s[^;]*\binclude\b/;
+export const takesByPath = (path, text) => /\b(?:path|include)\b/.test(text) && BY_PATH.test(maskRust(path, text));
 export const asksForLine = (path, text) => /\b(?:line|column|caller|set_hook|update_hook|[Bb]acktrace)\b/.test(text) && OWN_LINE.test(maskRust(path, text));
 
 /**
