@@ -254,6 +254,7 @@ fn write_archive(vault: &Path, archive: &Path, include_attachments: bool) -> Res
         .compression_method(zip::CompressionMethod::Deflated)
         .compression_level(Some(6))
         .system(zip::System::Unix);
+    // The archive itself may be in here, under another spelling of its path: only its name is sure.
 
     let attachments_dir = vault.join(METADATA_DIR).join("attachments");
     // The archive holds exactly what a restore touches: the top-level entries it replaces and
@@ -263,7 +264,7 @@ fn write_archive(vault: &Path, archive: &Path, include_attachments: bool) -> Res
         let name = entry.file_name().to_string_lossy();
         let in_restore = entry.depth() != 1 || name == METADATA_DIR || restore_replaces(&name);
         let is_wanted = include_attachments || entry.path() != attachments_dir;
-        in_restore && is_wanted && entry.path() != archive
+        in_restore && is_wanted && Some(entry.file_name()) != archive.file_name()
     });
 
     for entry in walker {
@@ -1401,19 +1402,27 @@ mod tests {
         done()
     }
 
-    /// The folder of the backups can be in the vault.
+    /// The folder of the backups can be in the vault, which can be opened through a symlink.
     #[test]
     fn a_backup_does_not_have_a_part_of_itself_in_it() {
         let (root, vault, _, _) = restore_fixture("backup-in-vault");
         let backups = vault.join("Backups");
-        let backup = create_backup(vault.to_str().unwrap(), &backups, true).unwrap();
-        let archive = ZipArchive::new(fs::File::open(&backup.path).unwrap()).unwrap();
-        let itself: Vec<_> = archive
-            .file_names()
-            .map(|name| name.unwrap().into_owned())
-            .filter(|name| name.contains(UNFINISHED_PREFIX))
-            .collect();
-        assert_eq!(itself, [""; 0]);
+        let mut opened = vec![vault.clone()];
+        #[cfg(unix)]
+        {
+            opened.push(root.join("link"));
+            std::os::unix::fs::symlink(&vault, &opened[1]).unwrap();
+        }
+        for vault in opened {
+            let backup = create_backup(vault.to_str().unwrap(), &backups, true).unwrap();
+            let archive = ZipArchive::new(fs::File::open(&backup.path).unwrap()).unwrap();
+            let itself: Vec<_> = archive
+                .file_names()
+                .map(|name| name.unwrap().into_owned())
+                .filter(|name| name.contains(".second-brain-backup-"))
+                .collect();
+            assert_eq!(itself, [""; 0], "{}", vault.display());
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
