@@ -216,6 +216,34 @@ test('a guard counts as held where the scan cannot tell, however it is written',
   assert.ok(count('lock-order', { ...STATE, [A]: `use crate::b as other;\nfn open(state: &AppState) {\n    ${slot}\n    other::count(state, each);\n}\n`, [B]: typed }, STATE) > 0);
 });
 
+test('a chain is read whole around blocks, at any depth of closures', () => {
+  for (const [rule, chain] of [
+    ['walk-errors-dropped', 'let all = WalkDir::new(path).into_iter().filter_entry(|e| { let name = e.file_name(); shown(name) }).flatten();'],
+    ['walk-errors-dropped', 'let all = WalkDir::new(path).into_iter().filter_map(|e| { let e = e.ok()?; Some(e.into_path()) });'],
+    ['walk-errors-dropped', 'let all = WalkDir::new(path).into_iter().filter_entry(|e| { let name = e.file_name(); shown(name) }).filter_map(|e| { let e = e.ok()?; Some(e.into_path()) });'],
+    ['walk-errors-dropped', 'keep(WalkDir::new(path).into_iter().filter_map(|mut e| { let e = e.ok()?; Some(e.into_path()) }));'],
+    ['dropped-error', 'fs::rename(path, to).map(|_| { let done = (); done }).unwrap_or_default();'],
+    ['dropped-error', 'fs::rename(path, to).map(|_| { let done = (); done }).ok();'],
+    ['read-becomes-default', 'let n = fs::read(path).map(|bytes| { let n = bytes.len(); n }).unwrap_or(0);'],
+    ['dropped-error', 'fs::write(path, json(&Config { a: 1, b: 2 })).ok();'],
+    ['dropped-error', 'if let Err(_) = fs::write(path, json(&Config { a: 1 })) {}'],
+    ['dropped-error', 'if let Ok(()) = fs::write(path, json(&Config { a: 1 })) { saved += 1; }'],
+    ['dropped-error', 'match fs::write(path, json(&Config { a: 1 })) { Ok(()) => done(), Err(_) => {} }'],
+    ['read-becomes-default', 'let Ok(text) = fs::read_to_string(place(&At { a: 1 })) else { return Config::default(); };'],
+    ['walk-errors-dropped', 'let Ok(all) = fs::read_dir(place(&At { a: 1 })) else { return Vec::new(); };'],
+    ['dropped-error', 'let _ = retry(Limit { times: 3 }, fs::write(path, data));'],
+    ['dropped-error', 'fs::write(path, match kind { Kind::A => a(), _ => { warn(); b() } }).ok();'],
+    ['read-becomes-default', 'let c = serde_json::from_value(json!({ "a": [1] })).unwrap_or_default();'],
+    ['walk-errors-dropped', 'let all = WalkDir::new(path).into_iter().map(|e| match e { Ok(e) => Some(e), Err(e) => { log(e); None } }).flatten();'],
+  ]) {
+    let body = chain;
+    for (let depth = 0; depth < 4; depth += 1) {
+      each({ [A]: `fn run() {\n    ${body}\n}\n` }, (files, how) => assert.equal(count(rule, files), 1, `${depth}: ${how}`));
+      body = `let first = 1; items.iter().for_each(|item| { let one = item; ${body} last(|x| { a(x); b(x) }); });`;
+    }
+  }
+});
+
 // The ordinary ways to write each mistake, and honest code that looks like it.
 const SHAPES = {
   'assign-awaited': ['scripts/a.mjs', ['failure = failure ?? await stop();', 'failure = failure || (await stop());', 'failure ??=\n  await stop();', 'failure = (failure ?? await stop());', 'run.failure = run.failure ?? await stop();',

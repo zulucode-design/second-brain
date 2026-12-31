@@ -401,9 +401,6 @@ export function hitAt({ path, text, from }, start, end, more = {}) {
   return { path, line: lineAt(text, from[start]), at: from[start], key: shown, text: shown, core: '', ...more };
 }
 
-/** Every place in the files that matches. */
-export const matchHits = (files, pattern) => files.flatMap((file) => [...file.code.matchAll(pattern)].map((match) => hitAt(file, match.index, match.index + match[0].length)));
-
 /** The file without the given parts of its code. */
 function without({ code, from, ...file }, parts) {
   const kept = [];
@@ -427,26 +424,46 @@ function plain(file) {
   return parts.length ? plain(without(file, parts)) : file;
 }
 
-/** The file without the bodies of its closures, so that the chain around one is a statement of its own. */
+/**
+ * The file without the blocks that stand inside a call or a closure, so that the chain around one is a statement of its
+ * own, and the inside of each block likewise.
+ */
 function chains(file) {
+  const { code } = file;
   const parts = [];
-  for (const match of file.code.matchAll(/(?<=\|(?:->[\w:<>&', ]+)?)\{/g)) if (match.index >= (parts.at(-1)?.[1] ?? 0)) parts.push([match.index, closing(file.code, match.index)]);
-  return parts.length ? without(file, parts) : undefined;
+  const open = [];
+  for (let at = 0; at < code.length; at += 1) {
+    if ('([{'.includes(code[at])) {
+      if (code[at] === '{' && (/[([]/.test(open.at(-1)) || /\|(?:->[\w:<>&', ]+)?$/.test(code.slice(Math.max(0, at - 80), at)))) {
+        parts.push([at, closing(code, at)]);
+        at = parts.at(-1)[1] - 1;
+      } else open.push(code[at]);
+    } else if (')]}'.includes(code[at])) open.pop();
+  }
+  return parts.length ? [without(file, parts), ...parts.flatMap(([start, end]) => chains(without(file, [[0, start + 1], [end - 1, code.length]])))] : [];
 }
 
-/** The statements that match, each once. */
-export const statementHits = (files, pattern) => files.flatMap((file) => {
+/** What `find` finds in each reading of the files, each place once: `find` gets a reading and gives [start, end] pairs. */
+export const hitsIn = (files, find) => files.flatMap((file) => {
   const alone = plain(file);
   const found = new Map();
-  for (const form of [alone, chains(alone)].filter(Boolean)) {
-    for (const match of form.code.matchAll(/[^;{}]+[;{}]?/g)) {
-      const hit = pattern.test(match[0]) && hitAt(form, match.index, match.index + match[0].length);
-      // What stands in a closure is no part of the chain's own mistake, so an edit there leaves it the old one.
-      if (hit && !found.has(hit.at)) found.set(hit.at, form === alone ? hit : { ...hit, key: match[0] });
+  for (const form of [alone, ...chains(alone)]) {
+    for (const [start, end] of find(form)) {
+      const hit = hitAt(form, start, end);
+      // What stands in such a block is no part of the chain's own mistake, so an edit there leaves it the old one.
+      if (!found.has(hit.at)) found.set(hit.at, form === alone ? hit : { ...hit, key: form.code.slice(start, end) });
     }
   }
   return [...found.values()].sort((a, b) => a.at - b.at);
 });
+
+const ends = (match) => [match.index, match.index + match[0].length];
+
+/** Every place in the files that matches. */
+export const matchHits = (files, pattern) => hitsIn(files, ({ code }) => [...code.matchAll(pattern)].map(ends));
+
+/** The statements that match, each once. */
+export const statementHits = (files, pattern) => hitsIn(files, ({ code }) => [...code.matchAll(/[^;{}]+[;{}]?/g)].filter(([statement]) => pattern.test(statement)).map(ends));
 
 /** A rule's scan over shipped Rust, one statement at a time. */
 export const rustStatements = (pattern, skip = () => false) => (files) => statementHits(rustFiles(files).filter(({ path }) => !skip(path)), pattern);

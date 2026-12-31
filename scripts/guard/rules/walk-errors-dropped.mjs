@@ -18,21 +18,35 @@ function patterns(code) {
   const one = String.raw`${entry}(?:\.\w+\(\))*`;
   return {
     // A closure of several statements that leaves out what cannot be read.
-    closure: new RegExp(String.raw`${walk}[^;{}]*\.(?:filter_map|flat_map|map_while)\(\|(\w+)\|\{`, 'g'),
+    closure: /\.(?:filter_map|flat_map|map_while)\(\|(?:mut )?(\w+)\|\{/g,
+    walk: new RegExp(walk),
     statement: new RegExp(String.raw`\.filter_map\((?:\|\w+\|\w+\.ok\(\)|Result::ok)\)|${walk}[^;]*${DROPS}|\bread_dir\([^;]*(?:\.ok\(\);|\.unwrap_or(?:_default)?\()|\b(?:if|while) let (?:Some\()?Ok\((?:\w+|Some\(\w+\))\)+=(?:${read}|${one}\{|\w+\.next(?:_entry)?\(\))`),
     givesUp: new RegExp(String.raw`\blet Ok\(\w+\)=(?:${read}|${one}) ?else\{(?:continue|return(?! Err\b))|\bmatch (?:${read}|${one})\{[^{}]*\bErr\(_\w*\)=>\{?(?:continue|return(?! Err\b))`, 'g'),
   };
+}
+
+/** Where the chain of calls that this offset continues begins. */
+function chainStart(code, offset) {
+  let depth = 0;
+  let at = offset;
+  for (; at > 0; at -= 1) {
+    if (')]}'.includes(code[at - 1])) depth += 1;
+    else if (depth && '([{'.includes(code[at - 1])) depth -= 1;
+    else if (!depth && /[;{([,=|]/.test(code[at - 1])) break;
+  }
+  return at;
 }
 
 export default {
   forms: ['error-as-answer/incomplete-walk-taken-as-whole'],
   say: 'Keep the errors of the walk and tell the caller that it is incomplete. A walk that skipped a folder must not pass for the whole vault.',
   scan: (files) => rustFiles(files).flatMap((file) => {
-    const { closure, statement, givesUp } = patterns(file.code);
+    const { closure, walk, statement, givesUp } = patterns(file.code);
     const leavesOut = [...file.code.matchAll(closure)].flatMap((match) => {
       const end = closing(file.code, match.index + match[0].length - 1);
       const body = file.code.slice(match.index + match[0].length, end);
-      return body.includes(';') && new RegExp(String.raw`(?<![.\w])${match[1]}\.ok\(\)|\bErr\(_\w*\)=>(?:None|return None)\b`).test(body) ? [hitAt(file, match.index, end)] : [];
+      const start = chainStart(file.code, match.index);
+      return body.includes(';') && walk.test(file.code.slice(start, match.index)) && new RegExp(String.raw`(?<![.\w])${match[1]}\.ok\(\)|\bErr\(_\w*\)=>(?:None|return None)\b`).test(body) ? [hitAt(file, start, end)] : [];
     });
     const hits = [...statementHits([file], statement), ...matchHits([file], givesUp)];
     return [...hits, ...leavesOut.filter(({ line }) => !hits.some((hit) => hit.line === line))];
