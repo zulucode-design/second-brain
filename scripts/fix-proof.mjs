@@ -13,8 +13,10 @@
 // and fail on an assertion once every file that is not a test is as it was before the fix. The others may do as they
 // like. In Rust any panic counts, that of an `unwrap` in the test too. When a fix adds a file, that test must also
 // fail with the file there. When the tests need something the fix added, they run once more with the new files
-// and items in place but unused, so that a fix is still proven by the code that was there before. Rust builds go
-// to CARGO_TARGET_DIR or src-tauri/target, as those of `pnpm test:rust`.
+// and items in place but unused, so that a fix is still proven by the code that was there before. When all this
+// shows nothing and the commit also changed what tests share, such as a helper, a constant or a sample, every test
+// that may use it runs: those of the file, or all of them. Rust builds go to CARGO_TARGET_DIR or src-tauri/target, as
+// those of `pnpm test:rust`.
 //
 // A fix without such a test says why in a trailer, `Fix-Proof: none, <reason>`, on one line or with the further lines
 // indented. Published commits cannot change, so
@@ -22,7 +24,8 @@
 // the older fix. Proofs are kept in <git common dir>/sb-fix-proof, because the result of a commit never changes.
 //
 // It cannot see a fix whose commit has another type, nor a test that fails for a reason other than the defect,
-// such as a race, a port in use, or something the fix added when the test itself catches that error.
+// such as a race, a port in use, or something the fix added when the test itself catches that error. The more tests
+// run, the likelier is such a race, so look at the test it names.
 //
 // Every run of the tests starts from the same state: the files as they were checked out, and an empty home. What they
 // leave in node_modules, which is that of this checkout, and in the folder of the Rust builds stays.
@@ -43,7 +46,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Checkout, HOME_FOLDERS, run, wasInterrupted } from './fix-proof/checkout.mjs';
-import { bodyOf, buildErrors, changedTests, isTestFile, markTestModules, oldBody, readResults, testFunctions, withTests, withoutBroken } from './fix-proof/rust.mjs';
+import { bodyOf, buildErrors, changedTests, CRATE, isTestFile, markTestModules, oldBody, readResults, sharingTests, testFunctions, withTests, withoutBroken } from './fix-proof/rust.mjs';
 import { missingImport, withoutImport } from './fix-proof/script.mjs';
 import { commit, git } from './guard/tree.mjs';
 
@@ -272,7 +275,7 @@ const runners = {
   },
   rust: {
     last: ['files'],
-    select: (changes) => changes.filter(({ path, now }) => isRust(path) && now !== null).flatMap(({ path, now, old, test }) => changedTests(path, lf(now), old ? lf(old) : '', test)),
+    select: (changes) => changes.filter(({ path, now }) => isRust(path) && now !== null).flatMap(({ path, now, old }) => changedTests(path, lf(now), old ? lf(old) : '')),
     async run(checkout, names, start, narrow) {
       const env = start();
       const cargo = (args, limit) => run(process.execPath, [own('test-rust.mjs'), '--lib', '--offline', ...args], { cwd: checkout.tree, env, limit });
@@ -293,7 +296,7 @@ const runners = {
         if (/^error: could not compile /m.test(build.output) && !/failed to run custom build command/.test(build.output)) return { stopped: 'compile', detail };
         throw new Error(`cargo could not build, which says nothing about the fix: ${detail}${/offline|download/.test(build.output) ? '. Run `cargo fetch --locked --manifest-path src-tauri/Cargo.toml` on that commit first' : ''}`);
       }
-      const { output, timeout, code } = await cargo(['--', '--exact', ...names], 5 * MINUTE);
+      const { output, timeout, code } = await cargo(['--', ...(names.includes(CRATE) ? [] : ['--exact', ...names])], 5 * MINUTE);
       if (timeout) return { stopped: 'timeout', detail: 'the run took longer than 5 minutes' };
       // The tests were built on the old code, so what they lack is ruled out, and a panic in the app or in a crate
       // it calls is the old code's own: many a fix here is for such a panic. Only a returned error is no proof.
@@ -304,8 +307,8 @@ const runners = {
 };
 
 /**
- * What tests share, such as a sample, does not say which test reads it, so then they all run. That takes long,
- * so the tests the commit changed come first.
+ * What tests share, such as a helper or a sample, does not say which test uses it, so then all that may use it run.
+ * That takes long, so the tests the commit changed come first.
  */
 const kinds = [
   runners.node,
@@ -314,6 +317,17 @@ const kinds = [
     select: (changes, prover) => (changes.some(({ path }) => path.startsWith('tests/') && !isNodeTest(path)) ? git(['ls-tree', '--full-tree', '--name-only', '-z', prover, 'tests/']).toString().split('\0').filter(isNodeTest) : []),
   },
   runners.rust,
+  {
+    ...runners.rust,
+    select: (changes) => {
+      const sharing = changes.filter(({ now }) => now !== null).flatMap(({ path, now, old, test }) => {
+        if (isRust(path)) return sharingTests(path, lf(now), old ? lf(old) : '', test);
+        return path.startsWith('src-tauri/') && isTest(path) ? [CRATE] : [];
+      });
+      const own = runners.rust.select(changes);
+      return sharing.includes(CRATE) ? [CRATE] : sharing.some((name) => !own.includes(name)) ? [...new Set([...own, ...sharing])] : [];
+    },
+  },
 ];
 
 const firstError = (output) => firstLine(output.match(/^error(?:\[E\d+\])?: .*$/m)?.[0] ?? output);
@@ -373,7 +387,7 @@ function judge(without, passed, keep) {
   if (failed.length) return no(failed[0].timeout ? 'timeout' : 'error', `without the fix, "${failed[0].name}" fails: ${firstLine(failed[0].message)}`);
   if (without.broken) return no('import', `without the fix, ${STOPPED.import(without.detail)}`);
   if (keep === 'all') return no('new-only', 'its tests need something the fix added, and pass while the code that was there before is as it was');
-  return no('passes', `the tests it changed also pass without the fix (${without.results.length} run)`);
+  return no('passes', `its tests also pass without the fix (${without.results.length} run)`);
 }
 
 /** Whether the tests that `prover` changed fail without the fix `sha`. */

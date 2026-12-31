@@ -142,13 +142,32 @@ export function testFunctions(path, text) {
   }));
 }
 
-/** The names of the tests that differ between two texts of a file, `whole` when all of it is test code. Every one, when only what they share differs. */
-export function changedTests(path, now, old, whole) {
-  const [after, before] = [testFunctions(path, now), testFunctions(path, old)];
-  const changed = [...after].filter(([name, text]) => before.get(name) !== text).map(([name]) => name);
-  if (changed.length) return changed;
-  const shared = (text) => (whole ? text : split(path, text).tests.join('\n'));
-  return shared(now) === shared(old) ? [] : [...after.keys()];
+/** The names of the tests that differ between two texts of a file. */
+export function changedTests(path, now, old) {
+  const before = testFunctions(path, old);
+  return [...testFunctions(path, now)].filter(([name, text]) => before.get(name) !== text).map(([name]) => name);
+}
+
+/** Stands for every test of the crate. */
+export const CRATE = '*';
+
+/**
+ * The tests that may use what a file shares with them, when that differs between two texts of it: helpers, constants
+ * and imports beside the tests, and hooks in the shipped code. `whole` says that all of the file is test code. Code
+ * that no other file can reach serves the tests of its own file. Any other may serve every test.
+ */
+export function sharingTests(path, now, old, whole) {
+  const parts = (text) => {
+    const { body, tests } = split(path, text);
+    const functions = [...testFunctions(path, text).values()];
+    const beside = functions.reduce((rest, test) => rest.replace(test, () => ''), whole ? text : tests.join('\n'));
+    return { beside, hooks: whole ? '' : body.filter(({ holder: inTest }) => inTest !== undefined).map(({ line }) => line).join('\n') };
+  };
+  const [after, before] = [parts(now), parts(old)];
+  const same = (name) => after[name].replace(/\s+/g, '') === before[name].replace(/\s+/g, '');
+  if (same('beside') && same('hooks')) return [];
+  const reached = [after.beside, before.beside].some((text) => /\bpub\b/.test(text)) || /^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;/m.test(now);
+  return reached || !same('hooks') ? [CRATE] : [...testFunctions(path, now).keys()];
 }
 
 const wipe = (text, start, end) => text.slice(0, start) + text.slice(start, end).replace(/[^\n]/g, ' ') + text.slice(end);

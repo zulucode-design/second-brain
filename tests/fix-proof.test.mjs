@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { changedTests, readResults } from '../scripts/fix-proof/rust.mjs';
+import { changedTests, CRATE, readResults, sharingTests } from '../scripts/fix-proof/rust.mjs';
 
 const script = fileURLToPath(new URL('../scripts/fix-proof.mjs', import.meta.url));
 
@@ -449,6 +449,23 @@ test('a Rust fix is taken out from under the tests in its own file', (t) => {
   assert.match(report.commits[7].reason, /this function takes 2 arguments but 3/);
 });
 
+test('a value, a helper or a sample that Rust tests share counts for the tests that use it', (t) => {
+  const { commit, prove } = makeRepo(t);
+  const add = (body) => `pub fn add(a: i32, b: i32) -> i32 {\n    ${body}\n}\nmod sums;\n#[cfg(test)]\nmod support;\n`;
+  const lib = (body, sum, more = '') => crate(add(body), `    const SUM: i32 = ${sum};\n${rustTest('adds', 'assert_eq!(add(1, 2), SUM);')}${more}`);
+  const support = (value) => ({ 'src-tauri/src/support.rs': `//! Shared.\n#![cfg(test)]\npub fn expected() -> i32 {\n    ${value}\n}\n` });
+  const sample = (value) => ({ 'src-tauri/test-fixtures/sum.txt': String(value) });
+  const sums = `#[cfg(test)]\nmod tests {\n${rustTest('helped', 'assert_eq!(crate::add(2, 2), crate::support::expected());')}${rustTest('sampled', 'assert_eq!(crate::add(3, 3).to_string(), include_str!("../test-fixtures/sum.txt"));')}}\n`;
+  commit('feat: crate', { 'src-tauri/Cargo.toml': CARGO, 'src-tauri/Cargo.lock': LOCK, 'src-tauri/src/sums.rs': sums, ...lib('a - b', -1), ...support(0), ...sample(0) });
+  // The changed test itself shows nothing, and the one that does has the same text as before.
+  commit('fix: value', { ...lib('if a == 1 { a + b } else { a - b }', 3, rustTest('zero', 'assert_eq!(add(0, 0), 0);')) });
+  commit('fix: helper', { ...lib('if a < 3 { a + b } else { a - b }', 3), ...support(4) });
+  commit('fix: sample', { ...lib('a + b', 3), ...sample(6) });
+  const { report, verdicts } = prove();
+  assert.deepEqual(verdicts, ['proven', 'proven', 'proven'], JSON.stringify(report.commits, null, 1));
+  assert.deepEqual(report.commits.map(({ test: name }) => name), ['tests::adds', 'sums::tests::helped', 'sums::tests::sampled']);
+});
+
 test('a Rust file that is all tests stays, whether it or, in older commits, its parent says so', (t) => {
   const { commit, prove } = makeRepo(t);
   const wrong = 'pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n';
@@ -495,8 +512,19 @@ test('changed Rust tests are found by their full name', () => {
   const file = (body, helper = '1') => `fn a() {}\n#[cfg(test)]\nmod tests {\n    mod inner {\n        #[tokio::test]\n        async fn waits() {${body}}\n        #[test]\n        fn same() {}\n        const N: u8 = ${helper};\n    }\n}\n`;
   const path = 'src-tauri/src/vault/mod.rs';
   assert.deepEqual(changedTests(path, file(' x(); '), file('')), ['vault::tests::inner::waits']);
-  assert.deepEqual(changedTests(path, file('', '2'), file('')), ['vault::tests::inner::waits', 'vault::tests::inner::same']);
   assert.deepEqual(changedTests(path, file('').replace('fn a() {}', 'fn a() { b() }'), file('')), []);
+});
+
+test('the Rust tests that may use changed test code are those of its file, or all when others can reach it', () => {
+  const file = (test, shared = '', shipped = '') => `fn a() {${shipped}}\n#[cfg(test)]\nmod tests {\n    ${shared}\n    #[test]\n    fn one() {${test}}\n}\n`;
+  const sharing = (now, whole = false) => sharingTests('src-tauri/src/vault.rs', now, file(''), whole);
+  assert.deepEqual(sharing(file(' x(); ')), []);
+  assert.deepEqual(sharing(file('', '', ' b(); ')), []);
+  assert.deepEqual(sharing(file('', 'const N: u8 = 2;')), ['vault::tests::one']);
+  assert.deepEqual(sharing(file('', 'pub(crate) const N: u8 = 2;')), [CRATE]);
+  assert.deepEqual(sharing(`${file('', 'const N: u8 = 2;')}mod other;\n`), [CRATE]);
+  assert.deepEqual(sharing(file('', '', '\n    #[cfg(test)]\n    hook();\n')), [CRATE]);
+  assert.deepEqual(sharing('fn help() {}\n#[test]\nfn two() {}\n', true), ['vault::two']);
 });
 
 test('where a Rust test panicked is read from what cargo prints', () => {
