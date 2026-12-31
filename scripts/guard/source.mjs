@@ -479,8 +479,8 @@ const hitsIn = (files, find) => files.flatMap((file) => readings(plain(file)).fl
 
 const ends = (match) => [match.index, match.index + match[0].length];
 
-/** Every place in the files that matches, and that `keep` agrees to. */
-export const matchHits = (files, pattern, keep = () => true) => hitsIn(files, (code) => [...code.matchAll(pattern)].map(ends).filter(([, end]) => keep(code, end)));
+/** Every place in the files that matches. `until` gets the end of a match and says where the hit ends, or nothing if it is none. */
+export const matchHits = (files, pattern, until = (code, end) => end) => hitsIn(files, (code) => [...code.matchAll(pattern)].map(ends).map(([start, end]) => [start, until(code, end)]).filter(([, end]) => end));
 
 /** The statements that match, each once. */
 export const statementHits = (files, pattern) => hitsIn(files, (code) => [...code.matchAll(/[^;{}]+[;{}]?/g)].filter(([statement]) => pattern.test(statement)).map(ends));

@@ -37,22 +37,36 @@ function chainStart(code, offset) {
   return at;
 }
 
+/** Whether the body of a closure turns an entry that could not be read into nothing, without a word. */
+function leavesOut(body, names) {
+  if (/\bErr\(_\w*\)=>(?:\{?return )?None\b/.test(body)) return true;
+  for (const { 0: entry, index } of body.matchAll(new RegExp(`(?<![.\\w])(?:${names.join('|') || '_'})\\b`, 'g'))) {
+    let at = index + entry.length;
+    // `e.ok()`, also behind other calls on it.
+    for (let call; (call = body.slice(at).match(/^\.(\w+)\(/)); at = closing(body, at + call[0].length - 1)) if (call[1] === 'ok') return true;
+    if (/\blet Ok\(\w+\)=$/.test(body.slice(0, index))) {
+      const failed = body[at] === '{' ? body.slice(closing(body, at)) : body.slice(at);
+      if (!/^ ?else\b/.test(failed) || /^ ?else\{(?:return )?None\b/.test(failed)) return true;
+    }
+  }
+  return false;
+}
+
 export default {
   forms: ['error-as-answer/incomplete-walk-taken-as-whole'],
   say: 'Keep the errors of the walk and tell the caller that it is incomplete. A walk that skipped a folder must not pass for the whole vault.',
   scan: (files) => rustFiles(files).flatMap((file) => {
     const { closure, walk, statement, givesUp } = patterns(file.code);
-    const leavesOut = [...file.code.matchAll(closure)].flatMap((match) => {
+    const silent = [...file.code.matchAll(closure)].flatMap((match) => {
       const start = chainStart(file.code, match.index);
       const end = closing(file.code, file.code.indexOf('(', match.index));
-      const entry = `(?<![.\\w])(?:${(match[1].match(/\w+/g) ?? ['_']).join('|')})`;
-      const gone = new RegExp(String.raw`${entry}(?:\.(?:map|map_err|and_then)\([^;]*\))?\.ok\(\)|\bErr\(_\w*\)=>(?:\{?return )?None\b|\blet Ok\(\w+\)=${entry}(?: ?else\{return None\b|\{)`);
       const body = file.code.slice(match.index + match[0].length, end);
+      const chain = file.code.slice(start, match.index);
       // `|e| e.ok()` alone is a hit behind any chain, so `statement` has it.
-      if (/^\w+$/.test(match[1]) && match[0].startsWith('.filter_map') && /^\{?\w+\.ok\(\)\}?\)$/.test(body)) return [];
-      return walk.test(file.code.slice(start, match.index)) && gone.test(body) ? [hitAt(file, start, end)] : [];
+      const known = /^\w+$/.test(match[1]) && match[0].startsWith('.filter_map') && /^\{?\w+\.ok\(\)\}?\)$/.test(body);
+      return !known && walk.test(chain) && !/\.collect\b/.test(chain) && leavesOut(body, match[1].match(/\w+/g) ?? []) ? [hitAt(file, start, end)] : [];
     });
     const hits = [...statementHits([file], statement), ...matchHits([file], givesUp)];
-    return [...hits, ...leavesOut];
+    return [...hits, ...silent];
   }),
 };
