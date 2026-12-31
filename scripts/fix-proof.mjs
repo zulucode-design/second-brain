@@ -20,14 +20,19 @@
 // the older fix. Proofs are kept in <git common dir>/sb-fix-proof, because the result of a commit never changes.
 //
 // It cannot see a fix whose commit has another type, nor a test that fails for a reason other than the defect,
-// such as a race or a port in use.
+// such as a race, a port in use, or something the fix added when the test itself catches that error.
+//
+// The tests run with a home, settings and temporary folder inside the checkout, and without the session bus. On
+// Windows that does not hold back code that asks the system: the Credential Manager and the known folders, which the
+// app takes its data folders from, are still the user's.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { Checkout, run, wasInterrupted } from './fix-proof/checkout.mjs';
+import { Checkout, HOME_FOLDERS, run, wasInterrupted } from './fix-proof/checkout.mjs';
 import { bodyOf, buildErrors, changedTests, isTestFile, markTestModules, oldBody, readResults, testFunctions, withTests, withoutBroken } from './fix-proof/rust.mjs';
 import { missingImport, withoutImport } from './fix-proof/script.mjs';
 import { commit, git } from './guard/tree.mjs';
@@ -182,10 +187,29 @@ function takeOut(checkout, shipped, prover) {
   return null;
 }
 
-/** The environment of a test run: that of the caller, without what ties it to this run or to a git hook. */
-function testEnvironment(root) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_') && name !== 'NODE_TEST_CONTEXT'));
-  return { ...env, CARGO_TARGET_DIR: resolve(process.env.CARGO_TARGET_DIR || join(root, 'src-tauri/target')), CARGO_TERM_COLOR: 'never', RUST_BACKTRACE: '0' };
+/**
+ * The environment of a test run: that of the caller, without what ties it to this run or to a git hook. Code without
+ * its fix may write where it should not, so it gets a home of its own and no session bus, which leads to the keyring.
+ * The tools of the build stay where they are.
+ */
+function testEnvironment(root, home) {
+  const real = process.env;
+  const cache = real.XDG_CACHE_HOME || real.LOCALAPPDATA || join(homedir(), process.platform === 'win32' ? 'AppData/Local' : '.cache');
+  const set = {
+    CARGO_HOME: resolve(real.CARGO_HOME || join(homedir(), '.cargo')),
+    RUSTUP_HOME: resolve(real.RUSTUP_HOME || join(homedir(), '.rustup')),
+    COREPACK_HOME: resolve(real.COREPACK_HOME || join(cache, 'node/corepack')),
+    CARGO_TARGET_DIR: resolve(real.CARGO_TARGET_DIR || join(root, 'src-tauri/target')),
+    CARGO_TERM_COLOR: 'never',
+    RUST_BACKTRACE: '0',
+    HOME: home,
+    USERPROFILE: home,
+    ...Object.fromEntries(Object.entries(HOME_FOLDERS).map(([name, folder]) => [name, join(home, folder)])),
+    DBUS_SESSION_BUS_ADDRESS: `unix:path=${join(home, 'none')}`,
+  };
+  // Windows takes a name in any case, and two of them would leave the choice to chance.
+  const kept = Object.entries(real).filter(([name]) => !(name.toUpperCase() in set) && !/^(?:GIT_.*|NODE_TEST_CONTEXT|HOMEDRIVE|HOMEPATH)$/i.test(name));
+  return { ...Object.fromEntries(kept), ...set };
 }
 
 /** Runs test files of the checkout. `broken` tells of a file that could not be loaded, and `errors` why. */
@@ -453,7 +477,7 @@ async function main() {
       for (const { prover, path } of tries) {
         let result;
         try {
-          result = await prove(work(), sha, prover, testEnvironment(root));
+          result = await prove(work(), sha, prover, testEnvironment(root, work().home));
         } catch (error) {
           if (wasInterrupted()) throw error;
           result = { unchecked: true, reason: `could not check: ${error.message}` };

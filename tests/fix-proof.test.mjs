@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -283,6 +283,31 @@ appendFileSync('node_modules/pids', child.pid + '\\n');
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   assert.deepEqual(alive(), []);
+});
+
+test('tests get a home of their own, which goes with the checkout, and the build tools stay', (t) => {
+  const { root, temp, commit, prove } = makeRepo(t);
+  mkdirSync(join(root, 'node_modules'));
+  commit('fix: add', { ...PROVEN, 'tests/add.test.mjs': `${testOf('add(1, 2)', 3)}import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+appendFileSync('node_modules/seen', JSON.stringify({ env: process.env, folders: [homedir(), tmpdir()] }) + '\\n');
+writeFileSync(join(process.env.LOCALAPPDATA, 'note'), '');
+writeFileSync(join(process.env.XDG_CONFIG_HOME, 'note'), '');
+const locked = mkdtempSync(join(tmpdir(), 'locked-'));
+mkdirSync(join(locked, 'inside'));
+chmodSync(locked, 0o000);
+` });
+  assert.deepEqual(prove().verdicts, ['proven']);
+  const seen = readFileSync(join(root, 'node_modules/seen'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(seen.length, 2);
+  for (const { env, folders } of seen) {
+    const moved = ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_RUNTIME_DIR', 'XDG_STATE_HOME'];
+    for (const folder of [...folders, ...moved.map((name) => env[name])]) assert.ok(folder?.startsWith(join(temp, 'second-brain-fix-proof-')), folder);
+    assert.match(env.DBUS_SESSION_BUS_ADDRESS, /second-brain-fix-proof-.*none$/);
+    assert.equal(env.CARGO_HOME, process.env.CARGO_HOME ?? join(homedir(), '.cargo'));
+    assert.equal(env.RUSTUP_HOME, process.env.RUSTUP_HOME ?? join(homedir(), '.rustup'));
+  }
 });
 
 const CARGO = '[package]\nname = "sample"\nversion = "0.1.0"\nedition = "2021"\n';
