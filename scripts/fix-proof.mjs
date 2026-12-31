@@ -11,7 +11,8 @@
 //
 // Each fix is checked out in a temporary folder, twice or more. Of the tests its commit changed, one must pass there
 // and fail on an assertion once every file that is not a test is as it was before the fix. The others may do as they
-// like. In Rust any panic counts, that of an `unwrap` in the test too. When a fix adds a file, that test must also
+// like. The tests of a changed Rust file stand below its code both times. In Rust any panic counts, that of an
+// `unwrap` in the test too. When a fix adds a file, that test must also
 // fail with the file there. When the tests need something the fix added, they run once more with the new files
 // and items in place but unused, so that a fix is still proven by the code that was there before. When all this
 // shows nothing and the commit also changed what tests share, such as a helper, a constant or a sample, every test
@@ -177,12 +178,12 @@ function shippedChanges(folder, changes, keep) {
   return changes.filter(({ path, old, test }) => !test && !isDocument(path) && !(old === null && (keep === 'all' || (keep && !isRust(path))))).map((change) => {
     if (!isRust(change.path) || !change.old || !change.now) return { ...change, differs: true };
     const now = lf(change.now);
-    const body = oldBody(change.path, now, lf(change.old), diffIn(folder), keep === 'all');
-    return { ...change, body, differs: body !== bodyOf(change.path, now) };
+    const [body, plain] = [keep === 'all', false].map((items) => oldBody(change.path, now, lf(change.old), diffIn(folder), items));
+    return { ...change, body, differs: plain !== bodyOf(change.path, now) };
   }).filter(({ differs }) => differs);
 }
 
-/** Takes the fix out of the checkout of `prover`. */
+/** Takes the fix out of the checkout of `prover`. The tests of a Rust file then follow its code. */
 function takeOut(checkout, shipped, prover) {
   const covered = (what) => Object.assign(new Error(`the fix cannot be taken out, because a later commit ${what}`), { kind: 'covered' });
   for (const { path, old, now, oldMode, body } of shipped) {
@@ -379,7 +380,7 @@ const ADVICE = {
   'not-run': 'If the test is for another system, say in the reason where it was seen to fail without the fix.',
   passes: 'The test does not reach the defect. Start it from the state that broke, through the code the app runs. If the fix acts on another system only, say in the reason where the test was seen to fail.',
   'new-only': 'So the test reaches only the new helper, and nothing shows that the app uses it. Test through code that was there before: the command, worker or controller.',
-  broken: 'Make the tests of the commit pass first.',
+  broken: 'Make the tests of the commit pass first. If they fail only because they were moved, say so in the reason.',
   error: 'That is an accident or a missing function, not an assertion. Test through code that was there before. Where the old code throws and must not, assert that with `assert.doesNotThrow` or `assert.doesNotReject`. In Rust, `unwrap` what the test returns now.',
   covered: 'Take the fix out by hand and see the test fail, then say so in the reason.',
 };
@@ -414,10 +415,18 @@ async function prove(checkout, sha, prover) {
       checkout.fill(prover);
       return testEnvironment(checkout.root, checkout.home);
     };
-    const kept = await runTests(checkout, tests, start);
+    // Where a Rust test stands can change what it calls, such as a macro. So its place is the same with the fix and
+    // without it, and only the fix makes a difference.
+    const moved = shippedChanges(checkout.folder, fix).filter(({ body }) => body !== undefined).map((change) => ({ ...change, body: bodyOf(change.path, lf(change.now)) }));
+    const place = `with the fix in place${moved.length ? ' and the Rust tests moved below the code' : ''}`;
+    const kept = await runTests(checkout, tests, () => {
+      const env = start();
+      takeOut(checkout, moved, prover);
+      return env;
+    });
     if (kept.stopped === 'packages') throw new Error(`${kept.detail}. Run \`pnpm install\` first`);
     if (kept.stopped) {
-      misses.push(no('broken', `with the fix in place, ${STOPPED[kept.stopped](kept.detail)}`));
+      misses.push(no('broken', `${place}, ${STOPPED[kept.stopped](kept.detail)}`));
       continue;
     }
     // Two tests of one name in one place are told apart by nothing, so both must pass.
@@ -425,7 +434,7 @@ async function prove(checkout, sha, prover) {
     for (const { key, result } of kept.results) if (result !== 'passed') passed.delete(key);
     if (!passed.size) {
       const failed = kept.results.find(({ result }) => result === 'failed');
-      misses.push(failed ? no('broken', `with the fix in place, "${failed.name}" fails: ${firstLine(failed.message)}`)
+      misses.push(failed ? no('broken', `${place}, "${failed.name}" fails: ${firstLine(failed.message)}`)
         : kept.results.length ? no('skipped', 'each test it changed is skipped') : no('not-run', `none of the tests it changed runs on ${process.platform}`));
       continue;
     }

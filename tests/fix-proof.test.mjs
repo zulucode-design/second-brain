@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bodyOf, changedTests, CRATE, readResults, sharingTests, withoutBroken, withTests } from '../scripts/fix-proof/rust.mjs';
+import { bodyOf, changedTests, CRATE, readResults, sharingTests, withoutBroken } from '../scripts/fix-proof/rust.mjs';
 import { missingImport, withoutImport } from '../scripts/fix-proof/script.mjs';
 
 const script = fileURLToPath(new URL('../scripts/fix-proof.mjs', import.meta.url));
@@ -649,46 +649,32 @@ test('a brace in the type a Rust helper returns is not taken for its body', () =
   assert.ok(kept && !kept.includes('super::b()') && kept.includes('fn one() {}'), String(kept));
 });
 
-test('a fix is not taken out of a file where moving the tests could change which macro is called', () => {
-  const path = 'src-tauri/src/a.rs';
-  const taken = (text) => withTests(path, bodyOf(path, text), text);
-  const value = 'macro_rules! value { () => { 1 } }';
-  const refused = { message: /src-tauri\/src\/a\.rs.*has a macro outside/, kind: 'covered' };
-  for (const macro of [
-    value,
-    `#[cfg(test)]\n${value}`,
-    `#[cfg(test)]\n#[doc = concat! { "a" }]\n${value}`,
-    `#[cfg_attr(test, doc = concat! { "a" })]\n#[cfg(test)]\n${value}`,
-    `#[cfg(test)]\n#[macro_use]\nmod help {\n    ${value}\n}`,
-    '#[macro_use]\nmod help;',
-    '#[macro_use]\nextern crate help;',
-    'crate::defines_value! { 1 }',
-    'include!("help.rs");',
-  ]) {
-    for (const first of ['', '#![allow(dead_code)]\n', 'use std::fmt;\n', 'fn a() {}\n']) {
-      assert.throws(() => taken(`${first}${macro}\nfn b() {}\n#[cfg(test)]\nmod tests {}\n`), refused, first + macro);
-    }
-  }
-  // The code before the fix counts too, and what only calls or holds a macro does not.
-  assert.throws(() => withTests(path, value, 'fn b() {}\n#[cfg(test)]\nmod tests {}'), refused);
-  const text = `const A: &str = concat!("a");\nfn b() -> u8 {\n    ${value}\n    value!()\n}\n#[cfg(test)]\nthread_local! {\n}\n#[cfg(test)]\nmod tests {\n    ${value}\n    #[test]\n    fn one() { assert_eq!(value!(), 1); }\n}`;
-  assert.equal(taken(text).trim(), text);
-});
-
-test('a Rust test that would fail only because it was moved is no proof', (t) => {
+test('a Rust test that fails only because it was moved is no proof, and one beside it still is', (t) => {
   const { commit, prove } = makeRepo(t);
   const value = (number) => `macro_rules! value { () => { ${number} } }\n`;
   const add = (body) => `pub fn add(a: i32, b: i32) -> i32 {\n    ${body}\n}\n`;
-  const tests = (check) => `#[cfg(test)]\nmod tests {\n${check}}\n`;
-  const shadowed = (body, check) => ({ 'src-tauri/src/lib.rs': `${value(0)}#[cfg(test)]\n#[doc = concat! { "a" }]\n${value(1)}pub fn b() -> i32 {\n    value!()\n}\n${add(body)}${tests(check)}` });
-  const between = (body, check) => ({ 'src-tauri/src/lib.rs': `${value(1)}${tests(check)}${value(0)}pub fn b() -> i32 {\n    value!()\n}\n${add(body)}` });
-  commit('feat: crate', { 'src-tauri/Cargo.toml': CARGO, 'src-tauri/Cargo.lock': LOCK, ...shadowed('a - b', '') });
-  commit('fix: shadowed', shadowed('a + b', rustTest('one', 'assert_eq!(super::b(), 1);')));
-  commit('feat: between', between('a - b', ''));
-  commit('fix: between', between('a + b', rustTest('one', 'assert_eq!(value!(), 1);')));
-  const { status, report, verdicts } = prove();
-  assert.equal(status, 1);
-  assert.deepEqual(verdicts, ['covered', 'covered'], JSON.stringify(report.commits, null, 1));
+  // The macro before the tests is not the last one of its name in the file.
+  const files = {
+    shadowed: (body, tests) => `${value(0)}#[cfg(test)]\n#[doc = concat! { "a" }]\n${value(1)}pub fn b() -> i32 {\n    value!()\n}\n${add(body)}${tests}`,
+    between: (body, tests) => `${value(1)}${tests}${value(0)}pub fn b() -> i32 {\n    value!()\n}\n${add(body)}`,
+  };
+  const place = (name) => rustTest('place', name === 'shadowed' ? 'assert_eq!(super::b(), 1);' : 'assert_eq!(value!(), 1);');
+  const lib = (name, body, tests) => ({ 'src-tauri/Cargo.toml': CARGO, 'src-tauri/Cargo.lock': LOCK, 'src-tauri/src/lib.rs': files[name](body, `#[cfg(test)]\nmod tests {\n${tests}}\n`) });
+  for (const name of Object.keys(files)) {
+    commit(`feat: ${name}`, lib(name, 'a - b', ''));
+    commit(`fix: ${name}`, lib(name, 'a + b', place(name)));
+    commit(`feat: ${name} again`, lib(name, 'a - b', place(name)));
+    commit(`fix: ${name} again`, lib(name, 'a + b', place(name) + rustTest('adds', 'assert_eq!(super::add(1, 2), 3);')));
+  }
+  // A file of which the fix changed only the tests is not moved in any run, also when the new items stay.
+  const twice = 'pub fn twice(a: i32) -> i32 {\n    a * 2\n}\n';
+  const beside = (body, tests, more) => ({ 'src-tauri/src/lib.rs': `mod beside;\n${body}#[cfg(test)]\nmod tests {\n${more}}\n`, 'src-tauri/src/beside.rs': `${value(1)}#[cfg(test)]\nmod tests {\n${tests}}\n${value(0)}pub fn b() -> i32 {\n    value!()\n}\n` });
+  commit('feat: beside', beside('', '', ''));
+  commit('fix: beside', beside(twice, place('between'), rustTest('twice', 'assert_eq!(super::twice(2), 4);')));
+  const { report, verdicts } = prove();
+  assert.deepEqual(verdicts, ['broken', 'proven', 'broken', 'proven', 'new-only'], JSON.stringify(report.commits, null, 1));
+  assert.match(report.commits[0].reason, /and the Rust tests moved below the code, "tests::place" fails/);
+  for (const index of [1, 3]) assert.equal(report.commits[index].test, 'tests::adds');
 });
 
 test('where a Rust test panicked is read from what cargo prints', () => {
