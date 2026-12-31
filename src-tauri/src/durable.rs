@@ -71,6 +71,7 @@ pub fn create(path: &Path, data: &[u8], readers: &Readers) -> std::io::Result<()
 
 fn fill(temporary: &Path, data: &[u8], readers: &Readers) -> std::io::Result<()> {
     let mut file = match readers {
+        // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
         #[expect(clippy::disallowed_methods, reason = "this is the temporary file")]
         Readers::Default => std::fs::File::create_new(temporary)?,
         Readers::Owner | Readers::Of(_) => create_private(temporary)?,
@@ -129,6 +130,7 @@ fn stage(
 }
 
 fn copy_synced(source: &Path, copy: &Path) -> std::io::Result<()> {
+    // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
     #[expect(clippy::disallowed_methods, reason = "this is the temporary file")]
     std::fs::copy(source, copy)?;
     // Windows flushes only a file that is open for writing, which a read-only one cannot be.
@@ -207,6 +209,7 @@ pub fn permissions_of(path: &Path) -> std::io::Result<Option<std::fs::Permission
 /// another file, or that nobody else has to read.
 pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
+    // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
     #[expect(
         clippy::disallowed_methods,
         reason = "for the unfinished files of callers that publish them"
@@ -294,6 +297,7 @@ fn is_unsupported(error: &std::io::Error) -> bool {
 // change to: a vault there would get no new notes if this refused, and an empty file that keeps the
 // name would be an empty note after a crash.
 #[cfg(not(windows))]
+// guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
 #[expect(
     clippy::disallowed_methods,
     reason = "the name was free one step before"
@@ -392,6 +396,7 @@ pub fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
+// guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
 #[expect(
     clippy::disallowed_methods,
     reason = "taking the place of the old file is the purpose"

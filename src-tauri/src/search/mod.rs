@@ -403,6 +403,7 @@ fn build_search_schema() -> SearchSchema {
 
 /// Delete the folder of a search index, if it is there.
 fn drop_index(folder: &Path) {
+    // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
     #[expect(
         clippy::disallowed_methods,
         reason = "an index is made from the notes and rebuilt"

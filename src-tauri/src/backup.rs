@@ -159,6 +159,7 @@ impl Unfinished {
         loop {
             let name = format!("{UNFINISHED_PREFIX}{}.tmp", uuid::Uuid::new_v4());
             let record = records.join(&name);
+            // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
             #[expect(
                 clippy::disallowed_methods,
                 reason = "it has to be locked before it says anything, and an empty one names no folder"
@@ -239,6 +240,7 @@ fn clear_unfinished_backups() {
 }
 
 fn write_archive(vault: &Path, archive: &Path, include_attachments: bool) -> Result<(), String> {
+    // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
     #[expect(
         clippy::disallowed_methods,
         reason = "the archive has a temporary name until it is whole"
@@ -932,6 +934,7 @@ fn remove_restore_dir(path: &Path, vault_parent: Option<&Path>) -> Result<(), St
     if !named {
         return Err(format!("Refusing to delete {}", path.display()));
     }
+    // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
     #[expect(
         clippy::disallowed_methods,
         reason = "the check above it lets only the restore's own folders through"
@@ -1207,6 +1210,7 @@ fn extract_and_validate_with(
                 fs::create_dir_all(parent).map_err(|e| format!("Cannot stage backup path: {e}"))?;
             }
             before_file_write(&destination)?;
+            // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
             #[expect(
                 clippy::disallowed_methods,
                 reason = "the stage is a folder of this restore, which is moved into the vault once it is whole"
@@ -1366,13 +1370,14 @@ mod tests {
     /// Back up until that has done what is expected. The first backup does it, unless one of another
     /// test, which shares the machine's state with this one, has the record in its hands just then.
     fn back_up_until(vault: &Path, backups: &Path, done: impl Fn() -> bool) -> bool {
-        (0..20).any(|_| {
+        for _ in 0..20 {
             create_backup(vault.to_str().unwrap(), backups, true).unwrap();
-            done() || {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                done()
+            if done() {
+                return true;
             }
-        })
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        done()
     }
 
     /// The folder of the backups can be in the vault.

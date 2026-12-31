@@ -417,6 +417,7 @@ fn recover_notebook_move(
     let name = transaction_dir.file_name().unwrap_or_default();
     if crate::durable::is_temporary_name(name) {
         // A copy on its way here from the vault, where the whole of it still is.
+        // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
         #[expect(
             clippy::disallowed_methods,
             reason = "an unfinished copy that this app made of a record"
@@ -686,6 +687,7 @@ where
             error,
         );
     }
+    // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
     #[expect(
         clippy::disallowed_methods,
         reason = "the staging folder is this call's own"
@@ -694,6 +696,7 @@ where
     if is_elsewhere(&claimed) {
         // Neither the claim nor the publication can be one step, so the note is replaced where it
         // is, as when it is saved.
+        // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
         #[expect(
             clippy::disallowed_methods,
             reason = "the note is still in its place, so no only copy is in it"
@@ -750,6 +753,7 @@ where
             "The note changed during rewrite, or could not be checked: it {error}"
         ));
     }
+    // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
     #[expect(
         clippy::disallowed_methods,
         reason = "the claim above has freed the name. A note that another program puts there meanwhile is lost: #306"
@@ -770,6 +774,7 @@ where
         // Take the rewrite back, unless another writer already has the note.
         let taken_back =
             ensure_unchanged(&source, &replacement_identity, &output_hash).and_then(|_| {
+                // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "the staging folder is this call's own"
@@ -907,6 +912,7 @@ where
     }
 
     let [mut recovery_source, beside] = claimed;
+    // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
     #[expect(
         clippy::disallowed_methods,
         reason = "the staging folder is this call's own"
@@ -914,6 +920,7 @@ where
     let mut claimed = fs::rename(&source, &recovery_source);
     if is_elsewhere(&claimed) {
         recovery_source = beside;
+        // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
         #[expect(clippy::disallowed_methods, reason = "the temporary name is new")]
         let aside = fs::rename(&source, &recovery_source);
         claimed = aside;
@@ -1428,6 +1435,7 @@ fn write_origin_marker(transaction_dir: &Path, vault: &Path, source: &Path) -> R
         .map_err(|_| "The rewrite source escaped the active vault".to_string())?;
     validate_relative_path(relative)?;
     let path = transaction_dir.join(ORIGIN_MARKER);
+    // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
     #[expect(
         clippy::disallowed_methods,
         reason = "the staging folder is this call's own"
@@ -1509,10 +1517,6 @@ fn sweep_staging(vault: &Path, settled: bool) -> (usize, Vec<RecoveryFailure>) {
 
 /// Remove what is left of a settled transaction, in an order in which no part of it can look like
 /// one that still has to be put back.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "no note has its only copy in it any more"
-)]
 fn discard_transaction(transaction_dir: &Path) -> Result<(), String> {
     let gone = |removed: io::Result<()>| {
         removed.or_else(|error| {
@@ -1862,6 +1866,7 @@ fn validate_directory_rewrite(source: &Path, rewrite: &DirectoryRewrite) -> Resu
 
 fn create_ownership_marker(root: &Path, name: &str, token: &str) -> Result<(), String> {
     let path = root.join(name);
+    // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
     #[expect(
         clippy::disallowed_methods,
         reason = "the name has a new id in it, and recovery compares the text with its record"
@@ -1951,6 +1956,7 @@ fn write_directory_manifest(
         ));
     }
     drop(file);
+    // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
     #[expect(
         clippy::disallowed_methods,
         reason = "the transaction folder is this call's own"
@@ -2034,6 +2040,7 @@ fn cleanup_before_claim_error<T>(
     error: String,
 ) -> Result<T, String> {
     let result = cleanup_destination_error(destination, identity, error);
+    // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
     #[expect(
         clippy::disallowed_methods,
         reason = "the note is still in its place, so no only copy is in it"

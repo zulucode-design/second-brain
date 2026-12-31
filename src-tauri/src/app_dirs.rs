@@ -57,12 +57,7 @@ fn migrate(config_home: &Path, data_home: &Path) -> io::Result<()> {
         move_children(&config_home.join(LEGACY_DIR), &config_root)?;
     }
     fs::create_dir_all(&config_root)?;
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the marker is empty, so there is no half of it"
-    )]
-    let written = fs::write(marker, "");
-    written
+    crate::durable::replace(&marker, b"", crate::durable::Mode::Shared).map_err(io::Error::other)
 }
 
 /// Rename each entry into `to`. A folder that already exists there is merged, so per-vault

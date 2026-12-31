@@ -139,6 +139,7 @@ pub(crate) fn vault_id(vault_path: &Path) -> Result<String, String> {
     // settle: has anyone started a claim here at all? Only one process is ever the creator,
     // so only it may write into a file no one else can be holding — which is what keeps a
     // lockless filesystem working exactly as it did before locks existed.
+    // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
     #[expect(
         clippy::disallowed_methods,
         reason = "ADR 0006: whoever creates this file decides the identity, and an empty one is taken over"
@@ -465,6 +466,7 @@ pub fn migrate(vault_path: &Path) -> Result<(), String> {
 
     // Derived state is deleted rather than moved: the index rebuilds from the notes, and
     // carrying a stale copy across would only delay the rebuild.
+    // guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
     #[expect(
         clippy::disallowed_methods,
         reason = "the index is made from the notes and rebuilt"
@@ -588,6 +590,7 @@ fn move_by_copy(source: &Path, destination: &Path) -> Result<(), String> {
     remove_any(source).map_err(|error| format!("Could not clear migrated vault state: {error}"))
 }
 
+// guard-allow weakened-guard: the attribute gives the reason, and fails once the call is gone
 #[expect(
     clippy::disallowed_methods,
     reason = "only given state that was moved, or an unfinished copy of it"
