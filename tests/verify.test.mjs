@@ -131,6 +131,15 @@ test('nothing is recorded for code that the steps did not see as it is', (t) => 
   assert.match(taken.verify().stdout, /nothing recorded/, 'an edit taken back before the end');
   assert.deepEqual(taken.records(), []);
 
+  const inOneStep = makeProject(t, { scripts: { check: `${write('two')} && ${write('one')}` } });
+  assert.match(inOneStep.verify().stdout, /nothing recorded/, 'an edit made and taken back during one step');
+  assert.deepEqual(inOneStep.records(), []);
+
+  const swap = `node -e "const f = require('fs'); f.renameSync('src', 'node_modules/src'); f.mkdirSync('src'); f.writeFileSync('src/a.ts', 'two'); f.rmSync('src', { recursive: true }); f.renameSync('node_modules/src', 'src')"`;
+  const moved = makeProject(t, { scripts: { check: swap } });
+  assert.match(moved.verify().stdout, /nothing recorded/, 'a folder moved away and back during one step');
+  assert.deepEqual(moved.records(), []);
+
   const hidden = makeProject(t);
   for (const [flag, back] of [['--assume-unchanged', '--no-assume-unchanged'], ['--skip-worktree', '--no-skip-worktree']]) {
     hidden.git('update-index', flag, 'src/a.ts');

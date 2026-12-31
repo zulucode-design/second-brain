@@ -12,6 +12,10 @@
 //
 // It stops honest mistakes that a script can see. It is no defence against an author who hides one on
 // purpose: the review and the list of exceptions have to catch that.
+// The rules read text, most of them one statement at a time, with its blocks of one expression and around its closures.
+// A mistake that is spread over several statements passes unless the rule's own header names it. So does one in a branch
+// of an `if` or a `match` used as a value, and one in a closure of several statements that another call runs. The review
+// has to catch those too, and a mistake behind a call that the rule does not name.
 //
 // Exit code: 0 when nothing is new, 1 when something is, 2 when the check could not run.
 import { spawnSync } from 'node:child_process';

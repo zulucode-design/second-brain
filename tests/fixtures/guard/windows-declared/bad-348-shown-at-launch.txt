@@ -5,11 +5,9 @@ Fault 348: the overlay appeared unasked when the app started.
 { "app": { "windows": [{ "label": "main" }, { "title": "Quick capture", "label": "capture", "url": "/capture", "visible": false }] } }
 --- src-tauri/tauri.windows.conf.json
 { "app": { "windows": [{ "label": "main" }, { "title": "Quick capture", "label": "capture", "url": "/capture" }] } }
---- src-tauri/tauri.macos.conf.json
-{ "app": { "windows": [{ "label": "main" }, { "title": "Quick capture", "label": "capture", "url": "/capture", "visible": false }] } }
 --- src-tauri/capabilities/default.json
 { "identifier": "default", "windows": ["main"], "permissions": ["core:default"] }
 --- src-tauri/capabilities/capture.json
-{ "identifier": "capture", "platforms": ["linux", "windows", "macOS"], "windows": ["capture"], "permissions": ["core:event:default", "core:window:allow-hide"] }
+{ "identifier": "capture", "platforms": ["linux", "windows"], "windows": ["capture"], "permissions": ["core:event:default", "core:window:allow-hide"] }
 --- src-tauri/src/hotkey/mod.rs
 pub const WINDOW_LABEL: &str = "capture";

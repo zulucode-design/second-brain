@@ -27,6 +27,8 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: '^22.19.0'
+          # The guard uses no packages, and the cache would need pnpm, which is not installed here.
+          package-manager-cache: false
 
       - name: Look for known mistakes
         run: node scripts/guard.mjs
