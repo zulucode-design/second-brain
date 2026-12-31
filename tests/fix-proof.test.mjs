@@ -400,12 +400,28 @@ test('a program that holds the output and cannot be found does not hold up the l
   const main = `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(holder)}], { stdio: 'inherit', detached: true, env: {} }).unref()`;
   const code = `const { run } = await import(${JSON.stringify(new URL('../scripts/fix-proof/checkout.mjs', import.meta.url).href)});
 const started = Date.now();
-const { timeout } = await run(process.execPath, ['-e', ${JSON.stringify(main)}], { cwd: '.', env: { ...process.env, HOME: ${JSON.stringify(join(tmpdir(), 'no-such-folder', 'home'))} }, limit: 1_000 });
+const { timeout } = await run(process.execPath, ['-e', ${JSON.stringify(main)}], { cwd: '.', env: { ...process.env, HOME: ${JSON.stringify(join(tmpdir(), 'second-brain-fix-proof-none', 'home'))} }, limit: 1_000 });
 console.log(JSON.stringify({ timeout, late: Date.now() - started > 10_000 }));
 process.exit();
 `;
   const { stdout, stderr } = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8' });
   assert.equal(stdout, '{"timeout":true,"late":false}\n', stderr);
+});
+
+test('a program never runs with a home that is not of this tool, because all beside that home is killed', (t) => {
+  const folder = mkdtempSync(join(tmpdir(), 'users-'));
+  t.after(() => rmSync(folder, { recursive: true }));
+  const others = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20_000)'], { env: { HOME: join(folder, 'someone') }, stdio: 'ignore' });
+  t.after(() => others.kill('SIGKILL'));
+  const code = `const { run } = await import(${JSON.stringify(new URL('../scripts/fix-proof/checkout.mjs', import.meta.url).href)});
+const outcome = await run(process.execPath, ['-e', ''], { cwd: '.', env: { ...process.env, HOME: ${JSON.stringify(join(folder, 'me'))} }, limit: 5_000 }).then(() => 'ran', ({ message }) => message);
+let alive = true;
+try { process.kill(${others.pid}, 0); } catch { alive = false; }
+const ended = alive && process.platform === 'linux' && /^State:\\s+Z/m.test((await import('node:fs')).readFileSync('/proc/${others.pid}/status', 'utf8'));
+console.log(JSON.stringify({ outcome, alive: alive && !ended }));
+`;
+  const { stdout, stderr } = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(stdout), { outcome: `${join(folder, 'me')} is no home of a checkout`, alive: true }, stderr);
 });
 
 test('on Windows a program that still uses the checkout stops the run, and the next run takes another', { skip: process.platform !== 'win32' && 'the system it is about' }, (t) => {

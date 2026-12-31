@@ -3,9 +3,11 @@ import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { git } from '../guard/tree.mjs';
 
+/** How the name of each folder of this tool starts. */
+const PREFIX = 'second-brain-fix-proof-';
 const WINDOWS = process.platform === 'win32';
 let running;
 let interrupted = false;
@@ -32,6 +34,8 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {
  */
 export async function run(command, args, { cwd, env, limit }) {
   if (interrupted) throw new Error('interrupted');
+  // What still runs with a home beside this one is killed. For the user's own home that would be all they have open.
+  if (!basename(dirname(env.HOME)).startsWith(PREFIX)) throw new Error(`${env.HOME} is no home of a checkout`);
   const result = await new Promise((done, fail) => {
     const child = spawn(command, args, { cwd, env, detached: !WINDOWS, stdio: ['ignore', 'pipe', 'pipe'] });
     running = child;
@@ -147,7 +151,7 @@ function empty(folder) {
  * renaming that file to one's own takes it over: only one run can do that, and nothing else is touched before.
  */
 function claimFolder(id) {
-  const base = join(realpathSync(tmpdir()), `second-brain-fix-proof-${id}`);
+  const base = join(realpathSync(tmpdir()), `${PREFIX}${id}`);
   const mine = `owner-${process.pid}-${randomUUID()}`;
   const fresh = mkdtempSync(`${base}-new-`);
   writeFileSync(join(fresh, mine), '');
