@@ -71,7 +71,7 @@ function topItems(path, text) {
     at = code[at] === '{' ? closing(code, at) : at + 1;
     const head = code.slice(start, at);
     const name = keyword === 'impl' ? head.slice(0, head.indexOf('{')).replace(/\s+/g, ' ') : head.match(new RegExp(`\\b${keyword}!?\\s+(\\w+)`))?.[1];
-    items.push({ keyword, name, text: text.slice(start, at) });
+    items.push({ keyword, name, start, text: text.slice(start, at) });
     const next = code.slice(at).search(/\S/);
     start = at = next < 0 ? -1 : at + next;
     if (next < 0) break;
@@ -81,7 +81,7 @@ function topItems(path, text) {
 
 const ADDED = '// fix-proof: what the fix added';
 
-/** The items of `now` that `old` has not, as text: what is new by name, what is written for a new type, and new imports. */
+/** The items of `now` that `old` has not: what is new by name or written for a new type, with its `start`, and new imports as text. */
 function addedItems(path, now, old) {
   const [after, before] = [topItems(path, bodyOf(path, now)), topItems(path, bodyOf(path, old))];
   const leaves = (text) => [...text.matchAll(/(\w+)\s*(?=[,};])/g)].map((match) => match[1]);
@@ -90,10 +90,10 @@ function addedItems(path, now, old) {
   const fresh = after.filter(({ keyword, name }) => name && !['use', 'impl'].includes(keyword) && !known.has(name) && !imported.has(name));
   const names = new RegExp(`\\b(?:${fresh.map(({ name }) => name).join('|') || '(?!)'})\\b`);
   return after.flatMap((item) => {
-    if (fresh.includes(item) || (item.keyword === 'impl' && names.test(item.name))) return [item.text];
+    if (fresh.includes(item) || (item.keyword === 'impl' && names.test(item.name))) return [item];
     const wanted = item.keyword === 'use' ? leaves(item.text).filter((name) => !imported.has(name)) : [];
     if (!wanted.length) return [];
-    return [leaves(item.text).filter((name) => imported.has(name)).reduce((text, name) => text.replace(new RegExp(`(?:\\w+\\s+as\\s+)?\\b${name}\\s*(?:,|(?=\\}))`), ''), item.text)];
+    return [{ text: leaves(item.text).filter((name) => imported.has(name)).reduce((text, name) => text.replace(new RegExp(`(?:\\w+\\s+as\\s+)?\\b${name}\\s*(?:,|(?=\\}))`), ''), item.text) }];
   });
 }
 
@@ -116,10 +116,17 @@ export function oldBody(path, now, old, diff, keepItems) {
     const hooks = arrived.filter((entry) => entry.holder !== undefined && !added.has(entry.holder)).map(({ line }) => line);
     lines.push(...(arrived[0]?.holder === undefined ? [...shipped, ...hooks] : [...hooks, ...shipped]));
   }
-  return [...lines, ...before.slice(from).map(({ line }) => line), ...(keepItems ? [ADDED, ...addedItems(path, now, old)] : [])].join('\n');
+  return [...lines, ...before.slice(from).map(({ line }) => line), ...(keepItems ? [ADDED, ...addedItems(path, now, old).map(({ text }) => text)] : [])].join('\n');
 }
 
 export const bodyOf = (path, text) => split(path, text).body.map(({ line }) => line).join('\n');
+
+/** The body of `now` with its new items at the end, where `oldBody` keeps them. Imports stay, as their place says nothing. */
+export function newItemsLast(path, now, old) {
+  const items = addedItems(path, now, old).filter(({ start }) => start !== undefined);
+  const rest = items.reduceRight((text, { start, text: own }) => text.slice(0, start) + text.slice(start + own.length), bodyOf(path, now));
+  return [rest, ADDED, ...items.map(({ text }) => text)].join('\n');
+}
 
 /** The body with the tests of `text` after it. */
 export const withTests = (path, body, text) => `${body}\n${split(path, text).tests.join('\n')}\n`;

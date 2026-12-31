@@ -671,10 +671,20 @@ test('a Rust test that fails only because it was moved is no proof, and one besi
   const beside = (body, tests, more) => ({ 'src-tauri/src/lib.rs': `mod beside;\n${body}#[cfg(test)]\nmod tests {\n${more}}\n`, 'src-tauri/src/beside.rs': `${value(1)}#[cfg(test)]\nmod tests {\n${tests}}\n${value(0)}pub fn b() -> i32 {\n    value!()\n}\n` });
   commit('feat: beside', beside('', '', ''));
   commit('fix: beside', beside(twice, place('between'), rustTest('twice', 'assert_eq!(super::twice(2), 4);')));
+  // New items that stay stand at the end, and there a macro or what calls one can mean something else.
+  const added = (body, item, tests) => ({ 'src-tauri/src/lib.rs': `${value(2)}${item}${value(0).replace('value', 'r#value')}${add(body)}#[cfg(test)]\nmod tests {\n${tests}}\n` });
+  const doubled = 'pub fn doubled(a: i32) -> i32 {\n    a * value!()\n}\n';
+  const own = value(1).replace('value', 'other');
+  commit('feat: macro', { 'src-tauri/src/lib.rs': `macro_rules! r#other { () => { 0 } }\n${add('a - b')}` });
+  commit('fix: macro', { 'src-tauri/src/lib.rs': `${own}macro_rules! r#other { () => { 0 } }\n${add('a + b')}${twice}#[cfg(test)]\nmod tests {\n${rustTest('both', 'assert_eq!((other!(), super::twice(1)), (0, 2));')}}\n` });
+  for (const more of ['', rustTest('adds', 'assert_eq!(super::add(1, 2), 3);')]) {
+    commit('feat: caller', added('a - b', '', ''));
+    commit('fix: caller', added('a + b', doubled, rustTest('doubles', 'assert_eq!(super::doubled(1), 2);') + more));
+  }
   const { report, verdicts } = prove();
-  assert.deepEqual(verdicts, ['broken', 'proven', 'broken', 'proven', 'new-only'], JSON.stringify(report.commits, null, 1));
+  assert.deepEqual(verdicts, ['broken', 'proven', 'broken', 'proven', 'new-only', 'broken', 'broken', 'proven'], JSON.stringify(report.commits, null, 1));
   assert.match(report.commits[0].reason, /and the Rust tests moved below the code, "tests::place" fails/);
-  for (const index of [1, 3]) assert.equal(report.commits[index].test, 'tests::adds');
+  for (const index of [1, 3, 7]) assert.equal(report.commits[index].test, 'tests::adds');
 });
 
 test('where a Rust test panicked is read from what cargo prints', () => {

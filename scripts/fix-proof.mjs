@@ -50,7 +50,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { Checkout, HOME_FOLDERS, run, wasInterrupted } from './fix-proof/checkout.mjs';
-import { bodyOf, buildErrors, changedTests, CRATE, isTestFile, markTestModules, oldBody, readResults, sharingTests, testFunctions, withTests, withoutBroken } from './fix-proof/rust.mjs';
+import { bodyOf, buildErrors, changedTests, CRATE, isTestFile, markTestModules, newItemsLast, oldBody, readResults, sharingTests, testFunctions, withTests, withoutBroken } from './fix-proof/rust.mjs';
 import { missingImport, withoutImport } from './fix-proof/script.mjs';
 import { commit, git } from './guard/tree.mjs';
 
@@ -415,23 +415,24 @@ async function prove(checkout, sha, prover) {
       checkout.fill(prover);
       return testEnvironment(checkout.root, checkout.home);
     };
-    // Where a Rust test stands can change what it calls, such as a macro. So its place is the same with the fix and
-    // without it, and only the fix makes a difference.
-    const moved = shippedChanges(checkout.folder, fix).filter(({ body }) => body !== undefined).map((change) => ({ ...change, body: bodyOf(change.path, lf(change.now)) }));
-    const place = `with the fix in place${moved.length ? ' and the Rust tests moved below the code' : ''}`;
-    const kept = await runTests(checkout, tests, () => {
+    // Where Rust code stands can change what it calls, such as a macro. So what moves without the fix also moves with
+    // it, and only the fix makes a difference.
+    const rust = shippedChanges(checkout.folder, fix).filter(({ body }) => body !== undefined);
+    const withFix = (layout) => runTests(checkout, tests, () => {
       const env = start();
-      takeOut(checkout, moved, prover);
+      takeOut(checkout, rust.map((change) => ({ ...change, body: layout(change.path, lf(change.now), lf(change.old)) })), prover);
       return env;
     });
+    const place = `with the fix in place${rust.length ? ' and the Rust tests moved below the code' : ''}`;
+    const kept = await withFix(bodyOf);
     if (kept.stopped === 'packages') throw new Error(`${kept.detail}. Run \`pnpm install\` first`);
     if (kept.stopped) {
       misses.push(no('broken', `${place}, ${STOPPED[kept.stopped](kept.detail)}`));
       continue;
     }
     // Two tests of one name in one place are told apart by nothing, so both must pass.
-    const passed = new Set(kept.results.filter(({ result }) => result === 'passed').map(({ key }) => key));
-    for (const { key, result } of kept.results) if (result !== 'passed') passed.delete(key);
+    const passing = (results) => new Set(results.map(({ key }) => key).filter((name) => results.every(({ key, result }) => key !== name || result === 'passed')));
+    const passed = passing(kept.results);
     if (!passed.size) {
       const failed = kept.results.find(({ result }) => result === 'failed');
       misses.push(failed ? no('broken', `${place}, "${failed.name}" fails: ${firstLine(failed.message)}`)
@@ -450,12 +451,18 @@ async function prove(checkout, sha, prover) {
         takeOut(checkout, shippedChanges(checkout.folder, fix, keep), prover);
         return env;
       };
-      const result = judge(await runTests(checkout, tests, without, Boolean(keep)), passed, keep);
+      const outcome = await runTests(checkout, tests, without, Boolean(keep));
+      let result = judge(outcome, passed, keep);
+      if (result.proven && keep === 'all' && rust.length) {
+        const { results = [] } = await withFix(newItemsLast);
+        const again = judge(outcome, passed.intersection(passing(results)), keep);
+        result = again.proven ? again : no('broken', `"${result.test}" fails without the fix, but does not pass with it either once the new Rust items stand at the end of their file`);
+      }
       if (result.proven && (keep || !addsFiles)) return result;
       if (result.proven) continue;
       // What still stands in the way with the new items in place says more than their absence.
       miss = keep === 'all' || !miss ? result : miss;
-      if (!['compile', 'import'].includes(result.kind)) break;
+      if (!['compile', 'import', 'broken'].includes(result.kind)) break;
     }
     misses.push(miss);
   }
