@@ -612,7 +612,10 @@ fn copy_recursively(source: &Path, destination: &Path) -> std::io::Result<()> {
         }
         Ok(())
     } else {
-        crate::durable::copy(source, destination)
+        // It can hold text of notes, and `copy` would keep it open to everybody who could read it.
+        let data = std::fs::read(source)?;
+        crate::durable::replace(destination, &data, crate::durable::Mode::Private)
+            .map_err(std::io::Error::other)
     }
 }
 
@@ -674,6 +677,23 @@ mod tests {
                 }
             },
         );
+    }
+
+    /// It can hold the text of a private note, and the vault may be on a disk without permissions.
+    #[cfg(unix)]
+    #[test]
+    fn state_copied_to_another_disk_can_only_be_read_by_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(format!("state-mode-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(folder.join("old")).unwrap();
+        let (old, new) = (folder.join("old/one.json"), folder.join("new/one.json"));
+        std::fs::write(&old, "text of a note").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        move_by_copy(&folder.join("old"), &folder.join("new")).unwrap();
+        let mode = std::fs::metadata(&new).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(new).unwrap(), "text of a note");
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// A vault directory with the legacy layout: machine-local state still inside
