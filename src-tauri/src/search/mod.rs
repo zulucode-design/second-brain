@@ -497,6 +497,14 @@ impl SearchIndex {
         Self::from_index(index, fields)
     }
 
+    /// One that fails every change.
+    #[cfg(test)]
+    pub(crate) fn without_writer() -> Self {
+        let search = Self::new_in_memory().unwrap();
+        *search.writer.lock().unwrap() = None;
+        search
+    }
+
     /// Read `path` and build its document. Every write path goes through here, so the
     /// fingerprint that makes reconciliation possible is never something a caller could
     /// forget to set.
