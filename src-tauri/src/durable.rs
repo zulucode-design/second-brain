@@ -108,24 +108,78 @@ fn stage(
     fill_in: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let temporary = path.with_file_name(temporary_name());
-    fill_in(&temporary)
+    let new = fill_in(&temporary)
         .and_then(|()| match name {
-            Name::Any => atomic_replace(&temporary, path),
-            Name::Free => publish_new(&temporary, path),
+            Name::Any => atomic_replace(&temporary, path).map(|()| None),
+            Name::Free => {
+                let new = AsItWas::of(&temporary)?;
+                publish_new(&temporary, path).map(|()| Some(new))
+            }
         })
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&temporary);
         })?;
-    match (name, sync_folder_of(path)) {
+    match (new, sync_folder_of(path)) {
         // The old file is gone, so nothing may be reported as failed.
-        (Name::Any, Err(error)) => {
+        (None, Err(error)) => {
             log::warn!("A power cut may undo the last change of {path:?}: {error}");
             Ok(())
         }
-        (Name::Free, synced) => synced.inspect_err(|_| {
-            let _ = std::fs::remove_file(path);
-        }),
-        (Name::Any, Ok(())) => Ok(()),
+        (Some(new), Err(error)) => Err(undone(path, error, new.remove(path))),
+        (_, Ok(())) => Ok(()),
+    }
+}
+
+/// A file that the app made, as it was then: to take it back after a failure, but only while no
+/// other program has changed it.
+// shortcut: a change that keeps the length, within one tick of the clock of the filesystem, is not
+// seen. The bytes would have to be kept to see it.
+#[derive(PartialEq)]
+pub struct AsItWas {
+    /// Open, so that no other file can get its number.
+    identity: same_file::Handle,
+    length: u64,
+    modified: std::time::SystemTime,
+}
+
+impl AsItWas {
+    pub fn of(path: &Path) -> std::io::Result<Self> {
+        let identity = same_file::Handle::from_path(path)?;
+        let metadata = identity.as_file().metadata()?;
+        Ok(Self {
+            identity,
+            length: metadata.len(),
+            modified: metadata.modified()?,
+        })
+    }
+
+    /// Remove the file. An error says why it stays.
+    pub fn remove(self, path: &Path) -> std::io::Result<()> {
+        let is_file = match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            found => found?.is_file(),
+        };
+        if !is_file || Self::of(path)? != self {
+            return Err(std::io::Error::other("another program changed it"));
+        }
+        // Windows keeps the name of a file that is open.
+        drop(self);
+        std::fs::remove_file(path)
+    }
+}
+
+/// The error of a failed step, which also names the file at `path` if that could not be taken back.
+pub fn undone(
+    path: &Path,
+    error: std::io::Error,
+    taken_back: std::io::Result<()>,
+) -> std::io::Error {
+    match taken_back {
+        Ok(()) => error,
+        Err(why) => std::io::Error::new(
+            error.kind(),
+            format!("{error}; {} stays: {why}", path.display()),
+        ),
     }
 }
 
@@ -414,13 +468,22 @@ pub fn publish_new(source: &Path, destination: &Path) -> std::io::Result<()> {
 /// Give a file or folder another name or place, and only if that name is free: otherwise this fails
 /// with `AlreadyExists`. `fs::rename` would take the place of a file or of an empty folder.
 ///
-/// After any failure it still has its old name. Unlike with [`publish_new`], that is a name people
+/// After any failure it still has its old name, and the new one only if another program has changed
+/// one of the two meanwhile, which the error says. Unlike with [`publish_new`], that is a name people
 /// know, so a file that cannot give it up has not moved.
 #[cfg(not(windows))]
 pub fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
     if name_new(source, destination)? {
-        std::fs::remove_file(source).inspect_err(|_| {
-            let _ = std::fs::remove_file(destination);
+        std::fs::remove_file(source).map_err(|error| {
+            use std::os::unix::fs::MetadataExt;
+            let file = |path| std::fs::symlink_metadata(path).map(|file| (file.dev(), file.ino()));
+            let taken_back = match (file(source), file(destination)) {
+                // Two names of one file, so nothing goes with this one.
+                (Ok(one), Ok(other)) if one == other => std::fs::remove_file(destination),
+                (_, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err(std::io::Error::other("another program changed one of them")),
+            };
+            undone(destination, error, taken_back)
         })?;
     }
     Ok(())
@@ -584,6 +647,108 @@ pub(crate) mod tests {
         let (said, text, _) = make("b.md", Fault::Error(steps.len()));
         assert!(said.is_err() && text.is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    const THEIRS: &str = "what another program wrote";
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn edit_in_place(path: &Path) {
+        std::fs::write(path, THEIRS).unwrap();
+    }
+
+    /// As an editor or a sync program saves a file.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn edit_by_replacing(path: &Path) {
+        std::fs::remove_file(path).unwrap();
+        std::fs::write(path, THEIRS).unwrap();
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_new_file_is_taken_back_only_while_nobody_has_changed_it() {
+        use crate::fault_sweep::libc_hooks::{watch, Act, Fault};
+        fn note(step: &str) -> Option<std::path::PathBuf> {
+            Some(Path::new(step.strip_prefix("flush folder ")?).join("note.md"))
+        }
+        let nobody = |step: &str| note(step).is_some();
+        let in_place = |step: &str| note(step).inspect(|note| edit_in_place(note)).is_some();
+        let replacing = |step: &str| note(step).inspect(|note| edit_by_replacing(note)).is_some();
+        let cases: [(Act, _); 3] = [
+            (nobody, None),
+            (in_place, Some(THEIRS)),
+            (replacing, Some(THEIRS)),
+        ];
+        for (act, left) in cases {
+            let dir = scratch();
+            let (source, note) = (dir.join("source"), dir.join("note.md"));
+            std::fs::write(&source, "new").unwrap();
+            for make in [
+                |_: &Path, note: &Path| create(note, b"new", &Readers::Default),
+                copy_new,
+            ] {
+                let fault = Fault::MeanwhileFailing(act);
+                let run = watch(std::slice::from_ref(&dir), fault, false, || {
+                    make(&source, &note)
+                });
+                let error = run.result.unwrap_err().to_string();
+                assert_eq!(std::fs::read_to_string(&note).ok().as_deref(), left);
+                let named = format!("{} stays: another program", note.display());
+                assert_eq!(error.contains(&named), left.is_some(), "{error}");
+                assert_eq!(entries(&dir), 1 + usize::from(left.is_some()));
+                let _ = std::fs::remove_file(&note);
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Where a file has both names for a moment, and then cannot give up the first one.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn rename_new_takes_the_new_name_back_only_while_both_are_of_one_file() {
+        use crate::fault_sweep::libc_hooks::{watch, without, Act, Fault};
+        fn files(step: &str) -> Option<(&Path, std::path::PathBuf)> {
+            let old = Path::new(step.strip_prefix("remove ")?);
+            old.ends_with("old.md")
+                .then(|| (old, old.with_file_name("new.md")))
+        }
+        let nobody = |step: &str| files(step).is_some();
+        let in_place = |step: &str| files(step).inspect(|(_, new)| edit_in_place(new)).is_some();
+        let new_one = |step: &str| {
+            files(step)
+                .inspect(|(_, new)| edit_by_replacing(new))
+                .is_some()
+        };
+        let old_one = |step: &str| {
+            files(step)
+                .inspect(|(old, _)| edit_by_replacing(old))
+                .is_some()
+        };
+        let cases: [(Act, _, _); 4] = [
+            (nobody, "text", None),
+            // It is one file, so the edit is there under the old name.
+            (in_place, THEIRS, None),
+            (new_one, "text", Some(THEIRS)),
+            (old_one, THEIRS, Some("text")),
+        ];
+        for (act, at_old, at_new) in cases {
+            let dir = scratch();
+            let (old, new) = (dir.join("old.md"), dir.join("new.md"));
+            std::fs::write(&old, "text").unwrap();
+            let run = without(&["publish"], || {
+                let fault = Fault::MeanwhileFailing(act);
+                watch(std::slice::from_ref(&dir), fault, false, || {
+                    rename_new(&old, &new)
+                })
+            });
+            let error = run.result.unwrap_err().to_string();
+            let read = |path: &Path| std::fs::read_to_string(path).ok();
+            assert_eq!(read(&old).as_deref(), Some(at_old));
+            assert_eq!(read(&new).as_deref(), at_new);
+            let named = format!("{} stays: another program", new.display());
+            assert_eq!(error.contains(&named), at_new.is_some(), "{error}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

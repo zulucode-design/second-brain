@@ -25,6 +25,9 @@ const EINVAL: c_int = 22;
 const ENOSPC: c_int = 28;
 const AT_FDCWD: c_int = -100;
 
+/// What another program does before a step, and whether that step then fails.
+pub type Act = fn(&str) -> bool;
+
 #[derive(Clone, Copy, Debug)]
 pub enum Fault {
     None,
@@ -35,6 +38,8 @@ pub enum Fault {
     Kill(usize),
     /// Another program does this right before each step, which it is told of.
     Meanwhile(fn(&str)),
+    /// As `Meanwhile`, and a step can also fail with an I/O error.
+    MeanwhileFailing(Act),
 }
 
 /// The bytes and the permissions of the files under the watched roots: `None` for a directory.
@@ -237,6 +242,9 @@ fn turn(what: &str, paths: &[Option<PathBuf>]) -> Turn {
                 } else {
                     Turn::Go(true)
                 }
+            }
+            Fault::MeanwhileFailing(act) if act(watch.steps.last().expect("just added")) => {
+                Turn::Fail
             }
             _ if apart => Turn::Refuse(EXDEV),
             _ => Turn::Go(true),
