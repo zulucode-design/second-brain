@@ -37,8 +37,8 @@ function chainStart(code, offset) {
   return at;
 }
 
-// What can stand between a result and its `ok()`. Any other call shows that the entry is no result any more.
-const ON_RESULT = /^\.(ok|as_ref|as_mut|as_deref|inspect|inspect_err|map|map_err|and_then|or_else|or|cloned|copied)\(/;
+// `ok` and every method of the standard `Result` that gives a result back. Any other call shows that the entry is none any more.
+const ON_RESULT = /^\.(ok|and|and_then|as_deref|as_deref_mut|as_mut|as_ref|cloned|copied|flatten|inspect|inspect_err|map|map_err|or|or_else)\(/;
 
 /** Whether the arms of a `match` turn its own `Err(_)` into nothing. An `Err` in a block or a call inside an arm is another one's. */
 function quietArm(arms) {

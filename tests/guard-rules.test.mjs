@@ -310,6 +310,19 @@ test('drop hides the error of its own call, whatever else in it is passed on', (
   }
 });
 
+test('an entry stays a result behind every method that gives one back', () => {
+  for (const walk of ['WalkDir::new(p).into_iter()', 'fs::read_dir(p)?']) {
+    for (const step of ['filter_map', 'map_while']) {
+      for (const method of ['and(Ok(()))', 'and_then(read)', 'as_deref()', 'as_deref_mut()', 'as_mut()', 'as_ref()', 'cloned()', 'copied()', 'flatten()', 'inspect(see)', 'inspect_err(see)', 'map(read)', 'map_err(text)', 'or(other)', 'or_else(again)']) {
+        for (const end of ['e.X.ok()', 'match e.X { Ok(e) => Some(e), Err(_) => None }', 'if let Ok(e) = e.X { Some(e) } else { None }']) {
+          const line = `let n = ${walk}.${step}(|e| ${end.replace('X', method)}).count();`;
+          assert.ok(count('walk-errors-dropped', { [A]: `fn run() {\n    ${line}\n}\n` }) > 0, line);
+        }
+      }
+    }
+  }
+});
+
 // The ordinary ways to write each mistake, and honest code that looks like it.
 const SHAPES = {
   'assign-awaited': ['scripts/a.mjs', ['failure = failure ?? await stop();', 'failure = failure || (await stop());', 'failure ??=\n  await stop();', 'failure = (failure ?? await stop());', 'run.failure = run.failure ?? await stop();',
