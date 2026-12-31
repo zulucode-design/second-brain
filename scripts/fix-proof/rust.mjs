@@ -133,11 +133,14 @@ export const bodyOf = (path, text) => split(path, text).body.map(({ line }) => l
 /**
  * The body with the tests of `text` after it. In Rust the place of an item says nothing, but for a macro: what stands
  * after it can call it, and gets the last one of its name. So a file with one outside its functions and modules is refused.
- * A macro that another macro defines needs no care, as rustc refuses a name that then has two meanings.
+ * A macro that another macro defines needs no care, as rustc refuses a name that then has two meanings. Code that asks
+ * for its own line is refused too.
  */
 export function withTests(path, body, text) {
-  const placed = [text, body].map((each) => maskRust(path, each)).some((code) => [...code.matchAll(/\bmacro_(?:rules|use)\b/g)].some(({ index }) => depthAt(code, index) === 0));
+  const codes = [text, body].map((each) => maskRust(path, each));
+  const placed = codes.some((code) => [...code.matchAll(/\bmacro_(?:rules|use)\b/g)].some(({ index }) => depthAt(code, index) === 0));
   if (placed) throw cannot(path, 'the file has a macro outside its functions and modules, and moving the tests could change which macro is called');
+  if (codes.some((code) => /\b(?:line|column)\s*!\s*[([{]|\bstd\s*::\s*(?:line|column)\b|\bpanic\s*::\s*(?:\{[^}]*\b)?Location\b|\bLocation\s*::\s*caller\b/.test(code))) throw cannot(path, 'the file asks for the line of its own code, and moving the tests changes it');
   return `${body}\n${split(path, text).tests.join('\n')}\n`;
 }
 

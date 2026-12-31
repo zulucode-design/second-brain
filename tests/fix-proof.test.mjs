@@ -663,6 +663,7 @@ test('a fix is not taken out where a Rust test could fail only because code move
   };
   const macro = /macro outside its functions/;
   const hook = /where the hook belongs/;
+  const line = /asks for the line of its own code/;
   // In each the test passes without the fix where it stands, and fails where it would have to go.
   const reasons = [
     refused('tests between two macros', `${value(0)}${value(1)}${add('a - b')}`, `${value(0)}${tests(rustTest('first', 'assert_eq!(value!(), 0);'))}${value(0)}${add('a + b')}`, macro),
@@ -670,6 +671,9 @@ test('a fix is not taken out where a Rust test could fail only because code move
     refused('import between two macros', `${value(0)}${value(1)}${add('a - b')}`, `${value(0)}use value as chosen;\n${value(1)}${add('a + b')}${tests(rustTest('first', 'assert_eq!(super::chosen!(), 0);'))}`, macro),
     refused('macro of the old code', `${value(1)}${add('a - b')}`, `${add('a + b')}${tests(adds)}`, macro),
     refused('macro of a module', `mod help {}\n${add('a - b')}`, `#[macro_use]\nmod help {\n    ${value(0)}}\n${add('a + b')}${tests(adds)}`, macro),
+    refused('line of a test', `pub fn zero() -> i32 {\n    0\n}\n${add('a - b')}`, `${tests(rustTest('own_line', 'assert_eq!(line!(), 5);'))}pub fn zero() -> i32 {\n    0\n}\n${add('a + b')}`, line),
+    refused('line of a new item', add('a - b'), `pub fn source_line() -> u32 { std::line!() }\n${add('a + b')}${tests(rustTest('first', 'assert_eq!(super::source_line(), 1);'))}`, line),
+    refused('line of a caller', add('a - b'), `${tests(rustTest('caller', 'assert_eq!(std::panic::Location::caller().line(), 5);'))}${add('a + b')}`, line),
     ...['3', '9'].map((last) => refused(`hook before ${last}`,
       'pub fn log() -> Vec<u8> {\n    let mut log = vec![];\n    log.push(1);\n    log.push(4);\n    log\n}\n',
       `pub fn log() -> Vec<u8> {\n    let mut log = vec![];\n    log.push(2);\n    #[cfg(test)]\n    log.push(9);\n    log.push(${last});\n    log\n}\n${tests(rustTest('second', 'assert_eq!(super::log()[1], 9);'))}`, hook)),
