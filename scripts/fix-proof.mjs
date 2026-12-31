@@ -39,7 +39,8 @@
 // What a test leaves running is ended before the checkout is used again, also after this tool was killed: on Linux by
 // the home it was given, unless it took another. Elsewhere it may go on. Then a checkout it still uses is not used
 // again, and the run stops or takes another. One that holds nothing there but knows the path of a file in it could
-// still write to that file.
+// still write to that file. No test of this repository starts such a program. This tool guards against an honest slip, and
+// not against a test that is written to escape it: for that the reviewer reads the test it names.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';

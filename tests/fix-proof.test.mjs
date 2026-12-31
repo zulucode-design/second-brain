@@ -585,6 +585,11 @@ test('the Rust tests that may use changed test code are those of its file, or al
   assert.deepEqual(sharing(file('', 'impl Default for super::Vault { fn default() -> Self { Self } }')), [CRATE]);
   assert.deepEqual(sharing(`${file('', 'const N: u8 = 2;')}mod other;\n`), [CRATE]);
   assert.deepEqual(sharing(file('', '', '\n    #[cfg(test)]\n    hook();\n')), [CRATE]);
+  assert.deepEqual(sharing(file('', 'macro_rules! expected { () => { 2 } }')), [CRATE]);
+  const spaced = (text) => file('', `const EXPECTED: &str = "${text}";`);
+  assert.deepEqual(sharingTests('src-tauri/src/vault.rs', spaced('a b'), spaced('ab')), ['vault::tests::one']);
+  const more = file('').replace('}\n}\n', '}\n\n    #[test]\n    fn two() {}\n}\n');
+  assert.deepEqual(sharing(more), []);
   assert.deepEqual(sharing('fn help() {}\n#[test]\nfn two() {}\n', true), ['vault::two']);
 });
 

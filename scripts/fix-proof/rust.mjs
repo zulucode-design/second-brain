@@ -155,19 +155,24 @@ export const CRATE = '*';
  * The tests that may use what a file shares with them, when that differs between two texts of it: helpers, constants
  * and imports beside the tests, and hooks in the shipped code. `whole` says that all of the file is test code. Code
  * that no other file can reach serves the tests of its own file. Any other may serve every test: what is `pub`,
- * a trait of a type, a hook, and all of a file that has modules below it.
+ * a macro, a trait of a type, a hook, and all of a file that has modules below it.
  */
 export function sharingTests(path, now, old, whole) {
+  const without = (text, test) => {
+    const start = text.indexOf(test);
+    return start < 0 ? text : text.slice(0, start).trimEnd() + text.slice(start + test.length);
+  };
   const parts = (text) => {
     const { body, tests } = split(path, text);
     const functions = [...testFunctions(path, text).values()];
-    const beside = functions.reduce((rest, test) => rest.replace(test, () => ''), whole ? text : tests.join('\n'));
+    const beside = functions.reduce((rest, test) => without(rest, test), whole ? text : tests.join('\n'));
     return { beside, hooks: whole ? '' : body.filter(({ holder: inTest }) => inTest !== undefined).map(({ line }) => line).join('\n') };
   };
   const [after, before] = [parts(now), parts(old)];
-  const same = (name) => after[name].replace(/\s+/g, '') === before[name].replace(/\s+/g, '');
+  // To the letter, since a space can be part of a string. Other layout only makes more tests run.
+  const same = (name) => after[name].trim() === before[name].trim();
   if (same('beside') && same('hooks')) return [];
-  const reached = [after.beside, before.beside].some((text) => /\bpub\b|\bimpl\b[^{;]*\bfor\b/.test(text)) || /^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;/m.test(now);
+  const reached = [after.beside, before.beside].some((text) => /\bpub\b|\bmacro_rules\b|\bimpl\b[^{;]*\bfor\b/.test(text)) || /^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;/m.test(now);
   return reached || !same('hooks') ? [CRATE] : [...testFunctions(path, now).keys()];
 }
 
