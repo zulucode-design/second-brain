@@ -5,7 +5,8 @@
 // JavaScript names.
 import { lineAt, rustFiles } from '../source.mjs';
 
-const SYSTEMS = ['linux', 'windows', 'macos'];
+// The two that ADR 0012 supports. What macOS would need holds nothing up.
+const SYSTEMS = ['linux', 'windows'];
 const BASE = 'src-tauri/tauri.conf.json';
 const configOf = (system) => `src-tauri/tauri.${system}.conf.json`;
 // The settings this rule was written for. Read what another one does to a window before you add it.
@@ -36,7 +37,7 @@ export default {
         throw new Error(`${path} cannot be read: ${error.message}`);
       }
     };
-    const paths = [...files.keys()].filter((path) => /^src-tauri\/(?:capabilities\/|tauri[^/]*$)/i.test(path));
+    const paths = [...files.keys()].filter((path) => /^src-tauri\/(?:capabilities\/|tauri[^/]*$)/i.test(path) && path !== configOf('macos'));
     const configs = [BASE, ...SYSTEMS.map(configOf)];
     const windowsOf = new Map(configs.map((path) => {
       const { app } = parsed(path);

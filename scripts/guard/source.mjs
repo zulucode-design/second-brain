@@ -401,24 +401,107 @@ export function hitAt({ path, text, from }, start, end, more = {}) {
   return { path, line: lineAt(text, from[start]), at: from[start], key: shown, text: shown, core: '', ...more };
 }
 
-/** Every place in the files that matches. */
-export const matchHits = (files, pattern) => files.flatMap((file) => [...file.code.matchAll(pattern)].map((match) => hitAt(file, match.index, match.index + match[0].length)));
+/** The file without the given parts of its code. */
+function without({ code, from, ...file }, parts) {
+  const kept = [];
+  let at = 0;
+  for (const [start, end] of parts) { kept.push([at, start]); at = Math.max(at, end); }
+  kept.push([at, code.length]);
+  return { ...file, code: kept.map(([start, end]) => code.slice(start, end)).join(''), from: kept.flatMap(([start, end]) => Array.from(from.slice(start, end))) };
+}
+
+// A block of one expression where a value stands: after `|`, `=`, `(` and `,`, alone in another block, or read on with
+// `.` or `?`. And the `move` of a closure, which says nothing about what the closure does.
+const VALUE = /(?:\bmove ?(?=\|)|(?<=\{)\{([^;{}]+)\}(?=\})|(?<=[|=(,])(?:unsafe ?)?\{([^;{}]+)\}|(?<=[|=(,;{}]|^)(?:async(?: move)? ?\{([^;{}]+)\}\.await\b|(?:unsafe ?)?\{([^;{}]+)\}(?=[.?])))/g;
+
+/** The file with such blocks written as the expression alone. */
+function plain(file) {
+  const parts = [...file.code.matchAll(VALUE)].flatMap((match) => {
+    if (match[0].startsWith('move')) return [[match.index, match.index + match[0].length]];
+    const open = match.index + match[0].indexOf('{');
+    const close = match.index + match[0].lastIndexOf('}');
+    return [[match.index, open + 1], [close, match.index + match[0].length]];
+  });
+  return parts.length ? plain(without(file, parts)) : file;
+}
+
+/** Where the `match`, `if` or `while` begins whose body opens at this offset. `from` is where its surroundings begin. */
+function bodyOf(code, from, at) {
+  let depth = 0;
+  for (let i = at - 1; i >= from; i -= 1) {
+    if (')]}'.includes(code[i])) depth += 1;
+    else if ('([{'.includes(code[i])) depth -= 1;
+    else if (!depth && /[,;]/.test(code[i])) return undefined;
+    else if (!depth && !/[\w.]/.test(code[i - 1] ?? '') && /^(?:match|if|while)\b/.test(code.slice(i, i + 6))) return i;
+  }
+  return undefined;
+}
+
+/** Where the block that opens at this offset ends, with each `else` behind it. */
+function lastBlock(code, at) {
+  let end = closing(code, at);
+  while (/^ ?else\b/.test(code.slice(end, end + 6))) {
+    while (end < code.length && code[end] !== '{') end = /[([]/.test(code[end]) ? closing(code, end) : end + 1;
+    end = closing(code, end);
+  }
+  return end;
+}
+
+/**
+ * The file in parts that hold no block inside a call or a closure: what is around those blocks, so that a chain is one
+ * statement, and the inside of each, read the same way. A `match` or an `if` inside a call is such a part as a whole.
+ */
+function readings(file) {
+  const { code } = file;
+  const parts = [];
+  const open = [];
+  for (let at = 0; at < code.length; at += 1) {
+    if (')]}'.includes(code[at])) open.pop();
+    if (!'([{'.includes(code[at])) continue;
+    const inCall = open.length > 0 && code[open.at(-1)] !== '{';
+    if (code[at] !== '{' || !(inCall || /\|(?:->[\w:<>&', ]+)?$/.test(code.slice(Math.max(0, at - 80), at)))) {
+      open.push(at);
+      continue;
+    }
+    const head = inCall ? bodyOf(code, open.at(-1) + 1, at) : undefined;
+    while (head !== undefined && parts.at(-1)?.cut[0] >= head) parts.pop();
+    const end = head === undefined ? closing(code, at) : lastBlock(code, at);
+    parts.push(head === undefined ? { cut: [at, end], inside: [at + 1, end - 1] } : { cut: [head, end], inside: [head, end] });
+    at = end - 1;
+  }
+  return [without(file, parts.map(({ cut }) => cut)), ...parts.flatMap(({ inside: [start, end] }) => readings(without(file, [[0, start], [end, code.length]])))];
+}
+
+/** What `find` finds in the files: it gets the code of each reading and gives [start, end] pairs. */
+const hitsIn = (files, find) => files.flatMap((file) => readings(plain(file)).flatMap((reading) => find(reading.code)
+  // An edit in a block inside the hit is no part of the hit's own mistake, so the hit stays the old one.
+  .map(([start, end]) => hitAt(reading, start, end, { key: reading.code.slice(start, end) }))).sort((a, b) => a.at - b.at));
+
+const ends = (match) => [match.index, match.index + match[0].length];
+
+/** Every place in the files that matches. `until` gets the end of a match and says where the hit ends, or nothing if it is none. */
+export const matchHits = (files, pattern, until = (code, end) => end) => hitsIn(files, (code) => [...code.matchAll(pattern)].map(ends).map(([start, end]) => [start, until(code, end)]).filter(([, end]) => end));
 
 /** The statements that match, each once. */
-export const statementHits = (files, pattern) => files.flatMap((file) => [...file.code.matchAll(/[^;{}]+[;{}]?/g)]
-  .filter(([statement]) => pattern.test(statement)).map((match) => hitAt(file, match.index, match.index + match[0].length)));
+export const statementHits = (files, pattern) => hitsIn(files, (code) => [...code.matchAll(/[^;{}]+[;{}]?/g)].filter(([statement]) => pattern.test(statement)).map(ends));
 
 /** A rule's scan over shipped Rust, one statement at a time. */
 export const rustStatements = (pattern, skip = () => false) => (files) => statementHits(rustFiles(files).filter(({ path }) => !skip(path)), pattern);
 
-/** Splits at the commas that are not inside brackets. */
-export function splitArguments(text) {
+/** Splits at the commas that are not inside brackets. Between the parameters of a function `<` is a bracket too. */
+export function splitArguments(text, types = false) {
   const parts = [''];
   let depth = 0;
+  let angles = 0;
+  let last = '';
   for (const char of text) {
     if ('([{'.includes(char)) depth += 1;
     if (')]}'.includes(char)) depth -= 1;
-    if (char === ',' && depth === 0) parts.push('');
+    // Inside other brackets it may be a shift, as in `[u8; 1 << 4]`, and nothing is split there anyway.
+    if (types && !depth && char === '<') angles += 1;
+    if (types && !depth && char === '>' && last !== '-') angles -= 1;
+    last = char;
+    if (char === ',' && depth === 0 && angles === 0) parts.push('');
     else parts[parts.length - 1] += char;
   }
   return parts;
@@ -445,14 +528,17 @@ export function rustFunctions(files) {
     for (const match of code.matchAll(/\bfn (\w+)/g)) {
       let open = match.index + match[0].length;
       // The bounds of a type parameter may hold brackets and arrows of their own.
-      for (let depth = 0; open < code.length && (depth || code[open] !== '('); open += 1) depth += code[open] === '<' ? 1 : code[open] === '>' && !/[-=]/.test(code[open - 1]) ? -1 : 0;
+      for (let depth = 0; open < code.length && (depth || code[open] !== '('); open += 1) {
+        if (depth && /[([{]/.test(code[open])) open = closing(code, open) - 1;
+        else depth += code[open] === '<' ? 1 : code[open] === '>' && !/[-=]/.test(code[open - 1]) ? -1 : 0;
+      }
       const afterParameters = closing(code, open);
       let bodyAt = afterParameters;
       while (bodyAt < code.length && !/[{;]/.test(code[bodyAt])) bodyAt = /[([]/.test(code[bodyAt]) ? closing(code, bodyAt) : bodyAt + 1;
       if (code[bodyAt] !== '{') continue;
       let head = match.index;
       while (head > 0 && !/[;{}]/.test(code[head - 1])) head -= 1;
-      const parameters = splitArguments(code.slice(open + 1, afterParameters - 1)).filter(Boolean);
+      const parameters = splitArguments(code.slice(open + 1, afterParameters - 1), true).filter(Boolean);
       functions.push({
         file,
         name: match[1],
