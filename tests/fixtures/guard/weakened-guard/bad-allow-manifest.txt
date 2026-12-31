@@ -1,0 +1,6 @@
+The same lints switched off for the whole crate.
+--- src-tauri/Cargo.toml
+[lints.clippy]
+uninlined_format_args = "allow"
+disallowed_methods = "allow"
+all = { level = "allow", priority = -1 }

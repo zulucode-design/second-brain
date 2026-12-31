@@ -1,0 +1,19 @@
+Fault 1094 with the state fetched in place, as lib.rs does.
+--- src-tauri/src/state.rs
+pub struct AppState {
+    pub config: Mutex<AppConfig>,
+    /// The background pass reading the open vault's new notes, once it has started one.
+    pub catch_up: Mutex<Option<crate::search::catch_up::CatchUp>>,
+    pub semantic_index: Mutex<Option<Arc<SemanticIndex>>>,
+    pub importing: AtomicBool,
+    pub note_mutation: Mutex<()>,
+    pub vault_transition: tokio::sync::Mutex<()>,
+}
+--- src-tauri/src/lib.rs
+fn rerun(app: &AppHandle) {
+    if let Ok(mut slot) = app.state::<AppState>().semantic_index.lock() {
+        if let Ok(config) = app.state::<AppState>().config.lock() {
+            slot.replace(open(&config));
+        }
+    }
+}

@@ -1,0 +1,24 @@
+Fault 1466, before b51f1c1: quitting waited for the note lock while it held the pass, through a mutex passed by reference.
+--- src-tauri/src/state.rs
+pub struct AppState {
+    pub config: Mutex<AppConfig>,
+    /// The background pass reading the open vault's new notes, once it has started one.
+    pub catch_up: Mutex<Option<crate::search::catch_up::CatchUp>>,
+    pub semantic_index: Mutex<Option<Arc<SemanticIndex>>>,
+    pub importing: AtomicBool,
+    pub note_mutation: Mutex<()>,
+    pub vault_transition: tokio::sync::Mutex<()>,
+}
+--- src-tauri/src/commands.rs
+pub(crate) fn end_catch_up_moves(state: &AppState) {
+    if let Ok(Some(pass)) = state.catch_up.lock().as_deref() {
+        pass.end_moves(&state.note_mutation);
+    }
+}
+--- src-tauri/src/search/catch_up.rs
+impl CatchUp {
+    pub fn end_moves(&self, note_mutation: &Mutex<()>) {
+        self.shared.cancelled.store(true, Ordering::SeqCst);
+        drop(note_mutation.lock());
+    }
+}

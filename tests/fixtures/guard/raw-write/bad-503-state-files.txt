@@ -1,0 +1,14 @@
+Fault 503, before c8017b1: an interrupted write destroyed the state file it was replacing.
+--- src-tauri/src/notion/config.rs
+pub fn save_registry(vault_path: &Path, registry: &DatabaseRegistry) -> Result<(), String> {
+    let encoded = serde_json::to_string_pretty(registry).map_err(|error| error.to_string())?;
+    std::fs::write(registry_path(vault_path), encoded)
+        .map_err(|error| format!("Cannot write the Notion database registry: {error}"))
+}
+--- src-tauri/src/machine_local.rs
+fn repair_vault_id(path: &Path) -> Result<String, String> {
+    let replacement = uuid::Uuid::new_v4().to_string();
+    std::fs::write(path, &replacement)
+        .map_err(|error| format!("Could not repair the vault identity: {error}"))?;
+    Ok(replacement)
+}

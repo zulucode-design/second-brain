@@ -1,0 +1,8 @@
+A field whose type does not say whether it holds a lock.
+--- src-tauri/src/state.rs
+pub struct AppState {
+    pub config: Mutex<AppConfig>,
+    pub importing: AtomicBool,
+    pub own_writes: crate::vault::watcher::OwnWrites,
+    pub tray: crate::tray::Tray,
+}

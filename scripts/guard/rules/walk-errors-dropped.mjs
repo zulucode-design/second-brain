@@ -1,0 +1,32 @@
+// Catches a `WalkDir` or a `read_dir`, also one kept under a name, whose errors go through `flatten`, `flat_map`,
+// `filter_map` with `ok`, `map_while`, `if let Ok` or a default, and a failed entry or folder that leads straight to
+// `continue` or `return`.
+// Does not see an error that is only logged before the loop goes on, or a walk that comes back from a helper.
+import { matchHits, rustFiles, statementHits } from '../source.mjs';
+
+const WALK = String.raw`(?:\bWalkDir::new\(|\bread_dir\()`;
+const DROPS = String.raw`\.(?:flatten\(\)|flat_map\(|map_while\(Result::ok\)|filter_map\((?:Result::ok|\|[^|]*\|[^;]*?\.ok\(\))|filter\(\|\w+\|\w+\.is_ok\(\)\))`;
+const names = (code, pattern) => [...new Set([...code.matchAll(pattern)].map((match) => match[1]))];
+
+/** The two patterns for one file, with the names it gives to walks and to their entries. */
+function patterns(code) {
+  const walks = [new RegExp(String.raw`\b(?:let |Ok\()(\w+)(?::[^=;]+)?\)?=(?![^;]*\.(?:collect|count)\b)[^;{}]*${WALK}`, 'g'), /\b(\w+):(?:\w+::)*ReadDir\b/g].flatMap((pattern) => names(code, pattern));
+  const walk = `(?:${WALK}${walks.map((name) => String.raw`|(?<![.\w])${name}\b`).join('')})`;
+  const entries = names(code, new RegExp(String.raw`\bfor (\w+) in [^;{}]*${walk}`, 'g'));
+  const entry = `(?:${['\\w*entry', ...entries].join('|')})`;
+  const read = String.raw`[\w:.]*\bread_dir\([^;{}]*`;
+  const one = String.raw`${entry}(?:\.\w+\(\))*`;
+  return {
+    statement: new RegExp(String.raw`\.filter_map\((?:\|\w+\|\w+\.ok\(\)|Result::ok)\)|${walk}[^;]*${DROPS}|\bread_dir\([^;]*(?:\.ok\(\);|\.unwrap_or(?:_default)?\()|\b(?:if|while) let (?:Some\()?Ok\((?:\w+|Some\(\w+\))\)+=(?:${read}|${one}\{|\w+\.next(?:_entry)?\(\))`),
+    givesUp: new RegExp(String.raw`\blet Ok\(\w+\)=(?:${read}|${one}) ?else\{(?:continue|return(?! Err\b))|\bmatch (?:${read}|${one})\{[^{}]*\bErr\(_\w*\)=>\{?(?:continue|return(?! Err\b))`, 'g'),
+  };
+}
+
+export default {
+  forms: ['error-as-answer/incomplete-walk-taken-as-whole'],
+  say: 'Keep the errors of the walk and tell the caller that it is incomplete. A walk that skipped a folder must not pass for the whole vault.',
+  scan: (files) => rustFiles(files).flatMap((file) => {
+    const { statement, givesUp } = patterns(file.code);
+    return [...statementHits([file], statement), ...matchHits([file], givesUp)];
+  }),
+};

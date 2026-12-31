@@ -171,27 +171,35 @@ fn an_attachment_that_cannot_go_to_the_trash_stays() {
 }
 
 /// Notes that an earlier run left behind, put back with every step failing or being the last, and
-/// then again: each is there once, beside the user's own note of that name.
+/// then again: each is there once, beside the user's own note of that name. One that is that note,
+/// by its ID, is in the trash.
 #[test]
 fn a_rescue_that_is_tried_again_publishes_nothing_twice() {
     const STRANDED: &str = "---\nid: id-Lost\n---\nThe text.\n";
-    const USERS: &str = "---\nid: id-Lost\n---\nThe texT.\n";
+    const USERS: &str = "---\nid: id-Mine\n---\nThe text.\n";
+    const NEWER: &str = "---\nid: id-Lost\n---\nThe texT.\n";
+    const CLAIMED: &str =
+        ".helixnotes/staging/0b5a1f0e-8a57-4a52-9a53-0d4f2a1f7c11/claimed/Lost.md";
     const STAGING: &str = ".helixnotes/staging/0b5a1f0e-8a57-4a52-9a53-0d4f2a1f7c11";
     type Site = (&'static str, &'static str, fn(&Vault));
-    let sites: [Site; 2] = [
+    fn interrupted(vault: &Vault) {
+        vault.write(&format!("{STAGING}/origin"), "Projects/Lost.md\n");
+        vault.write(&format!("{STAGING}/replacement.md"), "not published");
+    }
+    let sites: [Site; 3] = [
         (
             ".helixnotes/unfiled",
             ".helixnotes/relocation-recovery/def/Lost.md",
-            |_| {},
+            |vault| vault.write(".helixnotes/unfiled/Lost.md", USERS),
         ),
-        (
-            "Projects",
-            ".helixnotes/staging/0b5a1f0e-8a57-4a52-9a53-0d4f2a1f7c11/claimed/Lost.md",
-            |vault| {
-                vault.write(&format!("{STAGING}/origin"), "Projects/Lost.md\n");
-                vault.write(&format!("{STAGING}/replacement.md"), "not published");
-            },
-        ),
+        ("Projects", CLAIMED, |vault| {
+            vault.write("Projects/Lost.md", USERS);
+            interrupted(vault);
+        }),
+        (TRASH, CLAIMED, |vault| {
+            vault.write("Projects/Lost.md", NEWER);
+            interrupted(vault);
+        }),
     ];
     let mut said = Vec::new();
     for (folder, stranded, prepare) in sites {
@@ -204,7 +212,6 @@ fn a_rescue_that_is_tried_again_publishes_nothing_twice() {
             let vaults = vaults("rescue");
             let run = |fault| {
                 let vault = vaults();
-                vault.write(&format!("{folder}/Lost.md"), USERS);
                 vault.write(stranded, STRANDED);
                 prepare(&vault);
                 let roots = std::slice::from_ref(&vault.root);
@@ -219,7 +226,18 @@ fn a_rescue_that_is_tried_again_publishes_nothing_twice() {
                 let is_there = |name: &str| {
                     std::fs::read_to_string(vault.at(name)).is_ok_and(|text| text == STRANDED)
                 };
-                let published = is_there(&format!("{folder}/Lost 1.md"));
+                let lost = || {
+                    let entries = std::fs::read_dir(vault.at(folder)).unwrap();
+                    let paths = entries.map(|entry| entry.unwrap().path());
+                    let notes = paths.filter(|path| path.to_string_lossy().ends_with(".md"));
+                    let mut notes: Vec<_> = notes
+                        .filter(|path| path.to_string_lossy().contains("Lost"))
+                        .map(|path| std::fs::read_to_string(path).unwrap())
+                        .collect();
+                    notes.sort();
+                    notes
+                };
+                let published = lost().iter().any(|text| text == STRANDED);
                 assert!(
                     published || is_there(stranded),
                     "{folder}: it is lost with {fault:?} of {:?}",
@@ -233,14 +251,12 @@ fn a_rescue_that_is_tried_again_publishes_nothing_twice() {
                     );
                 }
                 assert!(go(Fault::None).result.is_empty());
-                let mut notes: Vec<_> = std::fs::read_dir(vault.at(folder))
-                    .unwrap()
-                    .map(|entry| entry.unwrap().path())
-                    .filter(|path| path.to_string_lossy().contains("Lost"))
-                    .map(|path| std::fs::read_to_string(path).unwrap())
-                    .collect();
-                notes.sort();
-                assert_eq!(notes, [USERS, STRANDED], "{fault:?} of {:?}", first.steps);
+                let wanted = if folder == TRASH {
+                    vec![STRANDED]
+                } else {
+                    vec![STRANDED, USERS]
+                };
+                assert_eq!(lost(), wanted, "{fault:?} of {:?}", first.steps);
                 assert!(!is_there(stranded));
                 (first.steps.len(), first.result)
             };

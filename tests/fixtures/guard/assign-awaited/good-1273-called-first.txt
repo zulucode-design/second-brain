@@ -1,0 +1,5 @@
+After c4d9939.
+--- scripts/alpha-harness.mjs
+    // Called before `??=`, so an error kept earlier can never skip the teardown (#252).
+    const teardownError = await finishMachine(machine, evidencePath);
+    cleanupError ??= teardownError;

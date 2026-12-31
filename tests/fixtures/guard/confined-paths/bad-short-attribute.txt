@@ -1,0 +1,12 @@
+The attribute under its short name, far above the function.
+--- src-tauri/src/commands.rs
+use tauri::command;
+
+#[command]
+#[allow(clippy::too_many_arguments)]
+// Filler, so that the attribute stands more than two hundred characters above the function it is for.
+// Filler, so that the attribute stands more than two hundred characters above the function it is for.
+// Filler, so that the attribute stands more than two hundred characters above the function it is for.
+pub fn read_note(path: String) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|error| error.to_string())
+}

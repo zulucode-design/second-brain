@@ -1,0 +1,11 @@
+Built by tls.rs, and a client that is not an HTTP one.
+--- src-tauri/src/tls.rs
+pub fn local_client_builder() -> reqwest::ClientBuilder {
+    install_crypto_provider();
+    reqwest::Client::builder().tls_built_in_root_certs(false)
+}
+--- src-tauri/src/notion/commands.rs
+fn connect(token: String) -> Result<NotionClient, String> {
+    let local = crate::tls::local_client_builder().build().map_err(|e| crate::tls::build_failure(&e))?;
+    NotionClient::new(token, local)
+}

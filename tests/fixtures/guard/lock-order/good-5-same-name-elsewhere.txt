@@ -1,0 +1,25 @@
+Another active_vault takes the config lock; the one called here does not.
+--- src-tauri/src/state.rs
+pub struct AppState {
+    pub config: Mutex<AppConfig>,
+    /// The background pass reading the open vault's new notes, once it has started one.
+    pub catch_up: Mutex<Option<crate::search::catch_up::CatchUp>>,
+    pub semantic_index: Mutex<Option<Arc<SemanticIndex>>>,
+    pub importing: AtomicBool,
+    pub note_mutation: Mutex<()>,
+    pub vault_transition: tokio::sync::Mutex<()>,
+}
+--- src-tauri/src/similar_notes.rs
+fn active_vault(config: &AppConfig) -> Option<String> {
+    config.active_vault.clone()
+}
+
+pub(crate) fn rerun(state: &AppState, config: &AppConfig) -> Option<String> {
+    let slot = state.semantic_index.lock().ok()?;
+    let vault = active_vault(config)?;
+    slot.as_ref().map(|_index| vault)
+}
+--- src-tauri/src/history.rs
+fn active_vault(state: &AppState) -> Option<String> {
+    state.config.lock().ok()?.active_vault.clone()
+}

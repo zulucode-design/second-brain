@@ -1,0 +1,10 @@
+The walk hands its errors on.
+--- src-tauri/src/search/mod.rs
+fn rebuild(vault_path: &str) -> Result<(), String> {
+    for entry in WalkDir::new(vault_path) {
+        let entry = entry.map_err(|error| format!("Could not list the vault: {error}"))?;
+        index(entry.path());
+    }
+    let numbers: Vec<u32> = lines.iter().filter_map(|line| line.parse().ok()).collect();
+    Ok(())
+}

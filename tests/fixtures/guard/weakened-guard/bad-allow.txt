@@ -1,0 +1,7 @@
+A lint that guards writes, switched off for one function.
+--- src-tauri/src/vault/import.rs
+#[allow(clippy::disallowed_methods)]
+fn convert(path: &Path) {}
+
+#[expect(clippy::await_holding_lock, reason = "short")]
+async fn send() {}

@@ -1,0 +1,14 @@
+The error is returned, logged or harmless.
+--- src-tauri/src/vault/import.rs
+fn convert(path: &Path, content: String) -> Result<(), String> {
+    crate::durable::replace(path, content.as_bytes(), crate::durable::Mode::Shared)?;
+    if let Err(error) = fs::rename(path, path.with_extension("md")) {
+        log::error!("Could not rename the note: {error}");
+    }
+    // Removing what may already be gone, and telling a window that may be closed.
+    let _ = fs::remove_file(path.with_extension("tmp"));
+    let _ = app.emit("imported", ());
+    // Only the value is dropped here; the error goes on.
+    let _ = update_wikilinks_after_rename(path)?;
+    Ok(())
+}

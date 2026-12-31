@@ -1,0 +1,298 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { loadRules, newHits, samples } from '../scripts/guard/check.mjs';
+import { isScript, mask } from '../scripts/guard/source.mjs';
+
+const rules = await loadRules();
+const count = (id, now, before = {}) => newHits(rules.find((rule) => rule.id === id), new Map(Object.entries(now)), new Map(Object.entries(before))).length;
+const A = 'src-tauri/src/a.rs';
+const B = 'src-tauri/src/b.rs';
+const STATE = { 'src-tauri/src/state.rs': 'pub struct AppState {\n    pub config: Mutex<C>,\n    pub semantic_index: Mutex<S>,\n}\n' };
+
+// Code can be written in many ways that mean the same, and a rule must not depend on which. So every sample
+// is judged again after each of these changes, which work on its tokens and on what stands between them.
+const TOKENS = /"\s*"|'\s*'|`\s*(?:`|\$\{)|\$\{|r#\w+|'\w+|\d[\w.]*|[\w$]+|[=!<>&|?+\-*/%^.:]+|\S/g;
+const IS_WORD = /^[\w$]/;
+const KEYWORDS = /^(?:if|while|for|switch|catch|with|match|pub|return|await|in|else|function|let|async)$/;
+
+/** The tokens of a file. `gap` stands before each, and is free when it holds only space and comments. */
+function tokensOf(path, text) {
+  const tokens = [...mask(path, text).matchAll(TOKENS)].map(({ 0: shown, index }) => ({ text: text.slice(index, index + shown.length), at: index }));
+  tokens.forEach((token, i) => {
+    token.gap = text.slice(i ? tokens[i - 1].at + tokens[i - 1].text.length : 0, token.at);
+    token.free = i > 0 && /^(?:\s|\/\/[^\n]*\n|\/\*[^]*?\*\/)*$/.test(token.gap) && !tokens[i - 1].text.endsWith('${');
+  });
+  return tokens;
+}
+
+/** The token that ends what starts at `from`: the first that `stops` outside any bracket, or -1 before that. */
+function endOf(tokens, from, stops) {
+  let depth = 0;
+  for (let i = from; i < tokens.length; i += 1) {
+    if (!depth && stops(i)) return i;
+    if (/^[([]$|\{$/.test(tokens[i].text)) depth += 1;
+    if (/^[)\]}]$/.test(tokens[i].text) && (depth -= 1) < 0) return -1;
+  }
+  return -1;
+}
+
+// Each changes the tokens or their gaps in place. `rust` tells the language.
+const CHANGES = {
+  'no optional space': (tokens, rust) => tokens.forEach((token, i) => {
+    if (!token.free) return;
+    const before = tokens[i - 1].text;
+    const joins = (IS_WORD.test(before.at(-1)) && IS_WORD.test(token.text)) || (/[=!<>&|?+\-*/%^.:]$/.test(before) && /^[=!<>&|?+\-*/%^.:]/.test(token.text));
+    // Without a semicolon the end of the line may end a statement of a script.
+    token.gap = joins ? ' ' : !rust && token.gap.includes('\n') && !/^[;{(,[=]$/.test(before) ? '\n' : '';
+  }),
+  'more space and line breaks': (tokens, rust) => tokens.forEach((token, i) => {
+    const before = tokens[i - 1]?.text;
+    if (!token.free || (IS_WORD.test(before) && IS_WORD.test(token.text))) return;
+    // Here a script may not break its line, or means something else when it does.
+    token.gap += !rust && (/^(?:return|throw|yield|async|break|continue)$/.test(before) || /^(?:=>|\+\+|--|\/)/.test(token.text)) ? '  ' : '\n  ';
+  }),
+  'a comment between tokens': (tokens) => tokens.forEach((token) => { if (token.free) token.gap += '/* ) ; { */ '; }),
+  'a trailing comma': (tokens, rust) => tokens.forEach((token, i) => {
+    const before = tokens[i - 1];
+    const call = token.text === '(' && (/^[a-zA-Z_$][\w$]*$/.test(before?.text) && !KEYWORDS.test(before.text));
+    const object = token.text === '{' && !rust && token.free && /^[(,=:]$/.test(before.text);
+    if (!call && !object) return;
+    const end = endOf(tokens, i + 1, (at) => /^[)}]$/.test(tokens[at].text));
+    if (end > i + 1 && tokens[end - 1].text !== ',') tokens[end].gap += ',';
+  }),
+  'brackets around the right side': (tokens) => tokens.forEach((token, i) => {
+    if (!/^(?:=|\?\?=|\|\|=|&&=)$/.test(token.text) || !tokens[i + 1]?.free) return;
+    const before = tokens.slice(0, i).map(({ text }) => text);
+    const statement = before.slice(before.findLastIndex((text) => /^[;{}]$/.test(text)) + 1);
+    if (statement.includes('type')) return;
+    const condition = /^(?:if|while)$/.test(statement[0]) || statement.join(' ').startsWith('else if');
+    const end = endOf(tokens, i + 1, (at) => /^[;,]$/.test(tokens[at].text) || (tokens[at].text === 'else' && tokens[at - 1].text !== '}') || (condition && tokens[at].text === '{'));
+    if (end < 0 || tokens[end].text === ',') return;
+    tokens[i + 1].gap += '(';
+    tokens[end].gap += ')';
+  }),
+  'mut on bindings': (tokens, rust) => rust && tokens.forEach((token, i) => {
+    const text = (at) => tokens[i + at]?.text ?? '';
+    const name = /^(?!(?:mut|ref|self|_)$)[a-z_]\w*$/.test(token.text);
+    const bound = text(-1) === 'let' || text(-1) === 'for' || (text(-1) === '(' && /^(?:Ok|Some)$/.test(text(-2)) && text(1) === ')' && /^(?:let|\|)$/.test(text(-3)))
+      || (text(-1) === '|' && text(1) === '|' && /^(?:[(=,]|move)$/.test(text(-2)));
+    const head = tokens.slice(0, i).findLastIndex(({ text: word }) => word === 'fn');
+    const parameter = head >= 0 && text(1) === ':' && /^[(,]$/.test(text(-1)) && endOf(tokens, head + 3, (at) => at === i) === i;
+    if (name && (bound || parameter)) token.text = `mut ${token.text}`;
+  }),
+  'type arguments on a call': (tokens, rust) => rust && tokens.forEach((token, i) => {
+    if (token.text === '(' && /^\w+$/.test(tokens[i - 1]?.text) && /^(?:::|\.)$/.test(tokens[i - 2]?.text)) token.gap += '::<_, Vec<fn() -> u8>, [Vec<u8>; 1 << 3], ([u8; 8 >> 1], u8), { 2 > 1 }>';
+  }),
+  'a method called through ?.': (tokens, rust) => !rust && tokens.forEach((token, i) => {
+    if (token.text !== '.' || tokens[i + 2]?.text !== '(' || /^\d/.test(tokens[i - 1].text)) return;
+    token.text = '?.';
+    tokens[i + 1].text += '?.';
+  }),
+};
+
+const made = new Set();
+
+/** Hands on the files as they are, and once more for each change that applies to them. */
+function each(files, judge) {
+  judge(files, JSON.stringify(files));
+  for (const [name, change] of Object.entries(CHANGES)) {
+    const changed = Object.fromEntries(Object.entries(files).map(([path, text]) => {
+      if (!path.endsWith('.rs') && !isScript(path)) return [path, text];
+      const tokens = tokensOf(path, text);
+      const last = tokens.at(-1);
+      const rest = last ? text.slice(last.at + last.text.length) : text;
+      change(tokens, path.endsWith('.rs'));
+      return [path, tokens.map((token) => token.gap + token.text).join('') + rest];
+    }));
+    if (Object.keys(files).every((path) => files[path] === changed[path])) continue;
+    made.add(name);
+    judge(changed, `${name}: ${JSON.stringify(changed)}`);
+  }
+}
+
+// A check that was never seen to fail is not trusted, so every rule must go red on old code.
+for (const rule of rules) {
+  const all = samples(rule.id);
+
+  test(`${rule.id} has a bad and a good sample`, () => {
+    assert.ok(all.some(({ bad }) => bad));
+    assert.ok(all.some(({ bad }) => !bad));
+  });
+
+  for (const { name, bad, files, base } of all) {
+    test(`${rule.id} ${bad ? 'fails on' : 'accepts'} ${name}, however it is written`, () => {
+      const wanted = newHits(rule, files, base).length;
+      assert.equal(wanted > 0, bad);
+      // Both trees are changed alike: a sample is about the code, not about its layout.
+      const both = Object.fromEntries([...files].map(([path, text]) => [path, text]).concat([...base].map(([path, text]) => [`base:${path}`, text])));
+      each(both, (changed, how) => {
+        const tree = (kept) => new Map(Object.entries(changed).filter(([path]) => path.startsWith('base:') === kept).map(([path, text]) => [path.replace(/^base:/, ''), text]));
+        const hits = newHits(rule, tree(false), tree(true));
+        assert.equal(hits.length, wanted, how);
+        for (const { path, line } of hits) assert.ok(path && line > 0);
+      });
+    });
+  }
+}
+
+test('a name imported as two things in one scope stops the guard, unless nothing uses it', () => {
+  const twice = (body) => ({ [A]: `#[cfg(unix)]\nuse backend::Safe as Http;\n#[cfg(windows)]\nuse reqwest::Client as Http;\nfn open() {\n    ${body}\n}\n` });
+  for (const rule of ['http-client', 'raw-write', 'dropped-error', 'walk-errors-dropped', 'read-becomes-default', 'fixed-sleep', 'confined-paths']) assert.throws(() => count(rule, twice('let client = Http::new();')), /a\.rs:6 cannot be read: `Http` is imported as backend::Safe and as reqwest::Client\. Give the two different names/);
+  assert.equal(count('http-client', twice('let client: Option<Http> = None;')), 0);
+});
+
+test('type arguments hide no code after them, and stop the guard when their end is unclear', () => {
+  const at = (body) => ({ [A]: `fn save() {\n    ${body}\n}\n` });
+  assert.equal(count('raw-write', at('let bytes = from_fn::<_, {1 << 3}, _>(|i| i); fs::write(path, bytes)?; if x > 0 && y > 0 {}')), 1);
+  assert.equal(count('raw-write', at('fs::write::<_, [u8; 1 << 3]>(path, bytes)?;')), 1);
+  for (const open of ['read::<B(c);', 'read::<B; fs::write(path, bytes)?;', 'read::<[u8; 3>(b);', 'read::<u8]>(b);']) assert.throws(() => count('raw-write', at(open)), /a\.rs:\d+ cannot be read: /);
+});
+
+test('a guard counts as held where the scan cannot tell, however it is written', () => {
+  const source = (body, more = '') => `async fn read(state: &AppState) {\n    let config = state.config.lock();\n}\n${more}async fn open(state: &AppState) {\n${body}\n}\n`;
+  const hits = (body, more) => count('lock-order', { ...STATE, [A]: source(body, more) }, STATE);
+  const [slot, config] = ['let slot = state.semantic_index.lock().unwrap();', 'let config = state.config.lock();'];
+  for (const body of [
+    `${slot} if done { drop(slot); } ${config}`, `${slot} if done { drop(slot); return; } ${config}`, `${slot} match done { true => drop(slot), _ => {} } ${config}`,
+    `${slot} if done { let n = slot.map(|one| one.len()); } ${config}`, `${slot} if done { keep(slot); } ${config}`, `${slot} let kept = Kept { slot }; ${config}`,
+    `${slot} done.then(|| drop(slot)); ${config}`, `${slot} let slot = slot.clone(); drop(slot); ${config}`, `${slot} for slot in list { drop(slot); ${config} }`,
+    `${slot} if let Some(slot) = slot.as_ref() { drop(slot); ${config} }`, `${slot} if done { drop(slot); } else { ${config} }`,
+    `let kept = Some(state.semantic_index.lock().unwrap()); ${config}`, `let (a, b) = (state.semantic_index.lock().unwrap(), 1); ${config}`, `let slot = &mut *state.semantic_index.lock().unwrap(); ${config}`,
+    `let part = &state.semantic_index.lock().unwrap().part; ${config}`, `let kept = match state.semantic_index.lock() { Ok(one) => Some(one), Err(_) => None }; ${config}`,
+    `list.push(state.semantic_index.lock().unwrap()); ${config}`, `let kept = state.semantic_index.lock().map(|slot| Kept { slot }); ${config}`, `let slot = { state.semantic_index.lock().unwrap() }; ${config}`,
+    `let later = || { ${config} }; ${slot} later();`, `let later = async { ${config} }; ${slot} later.await;`, `${slot} spawn(state.config.lock().unwrap().clone());`,
+    `${slot} read(state).await;`, 'let pending = read(state);', 'join!(read(state), other());', 'timeout(LIMIT, read(state)).await;', 'return read(state);', 'run(read(state)).await;',
+    'spawn(async move { let pending = read(state); pending.await; });', 'spawn(move || { let pending = read(state); wait(pending); });', 'spawn(name, async move { keep(read(state)); });',
+    `while state.semantic_index.lock().unwrap().iter().any(|x| { x.ok() }) && state.config.lock().unwrap().ok { go(); }`, `if state.semantic_index.lock().unwrap().ok(unsafe { 1 }) && state.config.lock().unwrap().ok { go(); }`,
+    `if state.semantic_index.lock().unwrap().n == { 1 } && state.config.lock().unwrap().ok { go(); }`, `if unsafe { state.semantic_index.lock().unwrap().n } == state.config.lock().unwrap().n { go(); }`,
+    'app.on_event(move |event| { let pending = read(state); pending.await; });', 'spawn(wrap(read(state)));',
+  ]) each({ [A]: source(body) }, (files, how) => assert.ok(count('lock-order', { ...STATE, ...files }, STATE) > 0, how));
+  for (const body of [
+    `${slot} drop(slot); ${config}`, `${slot} if done { drop(slot); ${config} return; }`, `{ ${slot} } ${config}`, `let n = state.semantic_index.lock().unwrap().len(); ${config}`,
+    `let kept = *state.semantic_index.lock().unwrap(); ${config}`, `let n = match state.semantic_index.lock() { Ok(one) => one.len(), Err(_) => 0 }; ${config}`, `let n = count(&state.semantic_index.lock().unwrap()); ${config}`, `let n = state.semantic_index.lock().map(|slot| slot.len()); ${config}`,
+    `let later = || { ${config} }; later(); ${slot}`, `${slot} spawn(move || { ${config} });`, `${slot} Self::spawn(name, async move { ${config} });`,
+    `${slot} tauri::async_runtime::spawn(read(state));`, 'read(state).await;', 'runtime.block_on(read(state));', `if let Ok(slot) = state.semantic_index.lock() { slot.len(); } ${config}`,
+    `if done { state.semantic_index.lock().unwrap().touch() } else { ${config} }`, `let n = { state.semantic_index.lock().unwrap().len() }; ${config}`, `list.map(|x| { state.semantic_index.lock().unwrap().len() }).max(state.config.lock().unwrap().n);`,
+  ]) each({ [A]: source(body) }, (files, how) => assert.equal(count('lock-order', { ...STATE, ...files }, STATE), 0, how));
+  assert.ok(hits(`${slot} runtime.block_on(read(state));`) > 0);
+  // A closure runs where the function calls it, under what that function holds there.
+  const helper = (order) => `fn with_index(state: &AppState, each: impl Fn(&S)) {\n${order}\n}\n`;
+  assert.ok(hits(`with_index(state, |slot| { ${config} });`, helper(`${slot} each(&slot);`)) > 0);
+  assert.equal(hits(`with_index(state, |slot| { ${config} });`, helper(`{ ${slot} } each(&1);`)), 0);
+  // The lock may come in as a parameter, also through a name and through one more function.
+  const given = 'async fn load(config: &Mutex<C>) {\n    let config = config.lock();\n}\nasync fn pass(config: &Mutex<C>) {\n    load(config).await;\n}\n';
+  for (const name of ['load', 'pass']) {
+    for (const body of [`let pending = ${name}(&state.config);`, `let config = &state.config; let pending = ${name}(config);`, `spawn(async move { let pending = ${name}(&state.config); pending.await; });`]) assert.ok(hits(body, given) > 0, body);
+    for (const body of [`${name}(&state.config).await;`, `let config = &state.config; ${name}(config)\n        .await;`, `spawn(name, ${name}(&state.config));`, `spawn(async move { ${name}(&state.config).await; });`]) assert.equal(hits(body, given), 0, body);
+  }
+  // What the scan reads of a function: its parameters behind type bounds, and a body behind an array type.
+  const typed = 'fn count<F: Fn(u8) -> u8>(state: &AppState, each: F) -> [u8; 4] {\n    let config = state.config.lock();\n}\n';
+  assert.ok(hits(`${slot} count(state, each);`, typed) > 0);
+  assert.ok(hits(`${slot} inner::count(state, each);`, `mod inner {\n${typed}}\n`) > 0);
+  assert.ok(count('lock-order', { ...STATE, [A]: `use crate::b as other;\nfn open(state: &AppState) {\n    ${slot}\n    other::count(state, each);\n}\n`, [B]: typed }, STATE) > 0);
+});
+
+// The ordinary ways to write each mistake, and honest code that looks like it.
+const SHAPES = {
+  'assign-awaited': ['scripts/a.mjs', ['failure = failure ?? await stop();', 'failure = failure || (await stop());', 'failure ??=\n  await stop();', 'failure = (failure ?? await stop());', 'run.failure = run.failure ?? await stop();',
+    'errors[name] = errors[name] ?? await stop();', 'failure ??= reasonOf(await stop());'], ['failure = other ?? await stop();', 'const next = await stop(); failure ??= next;']],
+  'confined-paths': [A, ['mut path: String', 'paths: Vec<String>', 'path : Option<std::path::PathBuf>', 'paths: Option<Vec<String>>', 'path: &str', 'path: Option<&\'_ Path>', 'from: String', 'target: String'].map((parameter) => `#[tauri::command]\nfn read(${parameter}) {\n    open();\n}`), ['#[tauri::command]\nfn read(theme: String, folder_id: String) {\n    open();\n}']],
+  'dropped-error': [A, ['_ = fs::write(path, data);', 'let _: Result<(), _> = fs :: rename(a, b);', 'let _=fs::write(path,data);', 'let _ = file.write_all(data);', 'file.sync_all().ok();',
+    'use crate::durable::replace;\nfn a() {\n    let _ = replace(path, data);\n}', 'fs::write(path, data).is_ok();', 'fs::rename(path, to).unwrap_or_default();', 'fs::rename(path, to).unwrap_or(());', 'fs::rename(path, to).unwrap_or_else(|_| ());', 'drop(fs::rename(path, to));', 'match fs::rename(path, to) { Ok(()) => done(), Err(_) => {} }', 'if let Err(_) = fs::rename(path, to) {}', 'if let Ok(()) = fs::rename(path, to) { moved += 1; }', 'let _ = writer.commit();', 'let _ = fs::create_dir_all(path);', 'let _ = fs::set_permissions(path, mode);'], ['let _ = sender.send(1);', 'fs::write(path, data)?;', 'let _ = fs::write(path, data)?;', 'let saved = fs::write(path, data).is_ok();', 'if let Ok(()) = fs::rename(path, to) { moved += 1; } else { failed += 1; }', 'match fs::rename(path, to) { Ok(()) => {} Err(error) => return Err(error) }']],
+  'editor-update-flag': ['src/a.ts', ['e.commands.setContent (html);', 'e.commands\n  .setContent(html);', 'e.commands.setContent(html, { errorOnInvalidContent: emitUpdate });', 'e.commands.setContent(html, { emitUpdate: undefined });', 'e.commands.setContent(html, { parseOptions: { emitUpdate: false } });', 'e.commands.setContent(html, undefined);', 'e.setEditable(true);', 'e.setEditable(true, undefined);', 'e.setEditable (true, );', 'e.setEditable(true, silent);', 'e.commands.setContent(html, { emitUpdate });', 'e.commands.setContent(html, { emitUpdate: quiet });',
+    'e.commands.setContent(html, { emitUpdate: false, ...options });', "e.commands.setContent(html, { emitUpdate: false, 'emitUpdate': true });", 'e.commands.setContent(html, { emitUpdate: false, emitUpdate: undefined });',
+    'const { setContent } = e.commands; setContent(html);', 'e.commands.clearContent();'],
+    ['e.commands.setContent(html, { emitUpdate: false });', 'e.commands.setContent (html, { parseOptions, emitUpdate: false });', 'e.commands.setContent(html, { ...options, emitUpdate: true });', 'e.setEditable(on(1, 2), false);', 'e.commands.clearContent(false);', 'setContentWidth(value);']],
+  'fixed-sleep': ['src-tauri/src/a.rs', ['sleep(Duration::from_millis(50));', 'std::thread::sleep (Duration::from_millis(50));', 'tokio :: time :: sleep(Duration::from_millis(50)).await;', 'use std::thread::sleep as nap; nap(Duration::from_millis(50));', 'thread::park_timeout(Duration::from_millis(50));', 'tokio::time::sleep_until(now() + Duration::from_millis(50)).await;'].map((line) => `#[cfg(test)]\nmod tests {\n    fn waits() { ${line} }\n}`), ['#[cfg(test)]\nmod tests {\n    fn sleep(ms: u64) { wait(ms); }\n}']],
+  'http-client': [A, ['let c = Client :: new();', 'let c = reqwest::blocking::Client::builder ();', 'let c = reqwest::ClientBuilder::new();', 'let r = reqwest::get (url).await?;', 'let c = built.unwrap_or_else(Client::new);',
+    'use reqwest::Client as Http;\nfn a() {\n    let c = Http::new();\n}', 'use reqwest::blocking as http;\nfn a() {\n    let r = http::get(url)?;\n}', 'use reqwest::get;\nfn a() {\n    let r = get(url);\n}', 'let c: Client = Default::default();',
+    'use reqwest::Client as Http;\nfn a() {\n    let c: Http = Default::default();\n}', 'use reqwest::ClientBuilder as Make;\nfn a() {\n    let c: Make = Default::default();\n}',
+    // An import holds in its own scope, and what only tests import is not there in the app.
+    'use reqwest::Client as Http;\nfn a() {\n    use crate::notion::NotionClient as Http;\n    Http::new();\n}\nfn b() {\n    let c = Http::new();\n}',
+    'use reqwest::Client as Http;\n#[cfg(test)]\nuse crate::fake::Fake as Http;\nfn b() {\n    let c = Http::new();\n}'], ['let c = HttpClient::new();', 'use reqwest::Client as Http;\nfn a() {\n    use crate::notion::NotionClient as Http;\n    let c = Http::new();\n}', 'use crate::notion::NotionClient as Client;\nfn a() {\n    let c = Client::new();\n}', 'let c = local_client_builder()?;']],
+  'raw-write': [A, ['std::fs::write (path, data)?;', 'fs\n    ::copy(a, b)?;', 'let f = File::create(path)?;', 'OpenOptions::new().write(true).truncate( true ).open(path)?;',
+    'use std::fs::write;\nfn a() {\n    write(path, data)?;\n}', 'use std::{fs::{self as disk, File as F}, path::Path};\nfn a() {\n    disk::write(path, data)?;\n}', 'use std::fs::File as F;\nfn a() {\n    let f = F::create(path)?;\n}', 'file.set_len(0)?;', 'retry(std::fs::write)?;'], ['let f = File::create_new(path)?;', 'fs::read(path)?;', 'use std::fs::write;', 'fn write(path: &Path) {}\nfn a() {\n    write(path);\n}']],
+  'read-becomes-default': [A, ['let c = fs::read_to_string(path).unwrap_or_else(|_| String::new());', 'let c = serde_json::from_str (&text).ok();',
+    'if let Ok(text) = fs::read_to_string(path) { use_it(text); }', 'let Ok(text) = fs::read_to_string(path) else { return Config::default(); };', 'let c = match fs::read_to_string(path) { Ok(text) => text, Err(_) => String::new() };', 'let c = serde_json::from_str::<Config>(&text).map_or(Config::default(), |c| c);', 'let c = fs::read(path).map_or_else(|_| Vec::new(), |bytes| bytes);', 'let c = serde_json::from_reader(file).unwrap_or_default();'], ['let c = fs::read_to_string(path).unwrap_or_else(|error| report(error));', 'let Ok(text) = fs::read_to_string(path) else { return Err(failed()); };', 'let c = match fs::read(path) { Ok(bytes) => bytes, Err(_) => return Err(failed()) };']],
+  'weakened-guard': [A, ['#[allow (clippy::disallowed_methods)]\nfn save() {}', '#[cfg_attr (test, expect(clippy::all))]\nfn save() {}', '#![allow(unused_must_use)]', '#[allow(clippy::let_underscore_must_use)]\nfn save() {}', '#[allow(clippy::correctness)]\nfn save() {}', '#[allow(clippy::restriction)]\nfn save() {}'], ['#[allow(dead_code)]\nfn save() {}']],
+  'walk-errors-dropped': [A, ['let all = read_dir (path)?.flatten();', 'let Ok(all) = fs::read_dir(path) else { return Vec::new(); };', 'let Ok(entry) = entry else { continue };', 'let kind = match entry.file_type() { Ok(kind) => kind, Err(_) => continue };', 'if let Ok(mut entry) = entry { use_it(entry); }', 'if let Ok(entries) = path.read_dir() { use_all(entries); }',
+    'let all = fs::read_dir(path)?.flat_map(|e| e);', 'let all = WalkDir::new(path).into_iter().filter_map(|e| Some(e.ok()?.into_path()));', 'let all = WalkDir::new(path).into_iter().map_while(Result::ok);', 'let n = WalkDir::new(path).into_iter().filter(|e| e.is_ok()).count();', 'let entries = fs::read_dir(path)?; for one in entries.flatten() { use_it(one); }', 'fn all(dir: fs::ReadDir) {\n    for one in dir.flatten() {}\n}', 'while let Some(Ok(one)) = walk.next() { use_it(one); }', 'while let Ok(Some(one)) = dir.next_entry().await { use_it(one); }', 'for item in WalkDir::new(path) { if let Ok(item) = item { use_it(item); } }', 'for item in WalkDir::new(path) { let Ok(item) = item else { continue; }; }', 'let n = fs::read_dir(path).map(|dir| dir.count()).unwrap_or(0);', 'let dir = match fs::read_dir(path) { Ok(dir) => dir, Err(_) => return Vec::new() };'],
+    ['let Ok(all) = fs::read_dir(path) else { return Err(failed()); };', 'let Ok(entry) = entry else { complete = false; continue; };', 'let Ok(note) = read_entry(path) else { continue };', 'if let Ok(note) = read_entry(path) { use_it(note); }', 'let paths: Vec<_> = WalkDir::new(path).into_iter().collect::<Result<_, _>>()?; paths.iter().flat_map(tasks);', 'for item in list { if let Ok(item) = item { use_it(item); } }']],
+};
+for (const [rule, [path, bad, good]] of Object.entries(SHAPES)) {
+  test(`${rule} knows the ordinary ways to write its mistake`, () => {
+    for (const body of bad) {
+      const wanted = count(rule, { [path]: `${body}\n` });
+      assert.ok(wanted > 0, body);
+      each({ [path]: `${body}\n` }, (files, how) => assert.equal(count(rule, files), wanted, how));
+    }
+    for (const body of good) each({ [path]: `${body}\n` }, (files, how) => assert.equal(count(rule, files), 0, how));
+  });
+}
+
+test('fixed-sleep knows the ways a script waits', () => {
+  for (const [body, wanted] of [
+    ['await new Promise((resolve) => setTimeout(() => resolve(true), 50));', 1], ['await new Promise((resolve) => { setTimeout(() => { resolve(); }, 50); });', 1],
+    ["import { setTimeout as pause } from 'node:timers/promises';\nawait pause(50);", 1], ['const pause = (ms) => new Promise((done) => setTimeout(done, ms));\nawait pause(50);', 1],
+    ['function pause(ms) {\n  return new Promise((done) => setTimeout(done, ms));\n}\nawait pause(50);', 1], ['Atomics.wait(view, 0, 0, 50);', 1],
+    ['const limit = setTimeout(() => reject(late), 5000);', 0], ['const pause = (ms) => new Promise((done) => setTimeout(done, ms));\nwhile (!ready()) await pause(50);', 0],
+  ]) assert.equal(count('fixed-sleep', { 'tests/a.test.mjs': body }), wanted, body);
+});
+
+test('weakened-guard knows the ways to switch a lint off outside Rust', () => {
+  for (const line of ["disallowed_methods = 'allow'", '"disallowed_methods" = "allow"', '[lints.clippy.disallowed_methods]\nlevel = "allow"', '[lints]\nclippy.disallowed_methods = "allow"', '[lints.rust]\nunused_must_use = "allow"']) {
+    assert.equal(count('weakened-guard', { 'src-tauri/Cargo.toml': `[lints.clippy]\n${line}\n` }), 1, line);
+  }
+  for (const line of ['uninlined_format_args = "allow"', 'disallowed_methods = "warn"']) assert.equal(count('weakened-guard', { 'src-tauri/Cargo.toml': `[lints.clippy]\n${line}\n` }), 0, line);
+  assert.equal(count('weakened-guard', { 'scripts/lint-rust.mjs': "['clippy', '--', '-D', 'warnings', '-A', 'clippy::disallowed_methods']" }), 1);
+  assert.equal(count('weakened-guard', { 'src-tauri/.cargo/config.toml': 'rustflags = ["-Aclippy::all"]' }), 1);
+  assert.equal(count('weakened-guard', { '.github/workflows/verify.yml': 'run: cargo clippy -- -A warnings' }), 1);
+});
+
+test('personal-data knows a user, a machine and a token in other shapes', () => {
+  // Put together here, so that this file holds none of them.
+  for (const [text, wanted] of [
+    ['maria' + '@fedora:~$ ls', 1], ['/run/media/' + 'maria/disk', 1], ['~/.claude/projects/-home-' + 'maria-Desktop', 1], ['file:///home%2F' + 'maria', 1], ['fd7a:115c:a1e0:' + ':1234', 1],
+    ['ghp_' + 'a1b2c3d4e5'.repeat(3), 1], ['ntn_' + 'a1b2c3d4e5'.repeat(3), 1], ['MFZWI3D-BONSGYC-YLTMRWG-C43ENR5-' + 'QXGZDMM-FZWI3DP-BONSGYY-LTMRWAD', 1],
+    ['git@github.com:zulucode-design/x', 0], ['user@host:~$ ls', 0], ['AAAAAAA-BBBBBBB-CCCCCCC-DDDDDDD-EEEEEEE-FFFFFFF-GGGGGGG-HHHHHHH', 0], ['fd7a:115c:a1e0::/48', 0],
+  ]) assert.equal(count('personal-data', { 'docs/a.md': text }), wanted, text);
+});
+
+test('a call that could run several functions is judged by the worst of them', () => {
+  const [checks, reads] = ['pub fn read(path: String) {\n    ensure_note_path(path)\n}\n', 'pub fn read(path: String) {\n    fs::read(path)\n}\n'];
+  const command = (call, use = '') => `${use}#[tauri::command]\npub fn show(path: String) {\n    ${call}\n}\n`;
+  const [CHILD, MOD, LIB] = ['src-tauri/src/vault/child.rs', 'src-tauri/src/vault/mod.rs', 'src-tauri/src/lib.rs'];
+  for (const [files, wanted] of [
+    [{ [CHILD]: command('super::read(path)') + checks, [MOD]: reads }, 1], [{ [CHILD]: command('crate::read(path)') + checks, [LIB]: reads }, 1],
+    [{ [CHILD]: command('load(path)', 'use crate::vault::read as load;\n'), [MOD]: reads, [A]: checks.replace('read', 'load') }, 1],
+    [{ [CHILD]: command('fs::read(path)'), [A]: checks }, 1], [{ [CHILD]: command('super::read(path)') + checks, [MOD]: checks }, 0],
+    [{ [CHILD]: command('read(path)') + checks, [MOD]: reads }, 0], [{ [CHILD]: command('ops::read(path)', 'use crate::vault as ops;\n'), [MOD]: checks, [A]: reads }, 0],
+  ]) each(files, (changed, how) => assert.equal(count('confined-paths', changed), wanted, how));
+  const locks = 'pub fn read(state: &AppState) {\n    let config = state.config.lock();\n}\n';
+  const open = (call, use = '') => `${use}fn open(state: &AppState) {\n    let slot = state.semantic_index.lock().unwrap();\n    ${call}\n}\n`;
+  for (const files of [
+    { [CHILD]: `${open('super::read(state);')}fn read(state: &AppState) {}\n`, [MOD]: locks }, { [CHILD]: `${open('crate::read(state);')}fn read(state: &AppState) {}\n`, [LIB]: locks },
+    { [CHILD]: open('load(state);', 'use crate::vault::read as load;\n'), [MOD]: locks, [A]: 'fn load(state: &AppState) {}\n' },
+  ]) each(files, (changed, how) => assert.equal(count('lock-order', { ...STATE, ...changed }, STATE), 1, how));
+});
+
+test('windows-declared reports what it does not understand, and an exception names it', () => {
+  const main = { label: 'main' };
+  const capture = { label: 'capture', visible: false };
+  const config = (windows, app = {}) => JSON.stringify({ app: { windows, ...app } });
+  const good = { 'src-tauri/tauri.conf.json': config([main, capture]), 'src-tauri/capabilities/a.json': JSON.stringify({ identifier: 'a', windows: ['main', 'capture'], permissions: ['core:default', 'core:window:allow-hide'] }) };
+  const capability = (more) => ({ 'src-tauri/capabilities/a.json': JSON.stringify({ ...JSON.parse(good['src-tauri/capabilities/a.json']), ...more }) });
+  assert.equal(count('windows-declared', good), 0);
+  for (const change of [
+    { 'src-tauri/tauri.linux.conf.json': config([main, capture], { security: { capabilities: ['a'] } }) }, { 'src-tauri/tauri.linux.conf.json': config([main, { ...capture, create: false }]) }, { 'src-tauri/tauri.linux.conf.json': config([main, { ...capture, url: 'https://example.com' }]) },
+    { 'src-tauri/tauri.conf.json': config([main, capture], { withGlobalTauri: true }) }, { 'src-tauri/tauri.sidecar.conf.json': config([main]) }, { 'src-tauri/Tauri.toml': '[app]' }, { 'src-tauri/tauri.linux.conf.json5': '{}' },
+    capability({ local: false }), capability({ remote: {} }), capability({ webviews: ['main'] }), capability({ permissions: ['core:window:allow-hide', 'core:window:deny-hide'] }), capability({ permissions: ['core:window:allow-hide', { identifier: 'fs:scope' }] }),
+    { 'src-tauri/capabilities/b.toml': 'identifier = "b"' }, { 'src-tauri/capabilities/b.json': JSON.stringify({ capabilities: [] }) },
+  ]) assert.equal(count('windows-declared', { ...good, ...change }), 1, JSON.stringify(change));
+  assert.equal(count('windows-declared', { ...good, ...capability({ local: true }), 'scripts/guard.mjs': '// guard-allow windows-declared: src-tauri/capabilities/a.json the capability setting local: true is its default\n' }), 0);
+  for (const code of ['WindowBuilder::new(app, "about")', 'WebviewWindow::builder(app, "about", url)', 'app.get_window("about")', 'use tauri::WebviewWindowBuilder as Builder;\nfn a() {\n    Builder::new(app, "about", url);\n}']) assert.equal(count('windows-declared', { ...good, [A]: code }), 3, code);
+});
+
+test('each change was made to some sample', () => {
+  assert.deepEqual(Object.keys(CHANGES).filter((name) => !made.has(name)), []);
+});

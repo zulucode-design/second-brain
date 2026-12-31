@@ -1,0 +1,15 @@
+The same window as 8befb58 has it, on all three systems.
+--- src-tauri/tauri.conf.json
+{ "app": { "windows": [{ "title": "Second Brain", "label": "main" }] } }
+--- src-tauri/tauri.linux.conf.json
+{ "app": { "windows": [{ "label": "main" }, { "title": "Quick capture", "label": "capture", "url": "/capture", "visible": false }] } }
+--- src-tauri/tauri.windows.conf.json
+{ "app": { "windows": [{ "label": "main" }, { "title": "Quick capture", "label": "capture", "url": "/capture", "visible": false }] } }
+--- src-tauri/tauri.macos.conf.json
+{ "app": { "windows": [{ "label": "main" }, { "title": "Quick capture", "label": "capture", "url": "/capture", "visible": false }] } }
+--- src-tauri/capabilities/default.json
+{ "identifier": "default", "windows": ["main"], "permissions": ["core:default"] }
+--- src-tauri/capabilities/capture.json
+{ "identifier": "capture", "platforms": ["linux", "windows", "macOS"], "windows": ["capture"], "permissions": ["core:event:default", "core:window:allow-hide"] }
+--- src-tauri/src/hotkey/mod.rs
+pub const WINDOW_LABEL: &str = "capture";

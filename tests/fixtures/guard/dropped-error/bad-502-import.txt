@@ -1,0 +1,8 @@
+Fault 502, before 8a836cc: a file counted as converted although writing it failed.
+--- src-tauri/src/vault/import.rs
+fn convert(path: &Path, content: String, changed: bool, result: &mut ImportResult) {
+    if changed {
+        let _ = crate::durable::replace(path, content.as_bytes(), crate::durable::Mode::Shared);
+        result.files_converted += 1;
+    }
+}

@@ -1,0 +1,5 @@
+Fault class of 843. The words of a test's name are no loop around it.
+--- tests/a.test.mjs
+test(`waits for a reply; it's in a loop {`, async () => {
+  await new Promise((resolve) => setTimeout(resolve, 500));
+});

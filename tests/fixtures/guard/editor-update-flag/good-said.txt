@@ -1,0 +1,7 @@
+Each call says whether it is an edit.
+--- src/lib/utils/editor-updates.ts
+export function loadContent(editor: Editor, content: string) {
+	editor.commands.setContent(content, { emitUpdate: false });
+	editor.setEditable(!readOnly && !busy(1, 2), false);
+	// setContent(content) alone would report an edit.
+}

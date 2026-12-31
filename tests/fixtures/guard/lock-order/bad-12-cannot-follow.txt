@@ -1,0 +1,18 @@
+A mutex stored for later: the scan cannot say when it is taken, so it says so.
+--- src-tauri/src/state.rs
+pub struct AppState {
+    pub config: Mutex<AppConfig>,
+    /// The background pass reading the open vault's new notes, once it has started one.
+    pub catch_up: Mutex<Option<crate::search::catch_up::CatchUp>>,
+    pub semantic_index: Mutex<Option<Arc<SemanticIndex>>>,
+    pub importing: AtomicBool,
+    pub note_mutation: Mutex<()>,
+    pub vault_transition: tokio::sync::Mutex<()>,
+}
+--- src-tauri/src/commands.rs
+fn start_pass(state: &AppState) -> Pass<'_> {
+    Pass {
+        gate: &state.note_mutation,
+        cancelled: false,
+    }
+}
