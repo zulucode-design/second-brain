@@ -193,6 +193,9 @@ impl Drop for Unfinished {
 }
 
 /// Remove an archive, and its record once the archive is gone for sure.
+///
+/// It goes by its name alone. The name is hidden and has an id that this app made for one backup, so no
+/// other program has a file of its own there. A copy that sync puts back under it is the same archive.
 fn clear_unfinished(archive: &Path, record: &Path) {
     let gone = match fs::symlink_metadata(archive) {
         Ok(found) => !found.is_file() || fs::remove_file(archive).is_ok(),
