@@ -11,9 +11,8 @@
 //
 // Each fix is checked out in a temporary folder, twice or more. Of the tests its commit changed, one must pass there
 // and fail on an assertion once every file that is not a test is as it was before the fix. The others may do as they
-// like. The tests of a changed Rust file stand below its code both times, and all else in it that has to move also
-// moves both times. In Rust any panic counts, that of an `unwrap` in the test too. When a fix adds a file, that test
-// must also fail with the file there. When the tests need something the fix added, they run once more with the new files
+// like. In Rust any panic counts, that of an `unwrap` in the test too. When a fix adds a file, that test must also
+// fail with the file there. When the tests need something the fix added, they run once more with the new files
 // and items in place but unused, so that a fix is still proven by the code that was there before. When all this
 // shows nothing and the commit also changed what tests share, such as a helper, a constant or a sample, every test
 // that may use it runs: those of the file, or all of them. Rust builds go to CARGO_TARGET_DIR or src-tauri/target, as
@@ -50,7 +49,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { Checkout, HOME_FOLDERS, run, wasInterrupted } from './fix-proof/checkout.mjs';
-import { bodies, bodyOf, buildErrors, changedTests, CRATE, isTestFile, markTestModules, readResults, sharingTests, testFunctions, withTests, withoutBroken } from './fix-proof/rust.mjs';
+import { bodyOf, buildErrors, changedTests, CRATE, isTestFile, markTestModules, oldBody, readResults, sharingTests, testFunctions, withTests, withoutBroken } from './fix-proof/rust.mjs';
 import { missingImport, withoutImport } from './fix-proof/script.mjs';
 import { commit, git } from './guard/tree.mjs';
 
@@ -178,13 +177,12 @@ function shippedChanges(folder, changes, keep) {
   return changes.filter(({ path, old, test }) => !test && !isDocument(path) && !(old === null && (keep === 'all' || (keep && !isRust(path))))).map((change) => {
     if (!isRust(change.path) || !change.old || !change.now) return { ...change, differs: true };
     const now = lf(change.now);
-    const forms = (items) => bodies(change.path, now, lf(change.old), diffIn(folder), items);
-    const [{ fixed, plain: body }, { fixed: same, plain }] = [forms(keep === 'all'), forms(false)];
-    return { ...change, body, fixed, differs: plain !== same };
+    const body = oldBody(change.path, now, lf(change.old), diffIn(folder), keep === 'all');
+    return { ...change, body, differs: body !== bodyOf(change.path, now) };
   }).filter(({ differs }) => differs);
 }
 
-/** Takes the fix out of the checkout of `prover`. The tests of a Rust file then follow its code. */
+/** Takes the fix out of the checkout of `prover`. */
 function takeOut(checkout, shipped, prover) {
   const covered = (what) => Object.assign(new Error(`the fix cannot be taken out, because a later commit ${what}`), { kind: 'covered' });
   for (const { path, old, now, oldMode, body } of shipped) {
@@ -381,7 +379,7 @@ const ADVICE = {
   'not-run': 'If the test is for another system, say in the reason where it was seen to fail without the fix.',
   passes: 'The test does not reach the defect. Start it from the state that broke, through the code the app runs. If the fix acts on another system only, say in the reason where the test was seen to fail.',
   'new-only': 'So the test reaches only the new helper, and nothing shows that the app uses it. Test through code that was there before: the command, worker or controller.',
-  broken: 'Make the tests of the commit pass first. If they fail only because they were moved, say so in the reason.',
+  broken: 'Make the tests of the commit pass first.',
   error: 'That is an accident or a missing function, not an assertion. Test through code that was there before. Where the old code throws and must not, assert that with `assert.doesNotThrow` or `assert.doesNotReject`. In Rust, `unwrap` what the test returns now.',
   covered: 'Take the fix out by hand and see the test fail, then say so in the reason.',
 };
@@ -416,26 +414,18 @@ async function prove(checkout, sha, prover) {
       checkout.fill(prover);
       return testEnvironment(checkout.root, checkout.home);
     };
-    // With the fix, a changed Rust file has its code where it stands without the fix, so that only the fix differs.
-    const withFix = (keep) => runTests(checkout, tests, () => {
-      const env = start();
-      takeOut(checkout, shippedChanges(checkout.folder, fix, keep).filter(({ fixed }) => fixed !== undefined).map((change) => ({ ...change, body: change.fixed })), prover);
-      return env;
-    });
-    const rust = shippedChanges(checkout.folder, fix).some(({ fixed }) => fixed !== undefined);
-    const place = `with the fix in place${rust ? ' and the Rust code moved as without it' : ''}`;
-    const kept = await withFix();
+    const kept = await runTests(checkout, tests, start);
     if (kept.stopped === 'packages') throw new Error(`${kept.detail}. Run \`pnpm install\` first`);
     if (kept.stopped) {
-      misses.push(no('broken', `${place}, ${STOPPED[kept.stopped](kept.detail)}`));
+      misses.push(no('broken', `with the fix in place, ${STOPPED[kept.stopped](kept.detail)}`));
       continue;
     }
     // Two tests of one name in one place are told apart by nothing, so both must pass.
-    const passing = (results) => new Set(results.map(({ key }) => key).filter((name) => results.every(({ key, result }) => key !== name || result === 'passed')));
-    const passed = passing(kept.results);
+    const passed = new Set(kept.results.filter(({ result }) => result === 'passed').map(({ key }) => key));
+    for (const { key, result } of kept.results) if (result !== 'passed') passed.delete(key);
     if (!passed.size) {
       const failed = kept.results.find(({ result }) => result === 'failed');
-      misses.push(failed ? no('broken', `${place}, "${failed.name}" fails: ${firstLine(failed.message)}`)
+      misses.push(failed ? no('broken', `with the fix in place, "${failed.name}" fails: ${firstLine(failed.message)}`)
         : kept.results.length ? no('skipped', 'each test it changed is skipped') : no('not-run', `none of the tests it changed runs on ${process.platform}`));
       continue;
     }
@@ -451,18 +441,12 @@ async function prove(checkout, sha, prover) {
         takeOut(checkout, shippedChanges(checkout.folder, fix, keep), prover);
         return env;
       };
-      const outcome = await runTests(checkout, tests, without, Boolean(keep));
-      let result = judge(outcome, passed, keep);
-      if (result.proven && keep === 'all' && rust) {
-        const { results = [] } = await withFix(keep);
-        const again = judge(outcome, passed.intersection(passing(results)), keep);
-        result = again.proven ? again : no('broken', `"${result.test}" fails without the fix, but does not pass with it either once the new Rust items stand at the end of their file`);
-      }
+      const result = judge(await runTests(checkout, tests, without, Boolean(keep)), passed, keep);
       if (result.proven && (keep || !addsFiles)) return result;
       if (result.proven) continue;
       // What still stands in the way with the new items in place says more than their absence.
       miss = keep === 'all' || !miss ? result : miss;
-      if (!['compile', 'import', 'broken'].includes(result.kind)) break;
+      if (!['compile', 'import'].includes(result.kind)) break;
     }
     misses.push(miss);
   }
@@ -537,8 +521,10 @@ async function main() {
         }
       } catch (error) {
         // Such as a file that the guard's reader cannot follow, or a commit without a parent.
-        add('UNCHECKED', { reason: `could not check: ${error.message}` });
-        continue;
+        if (!error.kind) {
+          add('UNCHECKED', { reason: `could not check: ${error.message}` });
+          continue;
+        }
       }
       const misses = [];
       let proof;
