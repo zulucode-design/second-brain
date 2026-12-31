@@ -1,7 +1,9 @@
 // Catches a `WalkDir` or a `read_dir`, also one kept under a name, whose errors go through `flatten`, `flat_map`,
 // `filter_map` with `ok`, `map_while`, `if let Ok` or a default, and a failed entry or folder that leads straight to
 // `continue` or `return`.
-// Does not see an error that is only logged before the loop goes on, or a walk that comes back from a helper.
+// Does not see an error that is only logged before the loop goes on, a walk that comes back from a helper, or an entry
+// that goes through a method or a function which ON_RESULT below does not name: honest code calls those on a name or a
+// path made from the entry, as in `name.parse().ok()`.
 import { closing, hitAt, matchHits, rustFiles, statementHits } from '../source.mjs';
 
 const WALK = String.raw`(?:\bWalkDir::new\(|\bread_dir\()`;
@@ -37,8 +39,8 @@ function chainStart(code, offset) {
   return at;
 }
 
-// `ok` and every method of the standard `Result` that gives a result back. Any other call shows that the entry is none any more.
-const ON_RESULT = /^\.(ok|and|and_then|as_deref|as_deref_mut|as_mut|as_ref|cloned|copied|flatten|inspect|inspect_err|map|map_err|or|or_else)\(/;
+// `ok`, every method of the standard `Result` that gives a result back, and those of common traits that do.
+const ON_RESULT = /^\.(ok|and|and_then|as_deref|as_deref_mut|as_mut|as_ref|cloned|copied|flatten|inspect|inspect_err|map|map_err|or|or_else|clone|to_owned|into|borrow|borrow_mut|max|min)\(/;
 
 /** Whether the arms of a `match` turn its own `Err(_)` into nothing. An `Err` in a block or a call inside an arm is another one's. */
 function quietArm(arms) {
