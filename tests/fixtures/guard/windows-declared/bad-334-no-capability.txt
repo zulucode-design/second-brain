@@ -5,11 +5,9 @@ Fault 334: declared everywhere, but on Windows nothing let the window close itse
 { "app": { "windows": [{ "label": "main" }, { "title": "Quick capture", "label": "capture", "url": "/capture", "visible": false }] } }
 --- src-tauri/tauri.windows.conf.json
 { "app": { "windows": [{ "label": "main" }, { "title": "Quick capture", "label": "capture", "url": "/capture", "visible": false }] } }
---- src-tauri/tauri.macos.conf.json
-{ "app": { "windows": [{ "label": "main" }, { "title": "Quick capture", "label": "capture", "url": "/capture", "visible": false }] } }
 --- src-tauri/capabilities/default.json
 { "identifier": "default", "windows": ["main"], "permissions": ["core:default"] }
 --- src-tauri/capabilities/capture.json
-{ "identifier": "capture", "platforms": ["linux", "macOS"], "windows": ["capture"], "permissions": ["core:event:default", "core:window:allow-hide"] }
+{ "identifier": "capture", "platforms": ["linux"], "windows": ["capture"], "permissions": ["core:event:default", "core:window:allow-hide"] }
 --- src-tauri/src/hotkey/mod.rs
 pub const WINDOW_LABEL: &str = "capture";

@@ -11,7 +11,7 @@ import { callFinder, canonical, closing, lineAt, maskRust, rustFiles, rustFuncti
 
 export const STATE = 'src-tauri/src/state.rs';
 const LOCK_CALLS = 'lock|try_lock|blocking_lock|read|write|try_read|try_write';
-const KEEPS_RESULT = /^\.(ok|map_err|as_deref|as_deref_mut|as_ref|as_mut|filter|or_else)\(/;
+const KEEPS_RESULT = /^\.(ok|ok_or|ok_or_else|map_err|inspect|inspect_err|as_deref|as_deref_mut|as_ref|as_mut|filter|or|or_else)\(/;
 const YIELDS_GUARD = /^\.(unwrap|expect|unwrap_or_else)\(/;
 const CONSUMES_RESULT = /^\.(and_then|map|map_or|map_or_else|is_ok_and|is_some_and)\(/;
 // The marks a walk stops at.

@@ -131,6 +131,10 @@ test('nothing is recorded for code that the steps did not see as it is', (t) => 
   assert.match(taken.verify().stdout, /nothing recorded/, 'an edit taken back before the end');
   assert.deepEqual(taken.records(), []);
 
+  const inOneStep = makeProject(t, { scripts: { check: `${write('two')} && ${write('one')}` } });
+  assert.match(inOneStep.verify().stdout, /nothing recorded/, 'an edit made and taken back during one step');
+  assert.deepEqual(inOneStep.records(), []);
+
   const hidden = makeProject(t);
   for (const [flag, back] of [['--assume-unchanged', '--no-assume-unchanged'], ['--skip-worktree', '--no-skip-worktree']]) {
     hidden.git('update-index', flag, 'src/a.ts');

@@ -411,13 +411,15 @@ export const statementHits = (files, pattern) => files.flatMap((file) => [...fil
 /** A rule's scan over shipped Rust, one statement at a time. */
 export const rustStatements = (pattern, skip = () => false) => (files) => statementHits(rustFiles(files).filter(({ path }) => !skip(path)), pattern);
 
-/** Splits at the commas that are not inside brackets. */
-export function splitArguments(text) {
+/** Splits at the commas that are not inside brackets. Between the parameters of a function `<` is a bracket too. */
+export function splitArguments(text, types = false) {
   const parts = [''];
   let depth = 0;
+  let last = '';
   for (const char of text) {
-    if ('([{'.includes(char)) depth += 1;
-    if (')]}'.includes(char)) depth -= 1;
+    if ('([{'.includes(char) || (types && char === '<')) depth += 1;
+    if (')]}'.includes(char) || (types && char === '>' && last !== '-')) depth -= 1;
+    last = char;
     if (char === ',' && depth === 0) parts.push('');
     else parts[parts.length - 1] += char;
   }
@@ -452,7 +454,7 @@ export function rustFunctions(files) {
       if (code[bodyAt] !== '{') continue;
       let head = match.index;
       while (head > 0 && !/[;{}]/.test(code[head - 1])) head -= 1;
-      const parameters = splitArguments(code.slice(open + 1, afterParameters - 1)).filter(Boolean);
+      const parameters = splitArguments(code.slice(open + 1, afterParameters - 1), true).filter(Boolean);
       functions.push({
         file,
         name: match[1],

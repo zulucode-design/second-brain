@@ -5,8 +5,6 @@ Fault 328, as in 38de30c: the capture window was declared for Linux only, and Wi
 { "app": { "windows": [{ "label": "main" }, { "title": "Quick capture", "label": "capture", "url": "/capture", "visible": false }] } }
 --- src-tauri/tauri.windows.conf.json
 { "app": { "windows": [{ "label": "main" }] } }
---- src-tauri/tauri.macos.conf.json
-{ "app": { "windows": [{ "label": "main" }, { "title": "Quick capture", "label": "capture", "url": "/capture", "visible": false }] } }
 --- src-tauri/capabilities/default.json
 { "identifier": "default", "windows": ["main"], "permissions": ["core:default"] }
 --- src-tauri/capabilities/capture.json

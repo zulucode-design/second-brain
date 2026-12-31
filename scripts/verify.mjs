@@ -13,7 +13,7 @@
 // of the tests that passed, and `--has` compares them with the list as HEAD has it.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
@@ -41,6 +41,12 @@ function readCode() {
 function otherPackages() {
   const installed = 'node_modules/.pnpm/lock.yaml';
   return git('ls-files', 'pnpm-lock.yaml') !== '' && (!existsSync(installed) || readFileSync(installed, 'utf8') !== readFileSync('pnpm-lock.yaml', 'utf8').replace(/\r\n/g, '\n'));
+}
+
+/** When each file of the code and the list of installed packages was last written, so that an edit taken back still shows. */
+function lastWritten() {
+  const files = git('ls-files', '-z', '--full-name', ':/').split('\0').filter((path) => path && !isDocument(path));
+  return [...files, 'node_modules/.pnpm/lock.yaml'].map((path) => `${path} ${statSync(path, { throwIfNoEntry: false })?.ctimeMs}`).join('\n');
 }
 const recordPath = (codehash) => join(resolve(git('rev-parse', '--git-common-dir').trim()), 'sb-verify', `${codehash}-${process.platform}.json`);
 
@@ -110,7 +116,8 @@ async function verify(testsOnly) {
   // CI unpacks the repository without its history. Anywhere else a missing repository is an error.
   const noHistory = !testsOnly && process.env.CI && spawnSync('git', ['rev-parse', '--git-dir']).status !== 0;
   if (noHistory) console.log('verify: guard skipped and nothing recorded, because this CI checkout has no git history. The CI job `guards` runs it.');
-  const code = noHistory || testsOnly ? null : readCode();
+  const written = noHistory || testsOnly ? null : lastWritten();
+  const code = written && readCode();
   const stale = code && otherPackages();
   const steps = [];
   const tests = [];
@@ -124,7 +131,7 @@ async function verify(testsOnly) {
     console.log(`\nverify: ${name}`);
     const { step, output } = await runStep(name, listed);
     steps.push(step);
-    // An edit that is taken back before the end was still in what the steps saw.
+    // An edit that is taken back before the end was still in what the steps saw. A new file that came and went within one step is not seen.
     if (code) { const now = readCode(); changed ||= now.dirty || now.codehash !== code.codehash; }
     if (step.exit !== 0) break;
     if (name.startsWith('test')) tests.push(...passedTests(name, output, listed));
@@ -138,8 +145,8 @@ async function verify(testsOnly) {
     console.log('verify: nothing recorded, because node_modules does not hold the packages of pnpm-lock.yaml. Run `pnpm install` and then this again.');
     return exit;
   }
-  if (code.dirty || changed) {
-    console.log('verify: nothing recorded, because the working tree holds code that HEAD does not. Commit it and run again.');
+  if (code.dirty || changed || lastWritten() !== written) {
+    console.log('verify: nothing recorded, because the working tree holds code that HEAD does not, or a file was written during the run. Commit it and run again.');
     return exit;
   }
   const path = recordPath(code.codehash);

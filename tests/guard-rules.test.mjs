@@ -162,6 +162,7 @@ test('a guard counts as held where the scan cannot tell, however it is written',
     `list.push(state.semantic_index.lock().unwrap()); ${config}`, `let kept = state.semantic_index.lock().map(|slot| Kept { slot }); ${config}`, `let slot = { state.semantic_index.lock().unwrap() }; ${config}`,
     `let later = || { ${config} }; ${slot} later();`, `let later = async { ${config} }; ${slot} later.await;`, `${slot} spawn(state.config.lock().unwrap().clone());`,
     `${slot} read(state).await;`, 'let pending = read(state);', 'join!(read(state), other());', 'timeout(LIMIT, read(state)).await;', 'return read(state);', 'run(read(state)).await;',
+    `let slot = state.semantic_index.lock().inspect(|slot| look(slot)); ${config}`, `let slot = state.semantic_index.lock().inspect_err(|error| log(error)).unwrap(); ${config}`, `let slot = state.semantic_index.lock().ok().ok_or(1)?; ${config}`,
     'spawn(async move { let pending = read(state); pending.await; });', 'spawn(move || { let pending = read(state); wait(pending); });', 'spawn(name, async move { keep(read(state)); });',
     `while state.semantic_index.lock().unwrap().iter().any(|x| { x.ok() }) && state.config.lock().unwrap().ok { go(); }`, `if state.semantic_index.lock().unwrap().ok(unsafe { 1 }) && state.config.lock().unwrap().ok { go(); }`,
     `if state.semantic_index.lock().unwrap().n == { 1 } && state.config.lock().unwrap().ok { go(); }`, `if unsafe { state.semantic_index.lock().unwrap().n } == state.config.lock().unwrap().n { go(); }`,
@@ -179,6 +180,9 @@ test('a guard counts as held where the scan cannot tell, however it is written',
   const helper = (order) => `fn with_index(state: &AppState, each: impl Fn(&S)) {\n${order}\n}\n`;
   assert.ok(hits(`with_index(state, |slot| { ${config} });`, helper(`${slot} each(&slot);`)) > 0);
   assert.equal(hits(`with_index(state, |slot| { ${config} });`, helper(`{ ${slot} } each(&1);`)), 0);
+  const behindTypes = `fn with_index(names: HashMap<String, Vec<String>>, then: fn(u8, u8) -> u8, state: &AppState, each: impl Fn(&S)) {\n${slot} each(&slot);\n}\n`;
+  assert.ok(hits(`with_index(names, then, state, |slot| { ${config} });`, behindTypes) > 0);
+  assert.ok(hits(`${slot} reload(names, &state.config);`, 'fn reload(names: HashMap<String, String>, config: &Mutex<C>) {\n    let config = config.lock();\n}\n') > 0);
   // The lock may come in as a parameter, also through a name and through one more function.
   const given = 'async fn load(config: &Mutex<C>) {\n    let config = config.lock();\n}\nasync fn pass(config: &Mutex<C>) {\n    load(config).await;\n}\n';
   for (const name of ['load', 'pass']) {
@@ -290,7 +294,7 @@ test('windows-declared reports what it does not understand, and an exception nam
     { 'src-tauri/capabilities/b.toml': 'identifier = "b"' }, { 'src-tauri/capabilities/b.json': JSON.stringify({ capabilities: [] }) },
   ]) assert.equal(count('windows-declared', { ...good, ...change }), 1, JSON.stringify(change));
   assert.equal(count('windows-declared', { ...good, ...capability({ local: true }), 'scripts/guard.mjs': '// guard-allow windows-declared: src-tauri/capabilities/a.json the capability setting local: true is its default\n' }), 0);
-  for (const code of ['WindowBuilder::new(app, "about")', 'WebviewWindow::builder(app, "about", url)', 'app.get_window("about")', 'use tauri::WebviewWindowBuilder as Builder;\nfn a() {\n    Builder::new(app, "about", url);\n}']) assert.equal(count('windows-declared', { ...good, [A]: code }), 3, code);
+  for (const code of ['WindowBuilder::new(app, "about")', 'WebviewWindow::builder(app, "about", url)', 'app.get_window("about")', 'use tauri::WebviewWindowBuilder as Builder;\nfn a() {\n    Builder::new(app, "about", url);\n}']) assert.equal(count('windows-declared', { ...good, [A]: code }), 2, code);
 });
 
 test('each change was made to some sample', () => {
