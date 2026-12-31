@@ -983,7 +983,6 @@ fn is_journal(path: &Path) -> bool {
 /// Flush the directory entries the commit renamed. Windows has no directory fsync; NTFS
 /// orders these metadata writes ahead of the write-through journal replace.
 fn persist_renames(journal: &RestoreJournal) -> Result<(), String> {
-    #[cfg(unix)]
     for dir in [
         &journal.vault,
         &journal.vault.join(METADATA_DIR),
@@ -993,13 +992,10 @@ fn persist_renames(journal: &RestoreJournal) -> Result<(), String> {
         &journal.stage.join(METADATA_DIR),
     ] {
         if dir.is_dir() {
-            fs::File::open(dir)
-                .and_then(|handle| handle.sync_all())
+            crate::durable::sync_folder(dir)
                 .map_err(|e| format!("Cannot flush {}: {e}", dir.display()))?;
         }
     }
-    #[cfg(not(unix))]
-    let _ = journal;
     Ok(())
 }
 
@@ -1320,6 +1316,31 @@ mod tests {
             assert_eq!(list_backups(&backups).unwrap().len(), 1);
             fs::remove_dir_all(folder).unwrap();
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_vault_is_backed_up_and_restored_where_folders_have_no_flush() {
+        use crate::fault_sweep::libc_hooks::{watch, without, Fault};
+        let (root, vault, backups, backup) = restore_fixture("no-folder-flush");
+        let run = without(&["flush folder"], || {
+            watch(std::slice::from_ref(&root), Fault::None, false, || {
+                create_backup(vault.to_str().unwrap(), &backups, true)
+                    .map_err(|error| error.to_string())?;
+                restore_backup(vault.to_str().unwrap(), &backups, backup.to_str().unwrap())
+                    .map_err(|error| format!("{error:?}"))
+            })
+        });
+        assert!(run.result.is_ok(), "{:?}", run.result.err());
+        assert_eq!(
+            fs::read_to_string(vault.join("Projects/a.md")).unwrap(),
+            "restored a"
+        );
+        assert!(run
+            .steps
+            .iter()
+            .any(|step| step.starts_with("flush folder ")));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

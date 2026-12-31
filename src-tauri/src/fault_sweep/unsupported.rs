@@ -1,5 +1,6 @@
 //! The commands on filesystems without a rename that never replaces, such as NFS and many FUSE
 //! mounts. A hard link gives a file its new name there, or a plain rename where there are none.
+//! Shared folders of virtual machines have no flush of a folder either.
 
 #![cfg(test)]
 
@@ -11,6 +12,7 @@ use super::sweep::{vaults, Known};
 fn on_each(case: fn(&[Known]), by_link: &[Known]) {
     without(&["publish"], || case(by_link));
     without(&["publish", "link"], || case(&[]));
+    without(&["flush folder"], || case(&[]));
 }
 
 /// The new file is there, and its hidden first name could not be removed.
@@ -108,6 +110,18 @@ fn resolve_sync_conflict_with_the_original() {
         cases::resolve_sync_conflict_with_the_original_with,
         &also_in_trash("One", archived),
     );
+}
+
+/// A move flushes the folders itself, and every sweep opens its vault first.
+#[test]
+fn a_note_moves_where_folders_have_no_flush() {
+    without(&["flush folder"], || {
+        cases::move_note_with(&[]);
+        cases::rename_note_in_place_with(&[]);
+        cases::rename_notebook_with(&[]);
+        cases::delete_notebook();
+        cases::create_version();
+    });
 }
 
 #[test]

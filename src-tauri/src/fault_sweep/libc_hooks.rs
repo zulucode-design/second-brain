@@ -415,7 +415,9 @@ unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: usize) -> is
 unsafe extern "C" fn fsync(fd: c_int) -> c_int {
     let real = real!(fsync: unsafe extern "C" fn(c_int) -> c_int);
     let turn = if WATCHING.get() {
-        turn("flush", &[path_of_fd(fd)])
+        let path = path_of_fd(fd);
+        let is_folder = path.as_deref().is_some_and(Path::is_dir);
+        turn(if is_folder { "flush folder" } else { "flush" }, &[path])
     } else {
         Turn::Go(false)
     };
@@ -426,7 +428,11 @@ unsafe extern "C" fn fsync(fd: c_int) -> c_int {
             done(true);
             0
         }
-        Turn::Fail | Turn::Half | Turn::Refuse(_) => {
+        Turn::Refuse(error) => {
+            set_errno(error);
+            -1
+        }
+        Turn::Fail | Turn::Half => {
             set_errno(EIO);
             -1
         }

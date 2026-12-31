@@ -176,18 +176,28 @@ pub fn chosen_target(path: &Path) -> std::io::Result<std::path::PathBuf> {
     }
 }
 
-/// Make the names in the folder of `path` last. NTFS has no such flush.
-#[cfg(unix)]
+/// Make the names in the folder of `path` last. See [`sync_folder`].
 pub fn sync_folder_of(path: &Path) -> std::io::Result<()> {
     let folder = path
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::File::open(folder)?.sync_all()
+    sync_folder(folder)
 }
 
+/// Make the names in a folder last. Some shared folders of virtual machines have no such flush, and
+/// refusing would leave a vault there without new files.
+#[cfg(unix)]
+pub fn sync_folder(folder: &Path) -> std::io::Result<()> {
+    match std::fs::File::open(folder)?.sync_all() {
+        Err(error) if has_no_such_call(&error) => Ok(()),
+        synced => synced,
+    }
+}
+
+/// Stable Rust has no flush of a folder on Windows. The files in it are always flushed themselves.
 #[cfg(not(unix))]
-pub fn sync_folder_of(_path: &Path) -> std::io::Result<()> {
+pub fn sync_folder(_folder: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -278,18 +288,23 @@ fn name_new(source: &Path, destination: &Path) -> std::io::Result<bool> {
     }
 }
 
-/// Whether the filesystem has no such call. Linux says `EINVAL` for the one-step rename and `EPERM`
-/// for a hard link, also to a folder. Any other error is one that another way must not hide.
+/// Whether the filesystem has no such rename or hard link. For a link, also to a folder, Linux says
+/// `EPERM`. Any other error is one that another way must not hide.
 #[cfg(not(windows))]
 fn is_unsupported(error: &std::io::Error) -> bool {
-    use std::io::ErrorKind::{InvalidInput, Unsupported};
     const EPERM: i32 = 1;
+    has_no_such_call(error) || error.raw_os_error() == Some(EPERM)
+}
+
+/// Whether the filesystem has no such call. Linux says `EINVAL` for the one-step rename and for the
+/// flush of a folder.
+#[cfg(not(windows))]
+fn has_no_such_call(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{InvalidInput, Unsupported};
     // What macOS says, which `ErrorKind` does not know.
     const MACOS_ENOTSUP: i32 = 45;
-    let code = error.raw_os_error();
     matches!(error.kind(), InvalidInput | Unsupported)
-        || code == Some(EPERM)
-        || cfg!(target_os = "macos") && code == Some(MACOS_ENOTSUP)
+        || cfg!(target_os = "macos") && error.raw_os_error() == Some(MACOS_ENOTSUP)
 }
 
 // shortcut: what another program puts under the name between the two steps is replaced, if it is a
@@ -525,6 +540,29 @@ pub(crate) mod tests {
         assert_eq!([1, 22, 38, 95].map(unsupported), [true; 4]);
         // EIO, EACCES, EXDEV, ENOSPC, EROFS
         assert_eq!([5, 13, 18, 28, 30].map(unsupported), [false; 5]);
+    }
+
+    /// As in a shared folder of a virtual machine. An error of the disk is still one.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_new_file_stays_where_its_folder_has_no_flush() {
+        use crate::fault_sweep::libc_hooks::{watch, without, Fault};
+        let dir = scratch();
+        let roots = std::slice::from_ref(&dir);
+        let make = |name: &str, fault| {
+            let path = dir.join(name);
+            let run = watch(roots, fault, false, || {
+                create(&path, b"new", &Readers::Owner)
+            });
+            let said = run.result.map_err(|error| error.kind());
+            (said, std::fs::read(path).ok(), run.steps)
+        };
+        let (said, text, steps) = without(&["flush folder"], || make("a.md", Fault::None));
+        assert_eq!((said, text.as_deref()), (Ok(()), Some(&b"new"[..])));
+        assert!(steps.last().unwrap().starts_with("flush folder "));
+        let (said, text, _) = make("b.md", Fault::Error(steps.len()));
+        assert!(said.is_err() && text.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]

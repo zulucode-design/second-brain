@@ -1,3 +1,4 @@
+use crate::durable::sync_folder as sync_directory;
 use same_file::Handle;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1800,7 +1801,9 @@ fn put_back(vault: &Path, note: &Path, origin: &Path) -> Result<(), String> {
     };
     let name = origin.file_name().ok_or("its name is not known")?;
     rescue_note(note, &home, name)?;
-    let _ = sync_directory(&home);
+    if let Err(error) = sync_directory(&home) {
+        log::warn!("A power cut may undo that a note was put back in {home:?}: {error}");
+    }
     Ok(())
 }
 
@@ -2073,18 +2076,6 @@ fn remove_redundant_file(path: &Path) -> Result<(), String> {
         }
     }
     fs::remove_file(path).map_err(|error| error.to_string())
-}
-
-#[cfg(unix)]
-fn sync_directory(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_directory(_path: &Path) -> io::Result<()> {
-    // Stable Rust has no portable Windows directory-fsync. The destination file itself
-    // is always sync_all'd before the source is claimed.
-    Ok(())
 }
 
 fn digest(bytes: &[u8]) -> [u8; 32] {

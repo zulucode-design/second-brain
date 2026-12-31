@@ -584,7 +584,7 @@ pub fn duplicate_note_with(more: &[Known]) {
 }
 
 #[test]
-fn create_version() {
+pub fn create_version() {
     sweep(
         "create_version",
         |_| {},
@@ -632,7 +632,7 @@ pub fn save_image_with(more: &[Known]) {
 }
 
 #[test]
-fn delete_notebook() {
+pub fn delete_notebook() {
     sweep(
         "delete_notebook",
         |_| {},
