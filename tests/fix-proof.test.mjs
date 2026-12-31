@@ -269,6 +269,51 @@ if (process.env.HANG) test('hangs', () => { writeFileSync('node_modules/started'
   assert.ok(existsSync(started));
 });
 
+test('two runs that see the same dead run do not take its folder from each other', (t) => {
+  const { root, temp, env } = makeRepo(t);
+  // `rival` claims the folder at the moment the other run learns that the owner is gone.
+  const claim = (...rival) => {
+    const code = `import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const rename = fs.renameSync;
+const moved = [];
+fs.renameSync = (from, to) => { rename(from, to); moved.push(from); };
+syncBuiltinESMExports();
+const { Checkout } = await import(${JSON.stringify(new URL('../scripts/fix-proof/checkout.mjs', import.meta.url).href)});
+const kill = process.kill.bind(process);
+let rival = ${JSON.stringify(rival)};
+let held;
+process.kill = (pid, signal) => {
+  try {
+    return kill(pid, signal);
+  } catch (error) {
+    const [code] = rival;
+    rival = [];
+    if (code) held = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8' }).stdout;
+    throw error;
+  }
+};
+const { folder } = new Checkout(process.cwd(), 'race');
+fs.writeFileSync(folder + '/mine', '');
+console.log(JSON.stringify({ folder, moved, rival: held && JSON.parse(held).folder }));
+`;
+    return { code, run: () => {
+      const { stdout, stderr } = spawnSync(process.execPath, ['--input-type=module', '-e', code], { cwd: root, encoding: 'utf8', env });
+      assert.ok(stdout, stderr);
+      return JSON.parse(stdout);
+    } };
+  };
+  // Each of these ends without removing its folder, as a killed run does.
+  const { folder: dead } = claim().run();
+  const { folder, moved, rival } = claim(claim().code).run();
+  assert.equal(rival, dead);
+  assert.notEqual(folder, rival);
+  // Not for a moment either: the rival is at work in there.
+  assert.ok(!moved.includes(rival), 'it moved the folder of the rival');
+  assert.equal(readdirSync(temp).length, 2);
+});
+
 test('a process that a test left running ends with the run', { skip: process.platform === 'win32' && 'nothing links it to the run there' }, async (t) => {
   const { root, commit, prove } = makeRepo(t);
   mkdirSync(join(root, 'node_modules'));

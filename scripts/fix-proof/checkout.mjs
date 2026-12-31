@@ -1,6 +1,7 @@
 // The temporary checkout fix-proof works in, and the programs it runs there.
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { git } from '../guard/tree.mjs';
@@ -58,11 +59,13 @@ const alive = (pid) => {
     return error.code !== 'ESRCH';
   }
 };
+/** The name of the file that says whose a folder is: `owner-<pid>-<uuid>`. */
 const ownerOf = (folder) => {
   try {
-    return Number(readFileSync(join(folder, 'owner'), 'utf8')) || undefined;
-  } catch {
-    return undefined;
+    return readdirSync(folder).find((name) => name.startsWith('owner-'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
   }
 };
 
@@ -78,55 +81,52 @@ function unlock(folder) {
   for (const entry of readdirSync(folder, { withFileTypes: true })) if (entry.isDirectory()) unlock(join(folder, entry.name));
 }
 
-function remove(folder) {
+/** Empties a folder of this tool, but for its owner's file. */
+function empty(folder) {
   // First the link alone, so that nothing below can reach the packages it leads to.
-  const link = join(folder, 'tree', 'node_modules');
   try {
-    unlinkSync(link);
+    unlinkSync(join(folder, 'tree', 'node_modules'));
   } catch (error) {
     if (!['ENOENT', 'ENOTDIR'].includes(error.code)) throw error;
   }
-  if (existsSync(join(folder, 'home'))) unlock(join(folder, 'home'));
-  rmSync(folder, { recursive: true, force: true, maxRetries: 5 });
+  for (const name of readdirSync(folder)) {
+    if (name.startsWith('owner-')) continue;
+    if (name === 'home') unlock(join(folder, name));
+    rmSync(join(folder, name), { recursive: true, force: true, maxRetries: 5 });
+  }
 }
 
 /**
- * A folder of this run. Its path is one of a few that repeat, because cargo keeps separate build
- * files for each path. It shows up with its owner's pid in it, so a folder whose owner is gone was left by
- * a run that was killed.
+ * A folder of this run. Its path is one of a few that repeat, because cargo keeps separate build files for each
+ * path. It shows up with its owner's file in it. A folder whose owner is gone was left by a run that was killed, and
+ * renaming that file to one's own takes it over: only one run can do that, and nothing else is touched before.
  */
 function claimFolder(id) {
   const base = join(realpathSync(tmpdir()), `second-brain-fix-proof-${id}`);
+  const mine = `owner-${process.pid}-${randomUUID()}`;
   const fresh = mkdtempSync(`${base}-new-`);
-  writeFileSync(join(fresh, 'owner'), String(process.pid));
-  const claim = (folder) => {
-    try {
-      renameSync(fresh, folder);
-      return true;
-    } catch (error) {
-      if (!['ENOTEMPTY', 'EEXIST', 'EPERM', 'EACCES'].includes(error.code)) throw error;
-      return false;
-    }
-  };
+  writeFileSync(join(fresh, mine), '');
   for (let slot = 0; slot < 50; slot += 1) {
     const folder = `${base}-${slot}`;
-    if (claim(folder)) return folder;
-    const owner = ownerOf(folder);
-    if (!owner || alive(owner)) continue;
-    const dead = `${fresh}-dead`;
     try {
-      renameSync(folder, dead);
-    } catch {
-      continue;
+      renameSync(fresh, folder);
+      return folder;
+    } catch (error) {
+      if (!['ENOTEMPTY', 'EEXIST', 'EPERM', 'EACCES'].includes(error.code)) throw error;
     }
-    // Another run may have taken the folder over since its owner was read.
-    if (ownerOf(dead) !== owner) renameSync(dead, folder);
-    else {
-      remove(dead);
-      if (claim(folder)) return folder;
+    const owner = ownerOf(folder);
+    if (!owner || alive(Number(owner.split('-')[1]))) continue;
+    try {
+      renameSync(join(folder, owner), join(folder, mine));
+    } catch (error) {
+      if (error.code === 'ENOENT') continue;
+      throw error;
     }
+    rmSync(fresh, { recursive: true });
+    empty(folder);
+    return folder;
   }
-  remove(fresh);
+  rmSync(fresh, { recursive: true });
   throw new Error(`no free folder at ${base}-*`);
 }
 
@@ -140,13 +140,7 @@ export class Checkout {
 
   /** Puts the files of a commit into the folder, beside an empty home. It uses an index of its own and never the user's. */
   fill(sha) {
-    if (existsSync(this.tree)) {
-      const old = join(this.folder, 'old');
-      mkdirSync(old);
-      renameSync(this.tree, join(old, 'tree'));
-      renameSync(this.home, join(old, 'home'));
-      remove(old);
-    }
+    empty(this.folder);
     mkdirSync(this.tree);
     for (const name of Object.values(HOME_FOLDERS)) mkdirSync(join(this.home, name), { recursive: true, mode: 0o700 });
     const env = { ...process.env, GIT_INDEX_FILE: join(this.folder, 'index') };
@@ -160,6 +154,13 @@ export class Checkout {
   }
 
   remove() {
-    remove(this.folder);
+    empty(this.folder);
+    unlinkSync(join(this.folder, ownerOf(this.folder)));
+    try {
+      rmdirSync(this.folder);
+    } catch (error) {
+      // Another run may have moved in the moment it was free.
+      if (!['ENOTEMPTY', 'EEXIST', 'ENOENT'].includes(error.code)) throw error;
+    }
   }
 }
