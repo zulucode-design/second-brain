@@ -133,18 +133,19 @@ export const bodyOf = (path, text) => split(path, text).body.map(({ line }) => l
 // The words that code needs to learn its line, however it spells the rest: the macros under their name or in an import,
 // the place of a caller, a hook that is told of a panic, a trace, and the `line` that such a place or a log record has.
 const OWN_LINE = /\b(?:line|column)\s*!|\buse\s[^;]*\b(?:line|column)\b|(?:::|\.)\s*(?:r#)?(?:line|column)\b|\b(?:caller|set_hook|update_hook|[Bb]acktrace)\b/;
+export const asksForLine = (path, text) => /\b(?:line|column|caller|set_hook|update_hook|[Bb]acktrace)\b/.test(text) && OWN_LINE.test(maskRust(path, text));
 
 /**
  * The body with the tests of `text` after it. In Rust the place of an item says nothing, but for a macro: what stands
  * after it can call it, and gets the last one of its name. So a file with one outside its functions and modules is refused.
- * A macro that another macro defines needs no care, as rustc refuses a name that then has two meanings. Code that asks
- * for its own line is refused too.
+ * A macro that another macro defines needs no care, as rustc refuses a name that then has two meanings. Code that
+ * asked for its own line is refused too. For what is there now `takeOut` looks at every file.
  */
 export function withTests(path, body, text) {
   const codes = [text, body].map((each) => maskRust(path, each));
   const placed = codes.some((code) => [...code.matchAll(/\bmacro_(?:rules|use)\b/g)].some(({ index }) => depthAt(code, index) === 0));
   if (placed) throw cannot(path, 'the file has a macro outside its functions and modules, and moving the tests could change which macro is called');
-  if (codes.some((code) => OWN_LINE.test(code))) throw cannot(path, 'the file asks for the line of its own code, and moving the tests changes it');
+  if (asksForLine(path, body)) throw cannot(path, 'it asked for a line of code, and moving the tests changes that');
   return `${body}\n${split(path, text).tests.join('\n')}\n`;
 }
 

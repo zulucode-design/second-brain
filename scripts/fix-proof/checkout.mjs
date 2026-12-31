@@ -34,8 +34,10 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {
  */
 export async function run(command, args, { cwd, env, limit }) {
   if (interrupted) throw new Error('interrupted');
-  // What still runs with a home beside this one is killed. For the user's own home that would be all they have open.
-  if (!basename(dirname(env.HOME)).startsWith(PREFIX)) throw new Error(`${env.HOME} is no home of a checkout`);
+  // What still runs with a home beside this one is killed. For the user's own home that would be all they have open, and
+  // for the folder of another run what that one started. So the folder must be of this tool and belong to this process.
+  const folder = dirname(env.HOME);
+  if (!basename(folder).startsWith(PREFIX) || !ownerOf(folder)?.startsWith(`owner-${process.pid}-`)) throw new Error(`${env.HOME} is no home of a checkout of this run`);
   const result = await new Promise((done, fail) => {
     const child = spawn(command, args, { cwd, env, detached: !WINDOWS, stdio: ['ignore', 'pipe', 'pipe'] });
     running = child;
@@ -57,7 +59,7 @@ export async function run(command, args, { cwd, env, limit }) {
     if (!WINDOWS) child.on('exit', () => {
       try {
         stop(child);
-        endLeftovers(dirname(env.HOME));
+        endLeftovers(folder);
       } catch (error) {
         fail(error);
       }
@@ -69,8 +71,8 @@ export async function run(command, args, { cwd, env, limit }) {
 }
 
 /**
- * Ends what is still running with a home below `folder`, which only the programs of this tool have: a program that
- * left the group of its test, and all of them after this tool was killed. Only Linux tells the home of a process.
+ * Ends what is still running with a home below `folder`, which belongs to this run alone. Only what was started for that
+ * folder has such a home: a program that left the group of its test, and all of them after this tool was killed. Only Linux tells the home of a process.
  */
 function endLeftovers(folder) {
   if (process.platform !== 'linux') return;

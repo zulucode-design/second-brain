@@ -11,6 +11,8 @@ import { missingImport, withoutImport } from '../scripts/fix-proof/script.mjs';
 const script = fileURLToPath(new URL('../scripts/fix-proof.mjs', import.meta.url));
 
 /** A repository with one commit on origin/main, whose `add` subtracts. */
+// Every program that a test here leaves running on purpose ends by itself after a while, so that none stays when the
+// test, or the run of all tests, is stopped before it can end the program.
 function makeRepo(t) {
   const folder = realpathSync(mkdtempSync(join(tmpdir(), 'second-brain-fix-proof-test-')));
   t.after(() => rmSync(folder, { recursive: true, force: true, maxRetries: 5 }));
@@ -335,7 +337,7 @@ test('an interrupted run stops its tests and removes its folder, and the next ru
   const started = join(root, 'node_modules/started');
   mkdirSync(dirname(started));
   commit('fix: add', { ...PROVEN, 'tests/add.test.mjs': `${testOf('add(1, 2)', 3)}import { writeFileSync } from 'node:fs';
-if (process.env.HANG) test('hangs', () => { writeFileSync('node_modules/started', String(process.pid)); return new Promise(() => setInterval(() => {}, 1000)); });
+if (process.env.HANG) test('hangs', () => { writeFileSync('node_modules/started', String(process.pid)); return new Promise((resolve) => setTimeout(resolve, 120_000)); });
 ` });
   const interrupt = async (signal) => {
     rmSync(started, { force: true });
@@ -434,7 +436,7 @@ test('a process that a test left running ends with the run, also one that left i
   commit('fix: add', { ...PROVEN, 'tests/add.test.mjs': `${testOf('add(1, 2)', 3)}import { spawn } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 for (const detached of [false, true]) {
-  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached });
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120_000)'], { stdio: 'ignore', detached });
   child.unref();
   appendFileSync('node_modules/pids', child.pid + '\\n');
 }
@@ -457,21 +459,43 @@ for (const detached of [false, true]) {
   assert.deepEqual(alive(), []);
 });
 
-test('a program that holds the output and cannot be found does not hold up the limit', () => {
+test('a program that holds the output and cannot be found does not hold up the limit', async (t) => {
+  const folder = mkdtempSync(join(tmpdir(), 'second-brain-fix-proof-test-'));
+  const pidFile = join(folder, 'pid');
+  const holds = () => {
+    try {
+      return process.kill(Number(readFileSync(pidFile, 'utf8')), 0);
+    } catch {
+      return false;
+    }
+  };
+  t.after(async () => {
+    if (holds()) process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL');
+    const deadline = Date.now() + 5_000;
+    while (holds() && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    rmSync(folder, { recursive: true, maxRetries: 5 });
+  });
   const holder = "setTimeout(() => {}, 20_000)";
-  const main = `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(holder)}], { stdio: 'inherit', detached: true, env: {} }).unref()`;
-  const code = `const { run } = await import(${JSON.stringify(new URL('../scripts/fix-proof/checkout.mjs', import.meta.url).href)});
+  const main = `const child = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(holder)}], { stdio: 'inherit', detached: true, env: {} });
+child.unref();
+require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`;
+  const code = `(await import('node:fs')).writeFileSync(${JSON.stringify(join(folder, 'owner-'))} + process.pid + '-test', '');
+const { run } = await import(${JSON.stringify(new URL('../scripts/fix-proof/checkout.mjs', import.meta.url).href)});
 const started = Date.now();
-const { timeout } = await run(process.execPath, ['-e', ${JSON.stringify(main)}], { cwd: '.', env: { ...process.env, HOME: ${JSON.stringify(join(tmpdir(), 'second-brain-fix-proof-none', 'home'))} }, limit: 1_000 });
+const { timeout } = await run(process.execPath, ['-e', ${JSON.stringify(main)}], { cwd: '.', env: { ...process.env, HOME: ${JSON.stringify(join(folder, 'home'))} }, limit: 1_000 });
 console.log(JSON.stringify({ timeout, late: Date.now() - started > 10_000 }));
 process.exit();
 `;
   const { stdout, stderr } = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8' });
   assert.equal(stdout, '{"timeout":true,"late":false}\n', stderr);
+  assert.ok(holds(), 'the program was still there, so the limit did not wait for it');
 });
 
-test('a program never runs with a home that is not of this tool, because all beside that home is killed', (t) => {
-  const folder = mkdtempSync(join(tmpdir(), 'users-'));
+for (const [whose, prefix] of [['that is not of this tool', 'users-'], ['of another run', 'second-brain-fix-proof-test-']]) test(`a program never runs with a home ${whose}, because all beside that home is killed`, (t) => {
+  const folder = mkdtempSync(join(tmpdir(), prefix));
+  writeFileSync(join(folder, `owner-${process.pid}-test`), '');
   t.after(() => rmSync(folder, { recursive: true }));
   const others = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20_000)'], { env: { HOME: join(folder, 'someone') }, stdio: 'ignore' });
   t.after(() => others.kill('SIGKILL'));
@@ -483,7 +507,7 @@ const ended = alive && process.platform === 'linux' && /^State:\\s+Z/m.test((awa
 console.log(JSON.stringify({ outcome, alive: alive && !ended }));
 `;
   const { stdout, stderr } = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8' });
-  assert.deepEqual(JSON.parse(stdout), { outcome: `${join(folder, 'me')} is no home of a checkout`, alive: true }, stderr);
+  assert.deepEqual(JSON.parse(stdout), { outcome: `${join(folder, 'me')} is no home of a checkout of this run`, alive: true }, stderr);
 });
 
 test('on Windows a program that still uses the checkout stops the run, and the next run takes another', { skip: process.platform !== 'win32' && 'the system it is about' }, (t) => {
@@ -493,7 +517,7 @@ test('on Windows a program that still uses the checkout stops the run, and the n
   commit('fix: add', { ...PROVEN, 'tests/add.test.mjs': `${testOf('add(1, 2)', 3)}import { spawn } from 'node:child_process';
 import { existsSync, writeFileSync } from 'node:fs';
 if (!existsSync('node_modules/pid')) {
-  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: true });
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120_000)'], { stdio: 'ignore', detached: true });
   child.unref();
   writeFileSync('node_modules/pid', String(child.pid));
 }
@@ -688,14 +712,15 @@ test('a fix is not taken out where a Rust test could fail only because code move
   const tests = (text) => `#[cfg(test)]\nmod tests {\n${text}}\n`;
   const adds = rustTest('adds', 'assert_eq!(super::add(1, 2), 3);');
   const lib = (text) => ({ 'src-tauri/Cargo.toml': CARGO, 'src-tauri/Cargo.lock': LOCK, 'src-tauri/src/lib.rs': text });
-  const refused = (name, before, after, reason) => {
-    commit(`feat: ${name}`, lib(before));
-    commit(`fix: ${name}`, lib(after));
+  const refused = (name, before, after, reason, help = '') => {
+    const files = (text) => ({ ...lib(text), 'src-tauri/src/help.rs': help });
+    commit(`feat: ${name}`, files(before));
+    commit(`fix: ${name}`, files(after));
     return reason;
   };
   const macro = /macro outside its functions/;
   const hook = /where the hook belongs/;
-  const line = /asks for the line of its own code/;
+  const line = /because src-tauri\/src\/(?:lib|help)\.rs asks for a line of code/;
   // In each the test passes without the fix where it stands, and fails where it would have to go.
   const reasons = [
     refused('tests between two macros', `${value(0)}${value(1)}${add('a - b')}`, `${value(0)}${tests(rustTest('first', 'assert_eq!(value!(), 0);'))}${value(0)}${add('a + b')}`, macro),
@@ -712,6 +737,9 @@ test('a fix is not taken out where a Rust test could fail only because code move
       refused(`line of a test ${index}`, `pub fn zero() -> i32 {\n    0\n}\n${add('a - b')}`, `${tests(`    ${use}${rustTest('own_line', `assert_eq!(${own}, ${use.split('\n').length + 4});`)}`)}pub fn zero() -> i32 {\n    0\n}\n${add('a + b')}`, line),
       refused(`line of a new item ${index}`, add('a - b'), `${use}pub fn source_line() -> u32 { ${own} }\n${add('a + b')}${tests(rustTest('first', `assert_eq!(super::source_line(), ${use.split('\n').length});`))}`, line),
     ]),
+    refused('line from a helper', `mod help;\n${add('a - b')}`, `mod help;\n${tests(rustTest('helped', 'assert_eq!(crate::help::at(), 6);'))}${add('a + b')}`, line, '#[track_caller]\npub fn at() -> u32 {\n    std::panic::Location::caller().line()\n}\n'),
+    refused('line from a macro', `mod help;\n${add('a - b')}`, `mod help;\n${tests(rustTest('helped', 'assert_eq!(crate::at!(), 6);'))}${add('a + b')}`, line, 'mod inner {\n    #[macro_export]\n    macro_rules! at { () => { line!() } }\n}\n'),
+    refused('line in the old code', `pub fn at() -> u32 { line!() }\n${add('a - b')}`, `pub fn at() -> u32 { 1 }\n${add('a + b')}${tests(adds)}`, /asked for a line of code/),
     ...['3', '9'].map((last) => refused(`hook before ${last}`,
       'pub fn log() -> Vec<u8> {\n    let mut log = vec![];\n    log.push(1);\n    log.push(4);\n    log\n}\n',
       `pub fn log() -> Vec<u8> {\n    let mut log = vec![];\n    log.push(2);\n    #[cfg(test)]\n    log.push(9);\n    log.push(${last});\n    log\n}\n${tests(rustTest('second', 'assert_eq!(super::log()[1], 9);'))}`, hook)),
