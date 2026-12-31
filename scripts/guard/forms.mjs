@@ -1,5 +1,5 @@
 // The list of known mistakes: the check that nothing in it is lost, and the guide made from it.
-import { bannedPaths } from './source.mjs';
+import { bannedPaths, mask } from './source.mjs';
 
 export const FORMS = 'docs/agents/defects/forms.json';
 export const CHECKLIST = 'docs/agents/defect-checklist.md';
@@ -16,24 +16,46 @@ function claims(files) {
   }));
 }
 
+const TITLE = /\s*(?:'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)"|`((?:\\.|[^`\\])*)`)/y;
+
+/** The titles of the tests that a Node test file calls, as patterns: `${system}: it holds` stands for any system. */
+const titles = (path, text) => [...mask(path, text).matchAll(/\b(?:test|it)(?:\.\w+)?\(/g)].flatMap((call) => {
+  TITLE.lastIndex = call.index + call[0].length;
+  const [, single, double, template] = TITLE.exec(text) ?? [];
+  if ((single ?? double ?? template) === undefined) return [];
+  const parts = template === undefined ? [single ?? double] : template.split(/\$\{[^}]*\}/);
+  return [new RegExp(`^${parts.map((part) => part.replace(/\\(.)/g, '$1').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.+')}$`, 's')];
+});
+
 /** Whether the form, or the one it was merged into at the end, still stands in the guide. */
 function stands(form, byId) {
   for (let steps = byId.size; steps && form?.merged_into !== undefined; steps -= 1) form = byId.get(form.merged_into);
   return form !== undefined && form.merged_into === undefined;
 }
 
-/** What is wrong with the list, as sentences. */
-export function checkForms(files, base) {
+/**
+ * What is wrong with the list, as sentences. `paths` names every file, also those that were not read.
+ * `past` holds the list as each commit of the branch left it, so what one of them added cannot leave either.
+ */
+export function checkForms(files, base, paths, past = []) {
   const problems = [];
-  if (!files.has(FORMS)) return base.has(FORMS) || files.has('scripts/guard.mjs') ? [`${FORMS} is missing`] : [];
+  if (!files.has(FORMS)) return base.has(FORMS) || past.length || files.has('scripts/guard.mjs') ? [`${FORMS} is missing`] : [];
   const { kinds, forms } = JSON.parse(files.get(FORMS));
   const byId = new Map(forms.map((form) => [form.id, form]));
   const kindIds = new Set(kinds.map(({ id }) => id));
   if (byId.size < forms.length) problems.push(`an id is listed twice: ${forms.map(({ id }) => id).filter((id, index, all) => all.indexOf(id) !== index).join(', ')}`);
 
-  const before = base.has(FORMS) ? JSON.parse(base.get(FORMS)) : { kinds: [], forms: [] };
-  for (const { id } of before.kinds) if (!kindIds.has(id)) problems.push(`the kind ${id} is gone. Keep every id`);
-  for (const old of before.forms) {
+  const before = { kinds: new Set(), forms: new Map() };
+  for (const text of base.has(FORMS) ? [base.get(FORMS), ...past] : past) {
+    const old = JSON.parse(text);
+    for (const { id } of old.kinds) before.kinds.add(id);
+    for (const { id, count, p1 } of old.forms) {
+      const known = before.forms.get(id);
+      before.forms.set(id, { id, count: Math.max(count, known?.count ?? 0), p1: Math.max(p1, known?.p1 ?? 0) });
+    }
+  }
+  for (const id of before.kinds) if (!kindIds.has(id)) problems.push(`the kind ${id} is gone. Keep every id`);
+  for (const old of before.forms.values()) {
     const form = byId.get(old.id);
     if (!form) problems.push(`${old.id} is gone. Keep the entry; use merged_into when another one covers it`);
     else for (const count of ['count', 'p1']) if (form[count] < old[count]) problems.push(`${old.id}: ${count} fell from ${old[count]} to ${form[count]}`);
@@ -41,10 +63,20 @@ export function checkForms(files, base) {
 
   const workflows = [...files].filter(([path]) => path.startsWith('.github/workflows/')).map(([, text]) => text).join('\n');
   const bans = new Set(bannedPaths(files));
-  const tests = [...files].filter(([path]) => /^tests\/.*\.test\.mjs$|\.rs$/.test(path)).map(([, text]) => text.replace(/\\(['"`])/g, '$1'));
-  // Whether it runs and passes shows only when it runs: scripts/verify.mjs checks that. The part before the
-  // last colon may come from a variable, as in `${system}: it holds`.
-  const test = (name) => tests.some((text) => text.includes(name.split(': ').at(-1)));
+  // Whether it runs and passes shows only when it runs: scripts/verify.mjs checks that. Here its file must hold it,
+  // and a Node title only once, whatever its group, or one of the two could pass for the other.
+  const test = (name) => {
+    const [file, ...inside] = name.split(' > ');
+    if (inside.length) return titles(file, files.get(file) ?? '').filter((title) => title.test(inside.at(-1))).length === 1;
+    const parts = name.split('::');
+    return parts.some((_, end) => {
+      const [mod, rest] = [parts.slice(0, end).join('/'), parts.slice(end, -1)];
+      return (mod ? [`${mod}.rs`, `${mod}/mod.rs`] : ['lib.rs', 'main.rs']).some((path) => {
+        const code = mask(path, files.get(`src-tauri/src/${path}`) ?? '');
+        return new RegExp(`\\bfn ${parts.at(-1)}\\b`).test(code) && rest.every((one) => new RegExp(`\\bmod ${one}\\b`).test(code));
+      });
+    });
+  };
   const claimed = claims(files);
   for (const [rule, ids] of claimed) {
     for (const id of ids) if (!byId.get(id)?.block?.by?.includes(`guard:${rule}`)) problems.push(`${id}: the rule ${rule} says it blocks this form, and the list does not name guard:${rule}`);
@@ -71,12 +103,13 @@ export function checkForms(files, base) {
       if (!stands(form, byId)) complain(`merged into ${form.merged_into}, which leads to no form that still stands, so its rule would be lost`);
       continue;
     }
-    if (!form.rule || !form.globs?.length) complain('it needs a rule and the files it is for, or no guide shows it');
+    if (!form.title || !form.rule || !form.globs?.length) complain('it needs a title, a rule and the files it is for, or no guide shows it');
+    else if (paths && !form.globs.some((pattern) => paths.some((path) => glob(pattern).test(path)))) complain(`no file fits ${form.globs.join(', ')}, so no guide shows it`);
     const { state, by = [], left } = form.block ?? {};
     if (!['full', 'part', 'none'].includes(state)) complain('block.state must be full, part or none');
     for (const entry of by) {
       const [kind, name] = [entry.slice(0, entry.indexOf(':')), entry.slice(entry.indexOf(':') + 1)];
-      if (!exists[kind]?.(name, form.id)) complain(`"${entry}" ${kind === 'guard' && claimed.has(name) ? 'does not list this form' : 'does not exist'}`);
+      if (!exists[kind]?.(name, form.id)) complain(`"${entry}" ${kind === 'guard' && claimed.has(name) ? 'does not list this form' : 'does not exist, or its title stands twice in the file'}`);
     }
     if (state === 'none' && !(left && by.some((entry) => entry.startsWith('gate:')))) complain('nothing blocks it, so it must say what is left and name a gate');
     if (state !== 'none' && !by.some((entry) => !entry.startsWith('gate:'))) complain('names no block');

@@ -53,7 +53,33 @@ function blocksOf(path, text) {
   return blocks;
 }
 
-/** The innermost named block around an offset, its lines, and which of them the offset is on. */
+/** Whether a script can end a statement at a line break without a semicolon. */
+const endsLine = (code, at) => !/[=+\-*/%&|^<>?:,.!~([{]\s*$/.test(code.slice(Math.max(0, at - 200), at)) && !/^\s*[=+\-*/%&|^<>?:,.)\]]/.test(code.slice(at, at + 200));
+
+/** From where to where the statement or argument around an offset goes: to the next `;`, comma, bracket or end of a script's line that is not inside it. */
+function partAround(path, code, at) {
+  const end = (step, opens, closes) => {
+    let depth = 0;
+    let to = at;
+    for (; to >= 0 && to < code.length; to += step) {
+      const char = code[to];
+      if (opens.includes(char)) {
+        // A brace after the part starts the block that it is the head of.
+        if (char === '{' && depth === 0) break;
+        depth += 1;
+      } else if (closes.includes(char)) {
+        if (depth === 0) break;
+        depth -= 1;
+      } else if (depth === 0 && (';,'.includes(char) || (char === '\n' && !path.endsWith('.rs') && endsLine(code, to)))) break;
+      // Before the part, a closing brace ends another one.
+      if (step < 0 && char === '}' && depth === 1) break;
+    }
+    return to;
+  };
+  return { start: end(-1, ')]}', '([{') + 1, end: end(1, '([{', ')]}') };
+}
+
+/** The innermost named block around an offset, its lines, and on which of them the part with the offset is. */
 export function placeOf(files, path, at) {
   const text = files.get(path);
   const code = mask(path, text);
@@ -61,7 +87,20 @@ export function placeOf(files, path, at) {
   // Outside a function a statement is known by what it declares.
   const { name, start, end } = block ?? { name: code.slice(headStart(code, at), at + 200).match(DECLARED)?.[1] ?? '', start: 0, end: text.length };
   const lines = text.slice(start, end).split('\n').map(squeeze);
-  return { name, lines, line: text.slice(start, at).split('\n').length - 1, inside: Boolean(block) };
+  const lineOf = (offset) => text.slice(start, offset).split('\n').length - 1;
+  const part = partAround(path, code, at);
+  const [from, to] = [Math.max(start, part.start), Math.min(end, part.end)];
+  // Blank space in front of a part is not of it.
+  const first = from + text.slice(from, at).search(/\S|$/);
+  return {
+    name,
+    lines,
+    first: lineOf(first),
+    last: lineOf(to),
+    // What shares a line with the part.
+    beside: [text.slice(text.lastIndexOf('\n', first - 1) + 1, first), text.slice(to, `${text}\n`.indexOf('\n', to))].map(squeeze),
+    inside: Boolean(block),
+  };
 }
 
 export const hasBlock = (files, path, name) => files.has(path) && blocksOf(path, files.get(path)).some((block) => block.name === name);
@@ -79,10 +118,15 @@ export function renamed(before, after) {
   return shared.length * 2 > Math.max(old.length, now.length);
 }
 
-/** Whether two places hold the same statement: between the same lines that nobody changed. */
+/**
+ * Whether two places hold the same statement: alone between the same two lines, which nobody changed.
+ * When something else changed right beside it, that can be the old statement repaired and this a new one.
+ * Not seen: a new one exactly where the old one stood, when that was repaired somewhere else.
+ */
 export function sameSpot(before, after) {
+  if (before.beside.some((text, side) => text !== after.beside[side])) return false;
   // A line without a word, such as a closing brace, holds no place.
-  const words = ({ lines, line }) => lines.map((text, index) => ({ text, index })).filter(({ text, index }) => index === line || /\w/.test(text));
+  const words = ({ lines, first, last }) => lines.map((text, index) => ({ text, index })).filter(({ text, index }) => (index < first || index > last) && /\w/.test(text));
   const [old, now] = [words(before), words(after)];
   let head = 0;
   while (head < old.length && head < now.length && old[head].text === now[head].text) head += 1;
@@ -101,5 +145,7 @@ export function sameSpot(before, after) {
     else j += 1;
   }
   for (let at = tail; at > 0; at -= 1) kept.push([old.at(-at).index, now.at(-at).index]);
-  return kept.every(([one, other]) => Math.sign(one - before.line) === Math.sign(other - after.line));
+  const around = ({ first, last }, all) => [all.findLast(({ index }) => index < first)?.index, all.find(({ index }) => index > last)?.index];
+  const [ends, others] = [around(before, old), around(after, now)];
+  return ends.every((one, side) => (one === undefined ? others[side] === undefined : kept.some((pair) => pair[0] === one && pair[1] === others[side])));
 }

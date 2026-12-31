@@ -79,5 +79,5 @@ export function readTrees(base, head) {
   const text = (tree) => new Map(wanted(tree).map(([path, id]) => [path, texts.get(id)]));
   const files = text(now);
   for (const [path, content] of edited) if (content !== null) files.set(path, content);
-  return { base: text(old), files, changed: [...changed].sort() };
+  return { base: text(old), files, changed: [...changed].sort(), paths: [...new Set([...now.keys(), ...files.keys()])] };
 }

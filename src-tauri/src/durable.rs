@@ -14,7 +14,8 @@
 //! A reader therefore sees either the complete previous file or the complete new one, never a
 //! truncated mix. On any failure the temporary is removed and the destination is untouched.
 //! Unix permissions: `Private` files are created `0600`; `Shared` files keep the mode of the
-//! file they replace (a new file gets the process umask default).
+//! file they replace (a new file gets the process umask default). When that mode cannot be read,
+//! nothing is written. No temporary is ever more open than the file it is for.
 
 use std::io::Write;
 use std::path::Path;
@@ -32,38 +33,25 @@ pub fn replace(path: &Path, data: &[u8], mode: Mode) -> Result<(), String> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| format!("{} has no valid filename", path.display()))?;
-    let temporary = parent.join(format!(".{filename}.{}.tmp", uuid::Uuid::new_v4()));
-
-    let mut options = std::fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    if mode == Mode::Private {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    if path.file_name().is_none() {
+        return Err(format!("{} has no filename", path.display()));
     }
+    let permissions = match mode {
+        Mode::Private => None,
+        Mode::Shared => permissions_of(path).map_err(|error| error.to_string())?,
+    };
+    let temporary = parent.join(temporary_name());
 
     let result = (|| {
-        let mut file = options
-            .open(&temporary)
-            .map_err(|error| error.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let permissions = match mode {
-                Mode::Private => Some(std::fs::Permissions::from_mode(0o600)),
-                Mode::Shared => std::fs::metadata(path).ok().map(|meta| meta.permissions()),
-            };
-            if let Some(permissions) = permissions {
-                file.set_permissions(permissions)
-                    .map_err(|error| error.to_string())?;
-            }
+        let mut file = match (mode, &permissions) {
+            (Mode::Shared, None) => std::fs::File::create_new(&temporary),
+            _ => create_private(&temporary),
         }
-        #[cfg(not(unix))]
-        let _ = mode;
+        .map_err(|error| error.to_string())?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)
+                .map_err(|error| error.to_string())?;
+        }
         file.write_all(data).map_err(|error| error.to_string())?;
         file.sync_all().map_err(|error| error.to_string())?;
         drop(file);
@@ -73,11 +61,14 @@ pub fn replace(path: &Path, data: &[u8], mode: Mode) -> Result<(), String> {
             return Err("injected failure before replace".to_string());
         }
 
+        // Opened first, because nothing may be reported as failed once the new file is in place.
+        #[cfg(unix)]
+        let directory = std::fs::File::open(parent).map_err(|error| error.to_string())?;
         atomic_replace(&temporary, path)?;
         #[cfg(unix)]
-        std::fs::File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| error.to_string())?;
+        if let Err(error) = directory.sync_all() {
+            log::warn!("A power cut may undo the last change in {parent:?}: {error}");
+        }
         Ok(())
     })();
 
@@ -87,6 +78,168 @@ pub fn replace(path: &Path, data: &[u8], mode: Mode) -> Result<(), String> {
     result
 }
 
+/// The permissions that the next version of a file has to get. `None` if there is no file yet, and
+/// always on Windows, where a new file gets those of its folder.
+pub fn permissions_of(path: &Path) -> std::io::Result<Option<std::fs::Permissions>> {
+    if cfg!(windows) {
+        return Ok(None);
+    }
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some(metadata.permissions())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // Not known to be open to others, so the next version must not be.
+        Err(error) => Err(error),
+    }
+}
+
+/// Create a file that only its owner can read on Unix, for text that is to get the permissions of
+/// another file, or that nobody else has to read.
+pub fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// Why a folder could not be renamed, in words. Unlike a file it is never copied instead.
+pub fn explain_rename(error: &std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::CrossesDevices => {
+            "a notebook cannot be moved to another drive or mounted folder".to_string()
+        }
+        _ => error.to_string(),
+    }
+}
+
+/// A name for a file that is not finished yet. Sync ignores hidden `.tmp` files. Not made from the
+/// name of the finished file, which may be as long as the filesystem allows, or not be UTF-8.
+pub fn temporary_name() -> String {
+    format!(".{}.tmp", uuid::Uuid::new_v4())
+}
+
+pub fn is_temporary_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix('.')?.strip_suffix(".tmp"))
+        .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
+}
+
+/// Move a finished file to `destination` in one step, so that nobody sees a part of it there, and
+/// only if that name is free: otherwise this fails with `AlreadyExists`. After any failure the
+/// file is still at `source`.
+///
+/// The caller syncs the destination's directory.
+///
+/// Rclone, some other FUSE mounts and shared folders of virtual machines can only do it in the two
+/// steps of [`rename_if_free`].
+#[cfg(not(windows))]
+pub fn publish_new(source: &Path, destination: &Path) -> std::io::Result<()> {
+    // Not every filesystem has it: NFS and some FUSE mounts do not.
+    match rename_new(source, destination) {
+        Err(error) if is_unsupported(&error) => {}
+        result => return result,
+    }
+    match std::fs::hard_link(source, destination) {
+        Ok(()) => {}
+        Err(error)
+            if is_unsupported(&error) || error.kind() == std::io::ErrorKind::TooManyLinks =>
+        {
+            return rename_if_free(source, destination);
+        }
+        Err(error) => return Err(error),
+    }
+    // The file has its name. A second one for it in the caller's scratch folder is litter.
+    let _ = std::fs::remove_file(source);
+    Ok(())
+}
+
+/// Whether the filesystem has no such call. Linux says `EINVAL` for the one-step rename and `EPERM`
+/// for a hard link, also to a folder. Any other error is one that another way must not hide.
+#[cfg(not(windows))]
+fn is_unsupported(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{InvalidInput, Unsupported};
+    const EPERM: i32 = 1;
+    matches!(error.kind(), InvalidInput | Unsupported) || error.raw_os_error() == Some(EPERM)
+}
+
+// shortcut: what another program puts under the name between the two steps is replaced, if it is a
+// file or an empty folder. Only where the filesystem has no better way, so there is nothing to change to: a
+// vault there would get no new notes if this refused, and an empty file that keeps the name would
+// be an empty note after a crash.
+#[cfg(not(windows))]
+fn rename_if_free(source: &Path, destination: &Path) -> std::io::Result<()> {
+    // Between threads of the app it is one step.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match std::fs::symlink_metadata(destination) {
+        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::rename(source, destination)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// A rename that fails when the new name is taken, which `std::fs` does not have.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_new(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::ffi::{c_char, c_int, c_uint, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let destination = CString::new(destination.as_os_str().as_bytes())?;
+    #[cfg(target_os = "linux")]
+    let result = {
+        extern "C" {
+            fn renameat2(
+                from_dir: c_int,
+                from: *const c_char,
+                to_dir: c_int,
+                to: *const c_char,
+                flags: c_uint,
+            ) -> c_int;
+        }
+        const AT_FDCWD: c_int = -100;
+        const RENAME_NOREPLACE: c_uint = 1;
+        // SAFETY: both strings are NUL-terminated and remain alive for the call.
+        unsafe {
+            renameat2(
+                AT_FDCWD,
+                source.as_ptr(),
+                AT_FDCWD,
+                destination.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let result = {
+        extern "C" {
+            fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+        }
+        const RENAME_EXCL: c_uint = 4;
+        // SAFETY: both strings are NUL-terminated and remain alive for the call.
+        unsafe { renamex_np(source.as_ptr(), destination.as_ptr(), RENAME_EXCL) }
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn rename_new(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(windows)]
+pub fn publish_new(source: &Path, destination: &Path) -> std::io::Result<()> {
+    move_file(source, destination, 0)
+}
+
 #[cfg(not(windows))]
 fn atomic_replace(source: &Path, destination: &Path) -> Result<(), String> {
     std::fs::rename(source, destination).map_err(|error| error.to_string())
@@ -94,9 +247,14 @@ fn atomic_replace(source: &Path, destination: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn atomic_replace(source: &Path, destination: &Path) -> Result<(), String> {
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    move_file(source, destination, MOVEFILE_REPLACE_EXISTING).map_err(|error| error.to_string())
+}
+
+#[cfg(windows)]
+fn move_file(source: &Path, destination: &Path, flags: u32) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
-    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
 
     #[link(name = "kernel32")]
@@ -104,23 +262,29 @@ fn atomic_replace(source: &Path, destination: &Path) -> Result<(), String> {
         fn MoveFileExW(existing_filename: *const u16, new_filename: *const u16, flags: u32) -> i32;
     }
 
-    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-    let destination: Vec<u16> = destination
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
+    // `std::fs` lifts the 260-character limit by itself, but this call is not made through it. Only
+    // the `\\?\` form that `canonicalize` returns is free of the limit.
+    const LONG_PATH: usize = 248;
+    let wide = |path: &Path| -> Vec<u16> {
+        let long = path.as_os_str().encode_wide().count() >= LONG_PATH;
+        let folder = path.parent().filter(|_| long);
+        let path = match (folder.map(Path::canonicalize), path.file_name()) {
+            (Some(Ok(folder)), Some(name)) => folder.join(name),
+            _ => path.to_path_buf(),
+        };
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    };
+    let (source, destination) = (wide(source), wide(destination));
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_SHARING_VIOLATION: i32 = 32;
 
     for attempt in 1..=REPLACE_ATTEMPTS {
-        // SAFETY: both buffers are NUL-terminated, remain alive for the call, and the flags
-        // request an atomic replacement with write-through durability.
+        // SAFETY: both buffers are NUL-terminated and remain alive for the call.
         let replaced = unsafe {
             MoveFileExW(
                 source.as_ptr(),
                 destination.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                flags | MOVEFILE_WRITE_THROUGH,
             )
         };
         if replaced != 0 {
@@ -132,7 +296,7 @@ fn atomic_replace(source: &Path, destination: &Path) -> Result<(), String> {
             Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
         );
         if !transient || attempt == REPLACE_ATTEMPTS {
-            return Err(error.to_string());
+            return Err(error);
         }
         std::thread::sleep(REPLACE_RETRY_WAIT);
     }
@@ -172,6 +336,166 @@ pub(crate) mod tests {
 
     fn entries(dir: &Path) -> usize {
         std::fs::read_dir(dir).unwrap().count()
+    }
+
+    #[test]
+    fn publish_new_moves_a_file_and_refuses_a_name_that_is_taken() {
+        let dir = scratch();
+        let (source, free, taken) = (dir.join("copy"), dir.join("new.md"), dir.join("old.md"));
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::write(&taken, b"old").unwrap();
+
+        let error = publish_new(&source, &taken).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&source).unwrap(), b"new");
+        assert_eq!(std::fs::read(&taken).unwrap(), b"old");
+
+        publish_new(&source, &free).unwrap();
+        assert_eq!(std::fs::read(&free).unwrap(), b"new");
+        assert!(!source.exists());
+        assert_eq!(entries(&dir), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn publish_new_looks_for_another_way_only_where_the_filesystem_has_none() {
+        let unsupported = |code| is_unsupported(&std::io::Error::from_raw_os_error(code));
+        // EPERM, EINVAL, ENOSYS, ENOTSUP
+        assert_eq!([1, 22, 38, 95].map(unsupported), [true; 4]);
+        // EIO, EACCES, EXDEV, ENOSPC, EROFS
+        assert_eq!([5, 13, 18, 28, 30].map(unsupported), [false; 5]);
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn publish_new_replaces_nothing_where_the_filesystem_cannot_promise_it() {
+        use crate::fault_sweep::libc_hooks::{watch, without, Fault};
+        let dir = scratch();
+        let (source, file, link) = (dir.join("copy"), dir.join("a.md"), dir.join("b.md"));
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::write(&file, b"old").unwrap();
+        std::os::unix::fs::symlink("nowhere", &link).unwrap();
+        for taken in [&file, &link] {
+            let run = without(&["publish", "link"], || {
+                watch(std::slice::from_ref(&dir), Fault::None, false, || {
+                    publish_new(&source, taken)
+                })
+            });
+            let error = run.result.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&source).unwrap(), b"new");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert!(link.is_symlink());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn rename_if_free_gives_a_name_to_one_thread_only() {
+        for _ in 0..50 {
+            let dir = scratch();
+            let note = dir.join("note.md");
+            let start = std::sync::Barrier::new(8);
+            let moved = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..8)
+                    .map(|index| {
+                        let (source, note, start) = (dir.join(index.to_string()), &note, &start);
+                        std::fs::write(&source, "text").unwrap();
+                        scope.spawn(move || {
+                            start.wait();
+                            rename_if_free(&source, note).is_ok()
+                        })
+                    })
+                    .collect();
+                let moved = threads.into_iter().map(|thread| thread.join().unwrap());
+                moved.filter(|moved| *moved).count()
+            });
+            assert_eq!((moved, entries(&dir)), (1, 8));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// On filesystems with and without a rename that replaces nothing, and with and without hard
+    /// links, whatever step the app dies in or sees fail.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn publish_new_never_shows_a_part_of_the_file() {
+        use crate::fault_sweep::libc_hooks::{watch, without, Fault};
+        for missing in [&[][..], &["publish"], &["link"], &["publish", "link"]] {
+            for step in 0..6 {
+                for fault in [Fault::None, Fault::Error(step), Fault::Kill(step)] {
+                    let dir = scratch();
+                    let (source, note) = (dir.join("copy"), dir.join("note.md"));
+                    std::fs::write(&source, b"whole").unwrap();
+                    let run = without(missing, || {
+                        watch(std::slice::from_ref(&dir), fault, false, || {
+                            publish_new(&source, &note)
+                        })
+                    });
+                    let read = |path: &Path| std::fs::read(path).ok();
+                    let case = format!("{step} of {:?}, without {missing:?}", run.steps);
+                    if let Some(bytes) = read(&note) {
+                        assert_eq!(bytes, b"whole", "{case}");
+                    }
+                    // What fails for another reason is tried in no other way.
+                    let failed = run.steps.get(step.wrapping_sub(1));
+                    if matches!(fault, Fault::Error(_))
+                        && failed.is_some_and(|step| {
+                            !step.starts_with("remove")
+                                && !missing.iter().any(|missing| step.starts_with(missing))
+                        })
+                    {
+                        assert!(run.result.is_err(), "{case}");
+                    }
+                    if fault == Fault::None {
+                        assert!(run.result.is_ok(), "{case}");
+                    }
+                    if run.result.is_err() {
+                        assert_eq!(read(&source).as_deref(), Some(&b"whole"[..]), "{case}");
+                        assert_eq!(read(&note), None, "{case}");
+                    }
+                    std::fs::remove_dir_all(dir).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replace_takes_every_name_the_filesystem_takes() {
+        let dir = scratch();
+        #[cfg_attr(any(windows, target_os = "macos"), allow(unused_mut))]
+        let mut names = vec![std::ffi::OsString::from("n".repeat(251) + ".md")];
+        // macOS refuses such a name itself.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            names.push(std::ffi::OsStr::from_bytes(b"caf\xe9.md").to_owned());
+        }
+        for name in names {
+            let path = dir.join(name);
+            std::fs::write(&path, b"old").unwrap();
+            replace(&path, b"new", Mode::Shared).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_path_over_the_windows_limit_is_no_obstacle() {
+        let dir = scratch();
+        let deep = dir.join("d".repeat(150)).join("e".repeat(150));
+        std::fs::create_dir_all(&deep).unwrap();
+        let (copy, note) = (deep.join("copy"), deep.join("note.md"));
+        std::fs::write(&copy, b"old").unwrap();
+
+        publish_new(&copy, &note).unwrap();
+        assert_eq!(std::fs::read(&note).unwrap(), b"old");
+        replace(&note, b"new", Mode::Shared).unwrap();
+        assert_eq!(std::fs::read(&note).unwrap(), b"new");
+        assert_eq!(entries(&deep), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -236,6 +560,36 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
         assert_eq!(entries(&dir), 1, "the temporary is cleaned up");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Whatever step fails, in a lookup too, a private file is never published with the
+    /// permissions of a new one.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_failed_step_never_opens_a_private_file_to_others() {
+        use crate::fault_sweep::libc_hooks::{files, watch, Fault};
+        use std::os::unix::fs::PermissionsExt;
+        for step in 1.. {
+            let dir = scratch();
+            let path = dir.join("note.md");
+            std::fs::write(&path, "old").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let roots = std::slice::from_ref(&dir);
+            let run = watch(roots, Fault::Error(step), false, || {
+                replace(&path, b"new", Mode::Shared)
+            });
+            let text = if run.result.is_ok() { "new" } else { "old" };
+            assert_eq!(
+                files(roots).into_values().flatten().collect::<Vec<_>>(),
+                [(text.into(), 0o600)],
+                "{step} of {:?}",
+                run.steps
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+            if step > run.steps.len() {
+                break;
+            }
+        }
     }
 
     #[cfg(unix)]

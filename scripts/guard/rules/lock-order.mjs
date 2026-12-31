@@ -1,3 +1,5 @@
+// Catches two locks of AppState taken against scripts/guard/lock-order.json, also through callees, and a lock that
+// the list does not name. What it does not see stands in ../locks.mjs.
 import { readFileSync } from 'node:fs';
 import { STATE, lockPairs, stateFields, stateLocks } from '../locks.mjs';
 import { lineAt } from '../source.mjs';
@@ -31,10 +33,10 @@ export default {
       if (order.indexOf(held) < order.indexOf(taken) || !order.includes(held) || !order.includes(taken) || seen.has(spot)) continue;
       seen.add(spot);
       const how = via ? ` through ${via}()` : '';
-      hits.push({ path: file.path, line: lineAt(file.text, at), at, key, text: held === taken ? `${name} takes ${taken} again${how} while it holds it` : `${name} takes ${taken}${how} while it holds ${held}` });
+      hits.push({ path: file.path, line: lineAt(file.text, file.from[at]), at: file.from[at], key, text: held === taken ? `${name} takes ${taken} again${how} while it holds it` : `${name} takes ${taken}${how} while it holds ${held}` });
     }
     for (const { key, text, file, at } of unresolved) {
-      hits.push({ path: file.path, line: lineAt(file.text, at), at, key: `unresolved ${key}`, text });
+      hits.push({ path: file.path, line: lineAt(file.text, file.from[at]), at: file.from[at], key: `unresolved ${key}`, text });
     }
     return hits;
   },

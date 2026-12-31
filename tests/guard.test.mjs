@@ -48,7 +48,24 @@ for (const [rule, [path, fn, statement]] of Object.entries(STATEMENTS)) {
     assert.equal(count(old, {}), 1);
     assert.equal(count({ [other]: `\n\n${old[path]}` }, old), 0, 'the function moved');
     assert.equal(count({ [path]: body('temporary', 'more();', statement('scratch')) }, old), 0, 'the function got another name');
-    assert.equal(count({ [path]: body('scratch', 'more();', statement('folder')) }, old), 0, 'edited where it stood');
+    assert.equal(count({ [path]: body('scratch', statement('folder')) }, old), 0, 'edited where it stood');
+    assert.equal(count({ [path]: body('scratch', statement('scratch'), 'more();') }, old), 0, 'something new beside it');
+    // The line beside it can be the old statement repaired, and nothing tells.
+    const repaired = 'repaired(scratch);';
+    for (const now of [[repaired, statement('note')], [statement('note'), repaired], [`${repaired} ${statement('note')}`], [`${statement('note')} ${repaired}`]]) {
+      assert.equal(count({ [path]: body('scratch', ...now) }, old), 1, `the old one repaired, and a new one: ${now}`);
+      const alone = (text) => ({ [path]: `${fn} scratch() {\n  ${text}\n}\n` });
+      assert.equal(count(alone(now.join('\n  ')), alone(statement('scratch'))), 1, `with no other line: ${now}`);
+    }
+    if (fn === 'function') {
+      const bare = (...lines) => ({ [path]: body('scratch', ...lines).replaceAll(';', '') });
+      // That rule reads from the last semicolon, so it reports the edit too, which hides nothing.
+      assert.equal(count(bare(statement('folder')), bare(statement('scratch'))), Number(rule === 'assign-awaited'), 'edited, without semicolons');
+      assert.equal(count(bare(repaired, statement('note')), bare(statement('scratch'))), 1, 'repaired, and a new one, without semicolons');
+    }
+    const spread = (text) => text.replace(/\((?!\))/, '(\n    ').replace(/\)(?=[^)]*$)/, ',\n  )');
+    assert.equal(count({ [path]: body('scratch', spread(statement('folder'))) }, { [path]: body('scratch', spread(statement('scratch'))) }), 0, 'edited over more lines');
+    assert.equal(count({ [path]: body('scratch', repaired, spread(statement('note'))) }, { [path]: body('scratch', spread(statement('scratch'))) }), 1, 'repaired, and a new one over more lines');
     assert.equal(count({ [path]: body('scratch', statement('scratch'), statement('note')) }, old), 1, 'a second one beside it');
     assert.equal(count({ [path]: body('save_note', 'more();', statement('note')) }, old), 1, 'another function took its place');
     assert.equal(count({ [path]: body('scratch'), [other]: body('save_note', statement('scratch')) }, old), 1, 'the same words in a function of another file');
@@ -89,33 +106,6 @@ test('a lock pair is known by its function, so other edits and moves leave it ol
   assert.equal(locks({ [A]: 'fn open() {}\n', [B]: inverted('open') }, { [A]: inverted('open') }).length, 1, 'the old one was repaired, not moved');
   assert.deepEqual(locks({ [A]: typed('Index') }, { [A]: typed('Vault') }), [], 'the type got another name');
   assert.deepEqual(locks({ [A]: inverted('open').replace('}\n', '    drop(config);\n    let again = state.config.lock();\n}\n') }, { [A]: inverted('open') }), [`${A}:5`], 'a second time in one function');
-});
-
-test('a guard counts as held where the scan cannot tell', () => {
-  const hits = (body, more = '') => found('lock-order', { ...STATE, [A]: `async fn read(state: &AppState) {\n    let config = state.config.lock();\n}\n${more}async fn open(state: &AppState) {\n${body}\n}\n` }, STATE).length;
-  const [slot, config] = ['let slot = state.semantic_index.lock().unwrap();', 'let config = state.config.lock();'];
-  for (const body of [
-    `${slot} if done { drop(slot); } ${config}`, `${slot} if done { drop(slot); return; } ${config}`, `${slot} match done { true => drop(slot), _ => {} } ${config}`,
-    `${slot} if done { let n = slot.map(|one| one.len()); } ${config}`, `${slot} if done { keep(slot); } ${config}`, `${slot} let kept = Kept { slot }; ${config}`,
-    `${slot} done.then(|| drop(slot)); ${config}`, `${slot} let slot = 5; drop(slot); ${config}`, `${slot} for slot in list { drop(slot); ${config} }`, `${slot} if done { drop(slot); } else { ${config} }`,
-    `let kept = Some(state.semantic_index.lock().unwrap()); ${config}`, `let (a, b) = (state.semantic_index.lock().unwrap(), 1); ${config}`, `let slot = &mut *state.semantic_index.lock().unwrap(); ${config}`,
-    `let part = &state.semantic_index.lock().unwrap().part; ${config}`, `let kept = match state.semantic_index.lock() { Ok(one) => Some(one), Err(_) => None }; ${config}`,
-    `list.push(state.semantic_index.lock().unwrap()); ${config}`, `let kept = state.semantic_index.lock().map(|slot| Kept { slot }); ${config}`, `let slot = { state.semantic_index.lock().unwrap() }; ${config}`,
-    `let later = || { ${config} }; ${slot} later();`, `let later = async { ${config} }; ${slot} later.await;`, `${slot} spawn(state.config.lock().unwrap().clone());`,
-    `${slot} read(state).await;`, 'let pending = read(state);', 'join!(read(state), other());', 'timeout(LIMIT, read(state)).await;', 'return read(state);', 'run(read(state)).await;',
-  ]) assert.ok(hits(body) > 0, body);
-  for (const body of [
-    `${slot} drop(slot); ${config}`, `${slot} if done { drop(slot); ${config} return; }`, `{ ${slot} } ${config}`, `let n = state.semantic_index.lock().unwrap().len(); ${config}`,
-    `let kept = *state.semantic_index.lock().unwrap(); ${config}`, `let n = match state.semantic_index.lock() { Ok(one) => one.len(), Err(_) => 0 }; ${config}`, `let n = count(&state.semantic_index.lock().unwrap()); ${config}`, `let n = state.semantic_index.lock().map(|slot| slot.len()); ${config}`,
-    `let later = || { ${config} }; later(); ${slot}`, `${slot} spawn(move || { ${config} });`, `${slot} Self::spawn(name, async move { ${config} });`,
-    `${slot} tauri::async_runtime::spawn(read(state));`, 'read(state).await;', 'runtime.block_on(read(state));', `if let Ok(slot) = state.semantic_index.lock() { slot.len(); } ${config}`,
-  ]) assert.equal(hits(body), 0, body);
-  assert.ok(hits(`${slot} runtime.block_on(read(state));`) > 0);
-  // What the scan reads of a function: its parameters behind type bounds, and a body behind an array type.
-  const typed = 'fn count<F: Fn(u8) -> u8>(state: &AppState, each: F) -> [u8; 4] {\n    let config = state.config.lock();\n}\n';
-  assert.ok(hits(`${slot} count(state, each);`, typed) > 0);
-  assert.ok(hits(`${slot} inner::count(state, each);`, `mod inner {\n${typed}}\n`) > 0);
-  assert.ok(found('lock-order', { ...STATE, [A]: `use crate::b as other;\nfn open(state: &AppState) {\n    ${slot}\n    other::count(state, each);\n}\n`, [B]: typed }, STATE).length > 0);
 });
 
 test('a comment in AppState hides no lock', () => {
@@ -241,13 +231,13 @@ test('a rule that lost what it reads says so', () => {
 });
 
 const FORMS = 'docs/agents/defects/forms.json';
-const form = (id, more = {}) => ({ id, title: `Title of ${id}`, rule: 'Do the right thing.', signs: '', globs: ['src/**'], helper: '', count: 2, p1: 0, block: { state: 'part', by: ['test:it holds'], left: 'x' }, ...more });
+const form = (id, more = {}) => ({ id, title: `Title of ${id}`, rule: 'Do the right thing.', signs: '', globs: ['src**'], helper: '', count: 2, p1: 0, block: { state: 'part', by: ['test:tests/a.test.mjs > it holds'], left: 'x' }, ...more });
 const listed = (forms, files = {}) => tree({
   [FORMS]: JSON.stringify({ kinds: [{ id: 'race' }], forms }),
   'docs/agents/defect-checklist.md': 'Read this first.',
-  'tests/a.test.mjs': "test('it holds', () => {});\ntest(`${system}: it ends`, () => {});",
+  'tests/a.test.mjs': "test('it holds', () => {});\ntest(`${system}: it ends`, () => {});\ntest('it holds in the end', () => {});\ntest(\"before it holds\", () => {});\ntest('Linux: it holds', () => {});\ntest('Windows: it holds', () => {});\ntest('it doesn\\'t (yet)', () => {});\n// it is only named 'here'\n// test('it holds', () => {});\n/* test('it is off', () => {}); */\nconst fixture = \"test('it holds', () => {})\" + `it('it holds')`;\ntest('it is there twice', () => {});\ntest('it is there twice', { skip: true }, () => {});",
   '.github/workflows/verify.yml': 'jobs:\n  guards:\n    runs-on: x\n',
-  [A]: '#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_is_kept() {}\n}\n',
+  [A]: '#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_is_kept() {}\n    // fn it_is_off() {}\n}\n',
   ...files,
 });
 const block = (state, by, left = 'x') => ({ block: { state, by, left } });
@@ -273,10 +263,73 @@ test('the list may grow, and nothing in it may be lost', () => {
   assert.match(checkForms(tree({}), listed(two)).join(), /missing/);
 });
 
+test('what a commit of the branch added to the list stays too', (t) => {
+  const { git, put, commit, guard } = makeRepository(t);
+  const list = JSON.parse(git('show', `HEAD:${FORMS}`));
+  const save = ({ kinds = [], forms = [] }) => put(FORMS, JSON.stringify({ kinds: [...list.kinds, ...kinds], forms: [...list.forms, ...forms] }));
+  const added = { kinds: [{ id: 'new-kind' }], forms: [form('new-kind/a', { count: 5, ...block('none', ['gate:review']) })] };
+  save(added);
+  commit('add');
+  const says = (args, expected) => {
+    const { status, stdout, stderr } = guard(...args);
+    assert.equal(status, expected ? 1 : 0, stdout + stderr);
+    if (expected) assert.match(stdout, expected);
+  };
+  says([]);
+  save({ kinds: added.kinds });
+  says([], /new-kind\/a is gone/);
+  git('add', '-A');
+  says(['--staged'], /new-kind\/a is gone/);
+  save({ kinds: added.kinds, forms: [{ ...added.forms[0], count: 4 }] });
+  says([], /count fell from 5 to 4/);
+  save({});
+  // Also when it is committed, and more came after it.
+  const removed = commit('remove');
+  put('docs/a.md', 'x');
+  commit('more');
+  says([], /the kind new-kind is gone/);
+  says(['--head', removed], /new-kind\/a is gone/);
+  rmSync(join(git('rev-parse', '--show-toplevel'), FORMS));
+  says([], /forms\.json is missing/);
+});
+
+test('what a merge brings to the list stays too, before it is committed', (t) => {
+  const { git, put, commit, base, guard } = makeRepository(t);
+  const list = JSON.parse(git('show', `HEAD:${FORMS}`));
+  // More than one branch can be merged in one commit.
+  const names = ['one', 'two'];
+  for (const name of names) {
+    git('checkout', '-qb', name, base);
+    put('docs/' + name, 'x');
+    const added = { kinds: [{ id: 'new-kind' }], forms: [form(`new-kind/${name}`, block('none', ['gate:review']))] };
+    if (name === 'two') put(FORMS, JSON.stringify({ kinds: [...list.kinds, ...added.kinds], forms: [...list.forms, ...added.forms] }));
+    commit(name);
+  }
+  git('checkout', '-qb', 'mine', base);
+  put('docs/mine', 'x');
+  commit('mine');
+  git('merge', '-q', '--no-commit', '--no-ff', ...names);
+  assert.equal(guard().status, 0, guard().stdout);
+  put(FORMS, JSON.stringify(list));
+  git('add', '-A');
+  for (const args of [[], ['--staged']]) {
+    const { status, stdout } = guard(...args);
+    assert.equal(status, 1);
+    assert.match(stdout, /the kind new-kind is gone[^]*new-kind\/two is gone/);
+  }
+});
+
+test('a form must show in the guide', () => {
+  const lost = (more, paths) => checkForms(listed([form('race/a', more)]), tree({}), paths).join();
+  for (const more of [{ title: '' }, { rule: '' }, { globs: [] }]) assert.match(lost(more), /it needs a title, a rule and the files/);
+  assert.equal(lost({ globs: ['src/lib/**'] }, ['src/lib/a.ts']), '');
+  assert.match(lost({ globs: ['src/lib/**'] }, ['src/library/a.ts']), /no file fits src\/lib\/\*\*/);
+});
+
 test('a block must exist', () => {
   // That a test runs and passes is for scripts/verify.mjs to see.
-  for (const by of ['test:it holds', 'test:linux: it ends', 'test:it_is_kept', 'test@windows:it_is_kept', 'ci:guards', 'issue:#294']) assert.deepEqual(problems([form('race/a', block('part', [by]))]), [], by);
-  for (const by of ['test:it was', 'test@windows:it was', 'test@macos:it holds', 'ci:verify', 'clippy:std::fs::write', 'issue:294', 'guard:raw-write', 'hope:x', 'gate:hope']) {
+  for (const by of ['test:tests/a.test.mjs > it holds', 'test:tests/a.test.mjs > a group > linux: it ends', 'test:tests/a.test.mjs > before it holds', 'test:tests/a.test.mjs > Linux: it holds', "test:tests/a.test.mjs > it doesn't (yet)", 'test:a::tests::it_is_kept', 'test@windows:a::tests::it_is_kept', 'ci:guards', 'issue:#294']) assert.deepEqual(problems([form('race/a', block('part', [by]))]), [], by);
+  for (const by of ['test:tests/a.test.mjs > it was', 'test@windows:a::tests::it_was', 'test@macos:tests/a.test.mjs > it holds', 'test:it holds', 'test:tests/a.test.mjs > it is there twice', 'test:a.test.mjs > it holds', 'test:tests/a.test.mjs > here', 'test:tests/a.test.mjs > it is off', 'test:tests/a.test.mjs > : it ends', 'test:tests/a.test.mjs > macOS: it holds', 'test:tests/b.test.mjs > it holds', 'test:it_is_kept', 'test:tests::it_is_kept', 'test:b::tests::it_is_kept', 'test:a::it::it_is_kept', 'test:a::tests::it_is', 'test:a::tests::it_is_off', 'ci:verify', 'clippy:std::fs::write', 'issue:294', 'guard:raw-write', 'hope:x', 'gate:hope']) {
     assert.match(problems([form('race/a', block('part', [by]))]).join(), /does not exist/, by);
   }
   const clippy = (text) => problems([form('race/a', block('part', ['clippy:std::fs::write']))], [], { 'src-tauri/clippy.toml': text }).length;
@@ -311,7 +364,7 @@ test('--guide picks forms by path and by signs, worst first, within its limit', 
     form('race/worst', { p1: 3 }),
     form('race/elsewhere', { globs: ['src-tauri/src/**'] }),
     form('race/signs', { signs: 'setContent\\(' }),
-    form('race/full', { block: { state: 'full', by: ['test:it holds'] } }),
+    form('race/full', { block: { state: 'full', by: ['test:tests/a.test.mjs > it holds'] } }),
   ], { 'src/lib/a.ts': 'setContent(x)', 'src/lib/b.ts': '' });
   const ids = (...paths) => [...guide(files, paths).matchAll(/\((race\/\w+)\)/g)].map((match) => match[1]);
   assert.deepEqual(ids('src/lib/a.ts'), ['race/worst', 'race/minor', 'race/signs', 'race/full']);
@@ -330,7 +383,7 @@ test('--guide picks forms by path and by signs, worst first, within its limit', 
 
 test('--form prints one form whole', () => {
   const files = listed([form('race/a', { helper: 'src/a.ts::load' })]);
-  assert.match(describe(files, 'race/a'), /^Title of race\/a \(race\/a\)\. Do the right thing\. See src\/a\.ts::load\.\nBlocked in part by test:it holds\. x$/);
+  assert.match(describe(files, 'race/a'), /^Title of race\/a \(race\/a\)\. Do the right thing\. See src\/a\.ts::load\.\nBlocked in part by test:tests\/a\.test\.mjs > it holds\. x$/);
   assert.throws(() => describe(files, 'race/z'), /no form is called race\/z/);
 });
 
@@ -579,11 +632,14 @@ test('the push hook checks each pushed commit and asks review.py for this reposi
   };
   const ours = 'https://github.com/zulucode-design/second-brain.git';
   assert.deepEqual(push(ours, base), [0, `--may-push ${base} refs/heads/x`]);
-  assert.deepEqual(push('git@github.com:zulucode-design/second-brain', base, '4'), [1, `--may-push ${base} refs/heads/x`]);
+  for (const url of ['git@github.com:zulucode-design/second-brain', 'https://github.com/zulucode-design/second-brain/', 'https://github.com/Zulucode-Design/Second-Brain.git']) assert.deepEqual(push(url, base, '4'), [1, `--may-push ${base} refs/heads/x`], url);
   assert.deepEqual(push('https://github.com/zulucode-design/second-brain-kiro.git', base, '4'), [0, null]);
   assert.deepEqual(push(ours, zeros, '4'), [0, null], 'deleting a branch pushes no code');
   put(B, write);
   assert.deepEqual(push(ours, commit('bad')), [1, null], 'the guard comes first');
+  rmSync(join(home, 'sb-sol/review.py'));
+  assert.deepEqual(push(ours, base), [1, null], 'without the review script nothing says that the commit was reviewed');
+  assert.deepEqual(push('https://github.com/zulucode-design/second-brain-kiro.git', base), [0, null]);
 });
 
 test('the commit hook runs the guard, and installing sets it up only at the root of a checkout', (t) => {

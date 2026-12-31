@@ -12,15 +12,19 @@
 //
 // It stops honest mistakes that a script can see. It is no defence against an author who hides one on
 // purpose: the review and the list of exceptions have to catch that.
+// The rules read text, most of them one statement at a time, with its blocks of one expression and around its closures.
+// A mistake that is spread over several statements passes unless the rule's own header names it. So does one in a branch
+// of an `if` or a `match` used as a value, and one in a closure of several statements that another call runs. The review
+// has to catch those too, and a mistake behind a call that the rule does not name.
 //
 // Exit code: 0 when nothing is new, 1 when something is, 2 when the check could not run.
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 import { SAMPLES, loadRules, newExceptions, newHits, samples } from './guard/check.mjs';
-import { checkForms, describe, guide } from './guard/forms.mjs';
+import { FORMS, checkForms, describe, guide } from './guard/forms.mjs';
 import { commit, git, readTrees } from './guard/tree.mjs';
 
 function runRulesOf(ref, options) {
@@ -43,14 +47,15 @@ function runRulesOf(ref, options) {
 }
 
 const mergeBase = (heads) => git(['merge-base', 'origin/main', ...heads]).toString().trim();
-/** The commit that is being merged into HEAD, if any: what it brings is not this branch's own change. */
+/** The commits that are being merged into HEAD, if any: what they bring is not this branch's own change. */
 const merging = () => {
-  try {
-    return [commit('MERGE_HEAD')];
-  } catch {
-    return [];
-  }
+  const path = git(['rev-parse', '--git-path', 'MERGE_HEAD']).toString().trim();
+  return existsSync(path) ? readFileSync(path, 'utf8').split('\n').filter(Boolean) : [];
 };
+
+/** The list of known mistakes as each commit after `base` left it, on the way to any of `tips`. */
+const pastLists = (base, tips) => git(['log', '--format=%H', '--full-history', ...tips, `^${base}`, '--', `:/${FORMS}`]).toString().split('\n')
+  .filter((sha) => sha && git(['ls-tree', '--full-tree', sha, FORMS]).length).map((sha) => git(['show', `${sha}:${FORMS}`]).toString());
 
 async function run() {
   const { values: options, positionals } = parseArgs({
@@ -62,8 +67,9 @@ async function run() {
   if (options.staged && options.head) throw new Error('--staged and --head name two different things to check');
   // The commit hook gets the index of that commit from git, so the tree is the one the commit will hold.
   const head = options.staged ? git(['write-tree']).toString().trim() : options.head && commit(options.head);
-  const base = options.base ? commit(options.base) : mergeBase(options.head ? [head] : ['HEAD', ...merging()]);
-  const { files, base: before, changed } = readTrees(base, head);
+  const tips = options.head ? [head] : ['HEAD', ...merging()];
+  const base = options.base ? commit(options.base) : mergeBase(tips);
+  const { files, base: before, changed, paths: all } = readTrees(base, head);
 
   if (options.form) {
     console.log(describe(files, options.form));
@@ -88,7 +94,7 @@ async function run() {
 
   const found = rules.map((rule) => ({ rule, hits: newHits(rule, files, before) })).filter(({ hits }) => hits.length);
   const problems = found.filter(({ rule }) => !rule.warning);
-  const forms = checkForms(files, before);
+  const forms = checkForms(files, before, all, pastLists(base, tips));
   const failed = problems.length > 0 || forms.length > 0;
   if (options.json) {
     const list = (groups) => groups.flatMap(({ rule, hits }) => hits.map((hit) => ({ ...hit, forms: rule.forms, say: rule.say })));

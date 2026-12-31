@@ -1,5 +1,5 @@
 // Rust keeps tests inside the source files, so taking a fix out of a file must leave its tests in.
-import { TEST_FILE, closing, lineAt, maskRust, testRanges } from '../guard/source.mjs';
+import { closing, isTestOnly, lineAt, maskRust, testRanges } from '../guard/source.mjs';
 
 /**
  * Whether only test builds compile a file. `read` gives the text of a file of the same commit, or undefined. A file says
@@ -7,7 +7,7 @@ import { TEST_FILE, closing, lineAt, maskRust, testRanges } from '../guard/sourc
  */
 export function isTestFile(path, read) {
   const text = read(path);
-  if (text !== undefined && TEST_FILE.test(maskRust(path, text))) return true;
+  if (text !== undefined && isTestOnly(path, maskRust(path, text))) return true;
   const [, folder, name] = path.match(/^(.*?)\/?([^/]+?)(?:\/mod)?\.rs$/) ?? [];
   // The crate's root has no parent, and the folder of a module lies beside its file.
   if (!folder?.startsWith('src-tauri/src') || (folder === 'src-tauri/src' && ['lib', 'main'].includes(name))) return false;
@@ -15,14 +15,14 @@ export function isTestFile(path, read) {
   return parents.some((parent) => {
     const code = maskRust(parent, read(parent) ?? '');
     const line = code.search(new RegExp(`\\bmod\\s+${name}\\s*;`));
-    return line >= 0 && (testRanges(code).some(([start, end]) => start <= line && line < end) || isTestFile(parent, read));
+    return line >= 0 && (testRanges(parent, code).some(([start, end]) => start <= line && line < end) || isTestFile(parent, read));
   });
 }
 
 /** The text with `#[cfg(test)]` before each `mod` line whose file says it is a test, so that the line stays with the tests. */
 export function markTestModules(path, text, read) {
   const folder = path.replace(/(?:\/(?:lib|main|mod))?\.rs$/, '');
-  const isTest = (name) => [`${folder}/${name}.rs`, `${folder}/${name}/mod.rs`].some((child) => TEST_FILE.test(maskRust(child, read(child) ?? '')));
+  const isTest = (name) => [`${folder}/${name}.rs`, `${folder}/${name}/mod.rs`].some((child) => isTestOnly(child, maskRust(child, read(child) ?? '')));
   return text.replace(/^([ \t]*)((?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;)/gm, (line, space, item, name) => (isTest(name) ? `${space}#[cfg(test)] ${item}` : line));
 }
 
@@ -44,7 +44,7 @@ function holder(code, offset) {
  */
 export function split(path, text) {
   const code = maskRust(path, text);
-  const ranges = testRanges(code).map(([start, end]) => ({ start, end, top: depthAt(code, start) === 0, holder: holder(code, start) }));
+  const ranges = testRanges(path, code).map(([start, end]) => ({ start, end, top: depthAt(code, start) === 0, holder: holder(code, start) }));
   const [body, tests] = [[], []];
   let offset = 0;
   for (const [number, line] of text.split('\n').entries()) {
@@ -123,8 +123,8 @@ export const bodyOf = (path, text) => split(path, text).body.map(({ line }) => l
 export const withTests = (path, body, text) => `${body}\n${split(path, text).tests.join('\n')}\n`;
 
 /** Whether the line `number` of masked code, counted from 1, belongs to its tests. */
-function inTests(code, number) {
-  return testRanges(code).some(([start, end]) => lineAt(code, start) <= number && number <= lineAt(code, end - 1));
+function inTests(path, code, number) {
+  return testRanges(path, code).some(([start, end]) => lineAt(code, start) <= number && number <= lineAt(code, end - 1));
 }
 
 /** The tests of a file: their full names, as cargo prints them, and their text. */
@@ -169,7 +169,7 @@ export function withoutBroken(path, text, errors, whole) {
   const added = text.split('\n').indexOf(ADDED);
   let kept = text;
   for (const { message, line } of errors) {
-    if (!whole && !inTests(code, line) && !(added >= 0 && line > added)) return null;
+    if (!whole && !inTests(path, code, line) && !(added >= 0 && line > added)) return null;
     const holds = ({ start, end }) => start < starts[line] && end > starts[line - 1];
     const item = imports.find(holds);
     const body = functions.find(holds);
