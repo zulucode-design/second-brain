@@ -50,13 +50,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { Checkout, HOME_FOLDERS, run, wasInterrupted } from './fix-proof/checkout.mjs';
 import { asksForLine, bodyOf, buildErrors, changedTests, CRATE, isTestFile, markTestModules, oldBody, readResults, sharingTests, takesByPath, testFunctions, withTests, withoutBroken } from './fix-proof/rust.mjs';
-import { mentions, missingImport, withoutImport } from './fix-proof/script.mjs';
 import { commit, git } from './guard/tree.mjs';
 
 const MINUTE = 60_000;
 const own = (path) => fileURLToPath(new URL(path, import.meta.url));
 const TOOL = createHash('sha256');
-for (const name of ['fix-proof.mjs', 'fix-proof/checkout.mjs', 'fix-proof/reporter.mjs', 'fix-proof/rust.mjs', 'fix-proof/script.mjs', 'guard/source.mjs', 'guard/tree.mjs', 'no-gtk.mjs', 'test-rust.mjs']) TOOL.update(readFileSync(own(name))).update('\0');
+for (const name of ['fix-proof.mjs', 'fix-proof/checkout.mjs', 'fix-proof/reporter.mjs', 'fix-proof/rust.mjs', 'guard/source.mjs', 'guard/tree.mjs', 'no-gtk.mjs', 'test-rust.mjs']) TOOL.update(readFileSync(own(name))).update('\0');
 const VERSION = TOOL.digest('hex').slice(0, 16);
 
 // The guard reads the list of known mistakes, so that one is not a document.
@@ -277,7 +276,7 @@ function testEnvironment(root, home) {
   return { ...Object.fromEntries(kept), ...set };
 }
 
-/** Runs test files of the checkout. `broken` tells of a file that could not be loaded, and `errors` why. */
+/** Runs test files of the checkout. `broken` tells of a file that could not be loaded, and `detail` why. */
 async function runFiles(checkout, files, env) {
   const { output, timeout } = await run(process.execPath, ['--test', `--test-reporter=${pathToFileURL(own('fix-proof/reporter.mjs'))}`, '--test-reporter-destination=stdout', ...files], { cwd: checkout.tree, env, limit: 5 * MINUTE });
   if (timeout) return { stopped: 'timeout', detail: 'the run took longer than 5 minutes' };
@@ -287,56 +286,18 @@ async function runFiles(checkout, files, env) {
   const broken = lines.some(({ file, result }) => file && result === 'failed');
   const detail = firstLine(errors.match(/^(?:\w*Error\b.*|error: .*)$/m)?.[0] ?? (errors || output));
   if (/ERR_MODULE_NOT_FOUND.*Cannot find package/.test(errors)) return { stopped: 'packages', detail };
-  return { ...(!results.length && broken ? { stopped: 'import' } : { results }), broken, detail, errors };
-}
-
-/** Takes an import out of the test files of the checkout. Returns the names that went, for each file that had it. */
-function dropImports(checkout, files, missing) {
-  return (missing ? files : []).flatMap((path) => {
-    const target = join(checkout.tree, path);
-    const text = readFileSync(target, 'utf8');
-    const kept = withoutImport(text, missing, target, checkout.tree);
-    writeFileSync(target, kept.text);
-    return kept.text === text ? [] : [{ target, names: kept.names }];
-  });
-}
-
-/** Whether a test could tell that an import went from its file. One that a helper made is in no known place. */
-function knows(checkout, files, dropped, key) {
-  const [file, line, column] = JSON.parse(key);
-  if (!files.some((path) => join(checkout.tree, path) === file)) return true;
-  const names = dropped.filter(({ target }) => target === file).flatMap(({ names: gone }) => gone);
-  return names.length > 0 && mentions(file, readFileSync(file, 'utf8'), names, line, column);
+  return { ...(!results.length && broken ? { stopped: 'import' } : { results }), broken, detail };
 }
 
 // Both runners return { results } with one entry for each test, or { stopped, detail } when no test could run.
 // `start` makes the checkout anew and gives the environment, so that no run of tests sees what an earlier one left.
-// With `narrow` they take the tests that need what is missing out of the checkout, and run the others. The Node runner
-// then returns `missing`, and run again with that as `gone`, it takes the same out of the checkout before it starts.
+// With `narrow` the Rust runner takes the tests that do not build out of the checkout, and runs the others. A Node file
+// that cannot be loaded says nothing: without its import it is another test, and may fail for that and not for the fix.
 // `last` is what stays of a fix in a last try, see `prove`.
 const runners = {
   node: {
     select: (changes) => changes.filter(({ path, now }) => isNodeTest(path) && now !== null).map(({ path }) => path),
-    async run(checkout, files, start, narrow, gone = []) {
-      const first = start();
-      for (const name of gone) dropImports(checkout, files, name);
-      let result = await runFiles(checkout, files, first);
-      let hidden;
-      let dropped;
-      const missing = [];
-      for (let round = 0; narrow && result.broken && round < 5; round += 1) {
-        missing.push(missingImport(result.errors));
-        const env = start();
-        const went = missing.map((name) => dropImports(checkout, files, name));
-        if (!went.at(-1).length) break;
-        dropped = went.flat();
-        hidden ??= result.detail;
-        result = await runFiles(checkout, files, env);
-      }
-      if (!hidden) return result;
-      if (result.stopped) return { ...result, detail: hidden };
-      return { hidden, kind: 'import', results: result.results.map((each) => ({ ...each, assertion: each.assertion && !knows(checkout, files, dropped, each.key) })), missing };
-    },
+    run: (checkout, files, start) => runFiles(checkout, files, start()),
   },
   rust: {
     last: ['files'],
@@ -366,7 +327,7 @@ const runners = {
       // The tests were built on the old code, so what they lack is ruled out, and a panic in the app or in a crate
       // it calls is the old code's own: many a fix here is for such a panic. Only a returned error is no proof.
       const results = readResults(output).map((result) => ({ ...result, assertion: result.should || Boolean(result.at) }));
-      return code !== 0 && !results.some(({ result }) => result === 'failed') ? { stopped: 'died', detail: firstLine(output.match(/^error: test failed.*|^.*\(signal: .*$/m)?.[0] ?? output) } : { results, hidden, kind: 'compile' };
+      return code !== 0 && !results.some(({ result }) => result === 'failed') ? { stopped: 'died', detail: firstLine(output.match(/^error: test failed.*|^.*\(signal: .*$/m)?.[0] ?? output) } : { results, hidden };
     },
   },
 };
@@ -424,7 +385,7 @@ const STOPPED = {
 };
 const ADVICE = {
   compile: 'The test uses something this fix added. Test through code that was there before: the command, worker or controller. Or commit the new helper or signature first as `refactor`, with the old behaviour, and the fix after it.',
-  import: 'The test uses a file or an export this fix added. Test through code that was there before, or commit the new helper first as `refactor`, with the old behaviour, and the fix after it.',
+  import: 'The test file uses a file or an export this fix added. Put the tests of what is new in a file of their own. Or test through code that was there before, or commit the new helper first as `refactor`, with the old behaviour, and the fix after it.',
   timeout: 'Give the wait in the test a limit of its own and assert on the result.',
   died: 'Make the test assert on the result.',
   skipped: 'A skipped test proves nothing. Make it run, or say in the reason where it was seen to fail.',
@@ -448,7 +409,7 @@ function judge(without, passed, keep) {
   const failed = without.results.filter(({ key, result }) => result === 'failed' && passed.has(key));
   const red = failed.find(({ assertion }) => assertion);
   if (red) return { proven: true, test: red.name, message: `${firstLine(red.message)}${red.at ? ` (${red.at})` : ''}` };
-  if (without.hidden) return no(without.kind, `some of its tests need something the fix added (${without.hidden}), and no other test fails on an assertion without it`);
+  if (without.hidden) return no('compile', `some of its tests need something the fix added (${without.hidden}), and no other test fails on an assertion without it`);
   if (failed.length) return no(failed[0].timeout ? 'timeout' : 'error', `without the fix, "${failed[0].name}" fails: ${firstLine(failed[0].message)}`);
   if (without.broken) return no('import', `without the fix, ${STOPPED.import(without.detail)}`);
   if (keep === 'all') return no('new-only', 'its tests need something the fix added, and pass while the code that was there before is as it was');
@@ -456,7 +417,7 @@ function judge(without, passed, keep) {
 }
 
 /** The tests that passed in a run. Two of one name in one place are told apart by nothing, so both must pass. */
-function passing({ results = [] }) {
+function passing({ results }) {
   const passed = new Set(results.filter(({ result }) => result === 'passed').map(({ key }) => key));
   for (const { key, result } of results) if (result !== 'passed') passed.delete(key);
   return passed;
@@ -499,10 +460,7 @@ async function prove(checkout, sha, prover) {
         takeOut(checkout, shippedChanges(checkout.folder, fix, keep), prover);
         return env;
       };
-      const ran = await runTests(checkout, tests, without, Boolean(keep));
-      let result = judge(ran, passed, keep);
-      // What a module did when it loaded went with its import. A test that fails for that fails with the fix in place as well.
-      if (result.proven && ran.missing) result = judge(ran, passed.intersection(passing(await runTests(checkout, tests, start, false, ran.missing))), keep);
+      const result = judge(await runTests(checkout, tests, without, Boolean(keep)), passed, keep);
       if (result.proven && (keep || !addsFiles)) return result;
       if (result.proven) continue;
       // What still stands in the way with the new items in place says more than their absence.
