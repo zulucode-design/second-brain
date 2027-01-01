@@ -17,10 +17,12 @@ function bindings(list) {
   return names.every(Boolean) ? names : undefined;
 }
 
-/** A top-level `const` or `let` that declares one thing: where it ends and the names it brings. Undefined when either is not certain. */
+/** A `const` or `let` at the top level that declares one thing: where it ends and the names it brings. Undefined when either is not certain. */
 function declaration(code, start) {
   const head = code.slice(start).match(/^(?:const|let)\s+([\w$]+|\{[^{}]*\}|\[[^[\]]*\])\s*=/);
-  const names = head && bindings(head[1]);
+  const before = code.slice(0, start);
+  const top = before.match(/[([{]/g)?.length === before.match(/[)\]}]/g)?.length;
+  const names = head && top && bindings(head[1]);
   for (let at = names ? start + head[0].length : code.length; at < code.length; at = /[([{]/.test(code[at]) ? closing(code, at) : at + 1) {
     if (code[at] === ';') return { end: at + 1, names };
     // Another name follows, or a statement without a semicolon may have ended with its line.
@@ -30,9 +32,8 @@ function declaration(code, start) {
 }
 
 /**
- * The test file without the import of what is missing, each other character where it was. The names it brought are
- * declared at the end, without a value: so a test that uses one fails with the fix in place as well, whatever else has
- * such a name, and proves nothing. Only what names that very module goes, since the test would fail without any other:
+ * The test file without the import of what is missing, each other line where it was. Every use of a name it brought now
+ * throws, whatever else had such a name: so a test that uses one fails with the fix in place as well, and proves nothing. Only what names that very module goes, since the test would fail without any other:
  * `path` is that of the test file in `tree`. What is not certain to be one import or one declaration stays, because more
  * than the missing could go with it.
  * All test files are in tests/ itself, as `pnpm test` runs no others, so in each of them a specifier means the same.
@@ -57,5 +58,6 @@ export function withoutImport(text, { file, module, name }, path, tree) {
     if (end && /\b(?:import|require|readFile(?:Sync)?)\s*\(/.test(code.slice(start, end)) && strings(start, end).some(isFile)) cuts.push({ start, end, names });
   }
   const rest = cuts.reduce((all, { start, end }) => all.slice(0, start) + all.slice(start, end).replace(/[^\n]/g, ' ') + all.slice(end), text);
-  return rest + cuts.flatMap(({ names }) => names).map((gone) => `\nlet ${gone};`).join('');
+  // A property of the global object is the one thing that can throw on each use, also on `typeof`.
+  return cuts.flatMap(({ names }) => names).map((gone) => `Object.defineProperty(globalThis, '${gone}', { get() { throw new ReferenceError('${gone} is missing'); } }); `).join('') + rest;
 }
