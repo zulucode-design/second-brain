@@ -67,7 +67,6 @@ test('a fix whose test fails without it is proven, and a second run runs nothing
   const { root, git, commit, prove } = makeRepo(t);
   commit('fix(math)!: add', { ...PROVEN, 'src/new.mjs': 'export {};\n', 'docs/a.md': 'x' });
   commit('feat: more', { 'src/other.mjs': '' });
-  commit('fix: a typo in the documents', { 'README.md': 'x' });
   // Work that is not committed: an edit, a staged file and a stash.
   writeFileSync(join(root, 'src/add.mjs'), 'stashed');
   git('stash');
@@ -79,12 +78,24 @@ test('a fix whose test fails without it is proven, and a second run runs nothing
 
   const first = prove();
   assert.equal(first.status, 0);
-  assert.deepEqual(first.verdicts, ['proven', 'nothing']);
+  assert.deepEqual(first.verdicts, ['proven']);
   assert.equal(first.report.commits[0].test, 'it adds');
   assert.match(first.report.commits[0].message, /strictly equal/);
   assert.equal(first.report.commits[0].cached, undefined);
   assert.equal(prove().report.commits[0].cached, true);
   assert.deepEqual(mine(), before);
+});
+
+test('a fix of only tests or documents needs a reason too', (t) => {
+  const { commit, prove } = makeRepo(t);
+  const changes = { document: 'README.md', test: 'tests/other.test.mjs', sample: 'src-tauri/test-fixtures/a.txt' };
+  for (const [name, path] of Object.entries(changes)) commit(`fix: a ${name}`, { [path]: '' });
+  const { status, verdicts, report } = prove();
+  assert.equal(status, 1);
+  assert.deepEqual(verdicts, ['no-code', 'no-code', 'no-code']);
+  for (const { sha } of report.commits) commit(`docs: why\n\nFix-Proof-For: ${sha} none, read again by hand`, { 'README.md': sha });
+  commit('fix: one more\n\nFix-Proof: none, read again by hand', { 'README.md': 'x' });
+  assert.deepEqual(prove().verdicts, ['excused', 'excused', 'excused', 'excused']);
 });
 
 test('a test that passes without the fix, a skipped one and none at all prove nothing', (t) => {
@@ -707,9 +718,9 @@ test('a fix of code that ships is never taken for a change of tests only', (t) =
   staged('feat: the link', '120000', 'value.rs', 'src-tauri/src/live.rs');
   staged('fix: link', '100644', value(2), 'src-tauri/src/value.rs');
   const { report, verdicts } = prove();
-  assert.deepEqual(verdicts, ['none', 'none', 'none', 'covered', 'covered', 'covered', 'nothing', ...paths.map(() => 'covered'), 'covered', 'nothing', 'covered'], JSON.stringify(report.commits, null, 1));
+  assert.deepEqual(verdicts, ['none', 'none', 'none', 'covered', 'covered', 'covered', 'no-code', ...paths.map(() => 'covered'), 'covered', 'no-code', 'covered'], JSON.stringify(report.commits, null, 1));
   assert.match(report.commits[3].reason, /its line 1 has both test code and shipped code/);
-  for (const { reason, subject, kind } of report.commits.slice(7)) if (kind) assert.match(reason, /takes in code by a path, a link or a macro/, subject);
+  for (const { reason, subject, kind } of report.commits.slice(7)) if (kind === 'covered') assert.match(reason, /takes in code by a path, a link or a macro/, subject);
 });
 
 test('what this machine cannot build is reported apart from what is unproven', (t) => {

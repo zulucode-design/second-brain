@@ -68,7 +68,8 @@ Each finding names its form in [docs/agents/defects/forms.json](docs/agents/defe
 Before a change goes to any review, whoever wrote it answers the guide again against the diff and fixes
 what turns up. A commit that fixes a defect has type `fix` and a test that fails on an assertion without
 the fix; `pnpm fix-proof` checks that before a review and in CI. Where no test can, the last paragraph of
-the commit message says `Fix-Proof: none, <reason>`. A fix that updates a Node package needs that line too
+the commit message says `Fix-Proof: none, <reason>`. A commit that repairs only a test or a document has
+type `test` or `docs`, not `fix`. A fix that updates a Node package needs that line too
 unless its other changes prove it, because the check never installs the old package. Put the Node tests of
 an export or file that the fix adds in a test file of their own: a file that cannot load without the fix
 proves nothing. To settle an older commit, a later one says `Fix-Proof-For: <sha> none, <reason>`, or

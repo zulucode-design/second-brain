@@ -18,7 +18,7 @@
 // that may use it runs: those of the file, or all of them. Rust builds go to CARGO_TARGET_DIR or src-tauri/target, as
 // those of `pnpm test:rust`.
 //
-// A fix without such a test says why in a trailer, `Fix-Proof: none, <reason>`, on one line or with the further lines
+// A fix without such a test, also one of only tests or documents, says why in a trailer, `Fix-Proof: none, <reason>`, on one line or with the further lines
 // indented. Published commits cannot change, so
 // a later commit may carry `Fix-Proof-For: <sha> none, <reason>`, or `Fix-Proof-For: <sha>` when its own tests prove
 // the older fix. Proofs are kept in <git common dir>/sb-fix-proof, because the result of a commit never changes.
@@ -390,6 +390,7 @@ const ADVICE = {
   died: 'Make the test assert on the result.',
   skipped: 'A skipped test proves nothing. Make it run, or say in the reason where it was seen to fail.',
   none: 'Add a test that fails without the fix.',
+  'no-code': 'Give such a commit the type `test` or `docs`. If it is a fix all the same, say in the reason how you saw it work.',
   'not-run': 'If the test is for another system, say in the reason where it was seen to fail without the fix.',
   passes: 'The test does not reach the defect. Start it from the state that broke, through the code the app runs. If the fix acts on another system only, say in the reason where the test was seen to fail.',
   'new-only': 'So the test reaches only the new helper, and nothing shows that the app uses it. Test through code that was there before: the command, worker or controller.',
@@ -535,7 +536,7 @@ async function main() {
       try {
         const changes = readChanges(sha);
         if (!changes.some(({ path }) => !isDocument(path)) || !shippedChanges(work().folder, changes).length) {
-          add('nothing', { reason: 'it changes only tests or documents' });
+          add('UNPROVEN', { kind: 'no-code', reason: 'it changes only tests or documents, so there is no fix to take out' });
           continue;
         }
       } catch (error) {
