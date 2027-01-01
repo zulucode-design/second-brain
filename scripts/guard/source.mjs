@@ -343,7 +343,7 @@ export function closing(code, open) {
 }
 
 /** The parts of canonical Rust that only test builds compile, as [start, end] offsets. */
-function testRanges(code) {
+function canonicalTestRanges(code) {
   const ranges = [];
   const attribute = /(?:#\[[^\]]*\])*?#\[(?:cfg\((?:all\()?test\b|(?:tokio::)?test\b)/g;
   const item = /^(?:pub(?:\([^)]*\))? ?)?(?:(?:async|unsafe|extern(?:"")?|default) ?)*(?:const|static|fn|mod|use|impl|struct|enum|trait|type|let|thread_local|macro_rules)\b/;
@@ -362,6 +362,14 @@ function testRanges(code) {
 
 // Only the file itself proves that no user gets it, not its name or a `mod` line in some other file.
 const TEST_FILE = /^(?:#!\[[^\]]*\])*?#!\[cfg\(test\)\]/;
+export const isTestOnly = (path, masked) => TEST_FILE.test(canonical(masked, true, path).code);
+
+/** The parts of masked Rust that only test builds compile, as [start, end] offsets. */
+export function testRanges(path, masked) {
+  const { code, from } = canonical(masked, true, path);
+  return canonicalTestRanges(code).map(([start, end]) => [from[start], from[Math.min(end, code.length) - 1] + 1]);
+}
+
 export const isScript = (path) => /\.(?:[cm]?[jt]s|svelte)$/.test(path);
 const parsed = new Map();
 
@@ -371,7 +379,7 @@ export function rust(path, text) {
     const all = maskRust(path, text);
     let [code, tests, from] = ['', '', 0];
     const whole = canonical(all, true, path);
-    for (const [start, end] of TEST_FILE.test(whole.code) ? [[0, all.length]] : testRanges(whole.code).map((range) => range.map((at) => whole.from[at]))) {
+    for (const [start, end] of isTestOnly(path, all) ? [[0, all.length]] : testRanges(path, all)) {
       code += all.slice(from, start) + blank(all.slice(start, end));
       tests += blank(all.slice(from, start)) + all.slice(start, end);
       from = end;
@@ -511,6 +519,20 @@ export function splitArguments(text, types = false) {
 export const implType = (head) => head.match(/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:unsafe\s+)?(?:impl|trait)\b([^]*)$/)?.[1]
   .replace(/^\s*<(?:->|[^<>]|<(?:->|[^<>]|<[^<>]*>)*>)*>/, '').replace(/^.*\bfor\b(?!\s*<)/s, '').match(/[\w:]+/)?.[0].split('::').at(-1);
 
+/** Where the parameters of the function whose name ends at `at` start and end, and the offset of its body's brace, or -1. */
+export function functionParts(code, at) {
+  let open = at;
+  // The bounds of a type parameter may hold brackets and arrows of their own.
+  for (let depth = 0; open < code.length && (depth || code[open] !== '('); open += 1) {
+    if (depth && /[([{]/.test(code[open])) open = closing(code, open) - 1;
+    else depth += code[open] === '<' ? 1 : code[open] === '>' && !/[-=]/.test(code[open - 1]) ? -1 : 0;
+  }
+  const afterParameters = closing(code, open);
+  let body = afterParameters;
+  while (body < code.length && !/[{;]/.test(code[body])) body = /[([]/.test(code[body]) ? closing(code, body) : body + 1;
+  return { open, afterParameters, body: code[body] === '{' ? body : -1 };
+}
+
 const functionsOf = new WeakMap();
 
 /** Every shipped function: its name, `impl` type, parameters, return type and body offsets. */
@@ -526,16 +548,8 @@ export function rustFunctions(files) {
       end: closing(code, match.index + match[0].length - 1),
     }));
     for (const match of code.matchAll(/\bfn (\w+)/g)) {
-      let open = match.index + match[0].length;
-      // The bounds of a type parameter may hold brackets and arrows of their own.
-      for (let depth = 0; open < code.length && (depth || code[open] !== '('); open += 1) {
-        if (depth && /[([{]/.test(code[open])) open = closing(code, open) - 1;
-        else depth += code[open] === '<' ? 1 : code[open] === '>' && !/[-=]/.test(code[open - 1]) ? -1 : 0;
-      }
-      const afterParameters = closing(code, open);
-      let bodyAt = afterParameters;
-      while (bodyAt < code.length && !/[{;]/.test(code[bodyAt])) bodyAt = /[([]/.test(code[bodyAt]) ? closing(code, bodyAt) : bodyAt + 1;
-      if (code[bodyAt] !== '{') continue;
+      const { open, afterParameters, body: bodyAt } = functionParts(code, match.index + match[0].length);
+      if (bodyAt < 0) continue;
       let head = match.index;
       while (head > 0 && !/[;{}]/.test(code[head - 1])) head -= 1;
       const parameters = splitArguments(code.slice(open + 1, afterParameters - 1), true).filter(Boolean);

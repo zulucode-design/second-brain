@@ -1,0 +1,7 @@
+The word `loop` in the name of a test is no loop.
+--- tests/save.test.mjs
+test('the save loop ends', async () => {
+  save();
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(saved, true);
+});

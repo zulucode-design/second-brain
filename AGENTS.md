@@ -66,8 +66,15 @@ Each finding names its form in [docs/agents/defects/forms.json](docs/agents/defe
 `FORM: kind/form`, or `FORM: new` when none fits.
 
 Before a change goes to any review, whoever wrote it answers the guide again against the diff and fixes
-what turns up. Once #296 lands, every commit that fixes a defect also carries a test that fails without
-the fix.
+what turns up. A commit that fixes a defect has type `fix` and a test that fails on an assertion without
+the fix; `pnpm fix-proof` checks that before a review and in CI. Where no test can, the last paragraph of
+the commit message says `Fix-Proof: none, <reason>`. A commit that repairs only a test or a document has
+type `test` or `docs`, not `fix`. A fix that updates a Node package needs that line too
+unless its other changes prove it, because the check never installs the old package. Put the Node tests of
+an export or file that the fix adds in a test file of their own: a file that cannot load without the fix
+proves nothing. To settle an older commit, a later one says `Fix-Proof-For: <sha> none, <reason>`, or
+`Fix-Proof-For: <sha>` when its own tests prove that fix. Keep the reason on one line, or indent the lines
+after it; git drops the rest otherwise.
 
 Every new head commit is reviewed, at the smallest scope that covers what is new in it. "Code" here is
 any file the branch changes outside `docs/`.
@@ -83,9 +90,10 @@ than `docs/` and Markdown also needs two independent whole reviews over its life
 misses defects the other finds: usually its first review and its closing pass. A reviewer who was given
 earlier findings to confirm is not independent. Such a branch whose first review is clean gets a second.
 After that, a head with no new code needs only the light review.
-`python3 ~/sb-sol/review.py <worktree> --issue <N>` runs `pnpm guard` and `pnpm verify`, picks the scope,
-runs Sol and keeps the record. On red it exits 5 and starts no review; Claude has the code fixed first.
-Where that script is missing, run both commands and apply the table by hand.
+`python3 ~/sb-sol/review.py <worktree> --issue <N>` runs `pnpm guard`, `pnpm verify` and
+`pnpm fix-proof`, picks the scope, gives the reviewer the reason of every fix excused by a trailer, runs Sol
+and keeps the record. On red it exits 5 and starts no review; Claude has the code fixed first. Where that
+script is missing, run the three commands and apply the table by hand.
 
 Fix every finding, at every site of its defect class. A finding may stay unfixed only when a follow-up
 issue is open to fix it and the PR body names the finding, the reason it stays, and that issue's

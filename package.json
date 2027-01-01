@@ -22,6 +22,7 @@
     "test:rust": "node scripts/test-rust.mjs",
     "lint:rust": "node scripts/lint-rust.mjs",
     "guard": "node scripts/guard.mjs",
+    "fix-proof": "node scripts/fix-proof.mjs",
     "verify": "node scripts/verify.mjs",
     "sidecar:prepare": "node scripts/prepare-syncthing.mjs",
     "alpha:harness": "node scripts/alpha-harness.mjs sync",

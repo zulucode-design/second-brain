@@ -139,6 +139,14 @@ test('a call runs the function its file means, not one that shares the name', ()
   assert.equal(found('confined-paths', { [A]: command, [B]: checks('ensure_note_path(path)'), 'src-tauri/src/c.rs': checks('open(path)').replace('X', 'Y') }, {}).length, 1);
 });
 
+test('a field that only test builds have hides nothing after it', () => {
+  const state = '#[derive(Default)]\npub struct State {\n    #[cfg(test)]\n    scans: AtomicUsize,\n    #[cfg(test)]\n    pub(crate) events: Vec<u8>\n}\n';
+  assert.deepEqual(found('raw-write', { [A]: state + write }, {}), [`${A}:9`]);
+  const made = 'fn make() -> State {\n    State {\n        #[cfg(test)]\n        scans: AtomicUsize::new(0),\n    }\n}\n';
+  assert.deepEqual(found('raw-write', { [A]: made + write }, {}), [`${A}:8`]);
+  assert.deepEqual(found('raw-write', { [A]: `#[cfg(test)]\npub(crate) fn helper<A, B>(a: A, b: B) {\n    fs::write("a", "x").unwrap();\n}\n` }, {}), []);
+});
+
 test('guard-allow on the line above excuses a hit, for its own rule and with a reason', () => {
   const allowed = (comment) => ({ [A]: `fn save(path: &Path) {\n    ${comment}\n    fs::write(path, "x").unwrap();\n}\n` });
   assert.deepEqual(found('raw-write', allowed('// guard-allow raw-write: the file is new and private to this run'), {}), []);
