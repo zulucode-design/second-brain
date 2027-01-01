@@ -303,13 +303,16 @@ function dropImports(checkout, files, missing) {
 
 // Both runners return { results } with one entry for each test, or { stopped, detail } when no test could run.
 // `start` makes the checkout anew and gives the environment, so that no run of tests sees what an earlier one left.
-// With `narrow` they take the tests that need what is missing out of the checkout, and run the others.
+// With `narrow` they take the tests that need what is missing out of the checkout, and run the others. The Node runner
+// then returns `missing`, and run again with that as `gone`, it takes the same out of the checkout before it starts.
 // `last` is what stays of a fix in a last try, see `prove`.
 const runners = {
   node: {
     select: (changes) => changes.filter(({ path, now }) => isNodeTest(path) && now !== null).map(({ path }) => path),
-    async run(checkout, files, start, narrow) {
-      let result = await runFiles(checkout, files, start());
+    async run(checkout, files, start, narrow, gone = []) {
+      const first = start();
+      for (const name of gone) dropImports(checkout, files, name);
+      let result = await runFiles(checkout, files, first);
       let hidden;
       const missing = [];
       for (let round = 0; narrow && result.broken && round < 5; round += 1) {
@@ -321,7 +324,7 @@ const runners = {
       }
       if (!hidden) return result;
       if (result.stopped) return { ...result, detail: hidden };
-      return { hidden, kind: 'import', results: result.results };
+      return { hidden, kind: 'import', results: result.results, missing };
     },
   },
   rust: {
@@ -441,6 +444,13 @@ function judge(without, passed, keep) {
   return no('passes', `its tests also pass without the fix (${without.results.length} run)`);
 }
 
+/** The tests that passed in a run. Two of one name in one place are told apart by nothing, so both must pass. */
+function passing({ results = [] }) {
+  const passed = new Set(results.filter(({ result }) => result === 'passed').map(({ key }) => key));
+  for (const { key, result } of results) if (result !== 'passed') passed.delete(key);
+  return passed;
+}
+
 /** Whether the tests that `prover` changed fail without the fix `sha`. */
 async function prove(checkout, sha, prover) {
   const changes = readChanges(prover);
@@ -459,9 +469,7 @@ async function prove(checkout, sha, prover) {
       misses.push(no('broken', `with the fix in place, ${STOPPED[kept.stopped](kept.detail)}`));
       continue;
     }
-    // Two tests of one name in one place are told apart by nothing, so both must pass.
-    const passed = new Set(kept.results.filter(({ result }) => result === 'passed').map(({ key }) => key));
-    for (const { key, result } of kept.results) if (result !== 'passed') passed.delete(key);
+    const passed = passing(kept);
     if (!passed.size) {
       const failed = kept.results.find(({ result }) => result === 'failed');
       misses.push(failed ? no('broken', `with the fix in place, "${failed.name}" fails: ${firstLine(failed.message)}`)
@@ -480,7 +488,10 @@ async function prove(checkout, sha, prover) {
         takeOut(checkout, shippedChanges(checkout.folder, fix, keep), prover);
         return env;
       };
-      const result = judge(await runTests(checkout, tests, without, Boolean(keep)), passed, keep);
+      const ran = await runTests(checkout, tests, without, Boolean(keep));
+      let result = judge(ran, passed, keep);
+      // Taking an import out can itself make a test fail. Such a test fails with the fix in place as well.
+      if (result.proven && ran.missing) result = judge(ran, passed.intersection(passing(await runTests(checkout, tests, start, false, ran.missing))), keep);
       if (result.proven && (keep || !addsFiles)) return result;
       if (result.proven) continue;
       // What still stands in the way with the new items in place says more than their absence.

@@ -777,8 +777,11 @@ test('a text in the code that looks like an import or a module is not changed, s
   const lib = (body) => crate(`mod support;\npub const SAMPLE: &str = r"${text}";\npub fn add(a: i32, b: i32) -> i32 {\n    ${body}\n}`, body === 'a + b' ? rustTest('adds', 'assert_eq!(add(3, 0), 3);') + rustTest('sample', `assert_eq!(SAMPLE.len(), ${text.length});`) : '');
   commit('feat: crate', { 'src-tauri/Cargo.toml': CARGO, 'src-tauri/Cargo.lock': LOCK, 'src-tauri/src/support.rs': '#![cfg(test)]\n', ...lib('a - b') });
   commit('fix: rust', lib('a + b'));
+  // Without a semicolon the import seems to go on into the next statement, which brings a name of the test itself.
+  commit('feat: old', { 'src/add.mjs': WRONG });
+  commit('fix: binding', { 'src/add.mjs': `${RIGHT}export const sum = add;\n`, 'tests/add.test.mjs': `${testOf('add(3, 0)', 3).replace("add.mjs';", "add.mjs'\nconst { sum } = { sum: 42 };\nimport { sum as added } from '../src/add.mjs';")}test('binding', () => assert.equal(typeof sum, 'number'));\ntest('sum', () => assert.equal(added(1, 2), 3));\n` });
   const { report, verdicts } = prove();
-  assert.deepEqual(verdicts, ['import', 'passes'], JSON.stringify(report.commits, null, 1));
+  assert.deepEqual(verdicts, ['import', 'passes', 'import'], JSON.stringify(report.commits, null, 1));
 });
 
 test('a brace in the type a Rust helper returns is not taken for its body', () => {
