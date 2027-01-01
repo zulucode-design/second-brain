@@ -12,15 +12,19 @@ const WINDOWS = process.platform === 'win32';
 let running;
 let interrupted = false;
 export const wasInterrupted = () => interrupted;
-const stop = (child) => {
-  if (WINDOWS) spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F']);
-  else {
-    try {
-      process.kill(-child.pid, 'SIGKILL');
-    } catch (error) {
-      if (error.code !== 'ESRCH') throw error;
-    }
+const endGroup = (child) => {
+  try {
+    process.kill(-child.pid, 'SIGKILL');
+  } catch (error) {
+    if (error.code !== 'ESRCH') throw error;
   }
+};
+/** Ends a child and its output, which a program that left its group may hold open. Once the child has ended, its PID may be that of another program. */
+const stop = (child) => {
+  const ended = child.exitCode !== null || child.signalCode !== null;
+  if (!ended && WINDOWS) spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F']);
+  else if (!ended) endGroup(child);
+  for (const stream of [child.stdout, child.stderr]) stream.destroy();
 };
 // The run ends by itself once the child is gone, so that the checkout is removed on the usual way out.
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {
@@ -51,14 +55,12 @@ export async function run(command, args, { cwd, env, limit }) {
     const timer = setTimeout(() => {
       timeout = true;
       stop(child);
-      // `close` would wait for a program that left the group and still holds the output.
-      for (const stream of [child.stdout, child.stderr]) stream.destroy();
     }, limit);
     child.on('error', (error) => { clearTimeout(timer); fail(new Error(`${command} did not start: ${error.message}`)); });
     // Before `close`, which waits for whoever still holds the output.
     if (!WINDOWS) child.on('exit', () => {
       try {
-        stop(child);
+        endGroup(child);
         endLeftovers(folder);
       } catch (error) {
         fail(error);

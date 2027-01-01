@@ -466,7 +466,7 @@ for (const detached of [false, true]) {
   assert.deepEqual(alive(), []);
 });
 
-test('a program that holds the output and cannot be found does not hold up the limit', async (t) => {
+test('a program that holds the output and cannot be found does not hold up the limit, which then stops nothing else', async (t) => {
   const folder = mkdtempSync(join(tmpdir(), 'second-brain-fix-proof-test-'));
   const pidFile = join(folder, 'pid');
   const holds = () => {
@@ -490,14 +490,25 @@ test('a program that holds the output and cannot be found does not hold up the l
 child.unref();
 require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, child.pid + '\\n');`;
   const code = `(await import('node:fs')).writeFileSync(${JSON.stringify(join(folder, 'owner-'))} + process.pid + '-test', '');
-const { run } = await import(${JSON.stringify(new URL('../scripts/fix-proof/checkout.mjs', import.meta.url).href)});
+const programs = (await import('node:child_process')).default;
 const started = Date.now();
+// By the time of the limit the PID of the program may be that of another one.
+const stopped = [];
+for (const [owner, name] of [[process, 'kill'], [programs, 'spawnSync']]) {
+  const real = owner[name];
+  owner[name] = (...args) => {
+    if (args[1] && Date.now() - started >= 1_000) stopped.push(name);
+    return real.apply(owner, args);
+  };
+}
+(await import('node:module')).syncBuiltinESMExports();
+const { run } = await import(${JSON.stringify(new URL('../scripts/fix-proof/checkout.mjs', import.meta.url).href)});
 const { timeout } = await run(process.execPath, ['-e', ${JSON.stringify(main)}], { cwd: '.', env: { ...process.env, HOME: ${JSON.stringify(join(folder, 'home'))} }, limit: 1_000 });
-console.log(JSON.stringify({ timeout, late: Date.now() - started > 10_000 }));
+console.log(JSON.stringify({ timeout, late: Date.now() - started > 10_000, stopped }));
 process.exit();
 `;
   const { stdout, stderr } = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8' });
-  assert.equal(stdout, '{"timeout":true,"late":false}\n', stderr);
+  assert.equal(stdout, '{"timeout":true,"late":false,"stopped":[]}\n', stderr);
   assert.ok(holds(), 'the program was still there, so the limit did not wait for it');
 });
 
