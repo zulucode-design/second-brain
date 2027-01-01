@@ -110,28 +110,18 @@ function addedItems(path, now, old) {
   });
 }
 
-/** Whether a line of `now`, counted from 0, is in a function whose name `old` has not. */
-function inNewFunction(path, now, old) {
-  const code = maskRust(path, now);
-  const known = new Set([...maskRust(path, old).matchAll(/\bfn\s+(\w+)/g)].map((match) => match[1]));
-  const functions = [...code.matchAll(/\bfn\s+(\w+)/g)].map((match) => ({ name: match[1], body: functionParts(code, match.index + match[0].length).body })).filter(({ body }) => body >= 0)
-    .map(({ name, body }) => ({ name, first: lineAt(code, body) - 1, last: lineAt(code, closing(code, body) - 1) - 1 }));
-  return (number) => functions.some(({ name, first, last }) => first <= number && number <= last && !known.has(name));
-}
-
 /**
  * The body of `now` with the shipped code of `old`. `diff` gives the hunks between two texts as
  * [oldStart, oldCount, newStart, newCount]. A test hook stays when the block that holds it was there before.
  * With `keepItems` the functions, types and other items that `now` added follow at its end, used by nothing old.
  * A hook between lines that the fix changed has no place in the old code, and neither has one in a block whose first line
- * it changed or added, unless the function is new. A wrong place, or none, could fail a test that proves nothing, so the
- * fix is refused.
+ * it changed or added, since that block may be an old one under another name. A wrong place, or none, could fail a test
+ * that proves nothing, so the fix is refused.
  */
 export function oldBody(path, now, old, diff, keepItems) {
   const [after, before] = [split(path, now).body, split(path, old).body];
   const hunks = diff(tagged(before), tagged(after));
   const added = new Set(hunks.flatMap(([, , start, count]) => after.slice(start, start + count).map(({ number }) => number)));
-  const isNew = inNewFunction(path, now, old);
   const uncertain = () => cannot(path, 'it changed the lines around a test hook, and where the hook belongs in the old code is not certain');
   const lines = [];
   let from = 0;
@@ -140,8 +130,8 @@ export function oldBody(path, now, old, diff, keepItems) {
     const shipped = before.slice(start, start + count).filter((entry) => entry.holder === undefined).map(({ line }) => line);
     const arrived = after.slice(newStart, newStart + newCount);
     from = start + count;
-    const isHook = ({ holder: inTest }) => inTest !== undefined && !added.has(inTest);
-    if (arrived.some(({ holder: inTest, number }) => added.has(inTest) && !isNew(number))) throw uncertain();
+    if (arrived.some(({ holder: inTest }) => added.has(inTest))) throw uncertain();
+    const isHook = ({ holder: inTest }) => inTest !== undefined;
     const isCode = (entry) => !isHook(entry) && entry.line.trim();
     const [first, last] = [arrived.findIndex(isCode), arrived.findLastIndex(isCode)];
     const hooks = (part) => part.filter(isHook).map(({ line }) => line);

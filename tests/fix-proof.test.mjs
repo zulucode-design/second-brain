@@ -815,8 +815,8 @@ test('a fix is not taken out where a Rust test could fail only because code move
     ...['3', '9'].map((last) => refused(`hook before ${last}`,
       'pub fn log() -> Vec<u8> {\n    let mut log = vec![];\n    log.push(1);\n    log.push(4);\n    log\n}\n',
       `pub fn log() -> Vec<u8> {\n    let mut log = vec![];\n    log.push(2);\n    #[cfg(test)]\n    log.push(9);\n    log.push(${last});\n    log\n}\n${tests(rustTest('second', 'assert_eq!(super::log()[1], 9);'))}`, hook)),
-    ...[['pub fn log() -> u8 {\n', 'pub(crate) fn log() -> u8 {\n'], ['pub fn log() -> u8 {\n', 'pub fn log() -> u8 {\n    {\n    }\n']].map(([was, is], index) => refused(`hook in a changed block ${index}`,
-      `${was}    1\n}\n`, `${is.replace('    }\n', '')}    #[cfg(test)]\n    HOOK.with(|hook| hook.set(true));\n${index ? '    }\n' : ''}    1\n}\n#[cfg(test)]\nthread_local! {\n    static HOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };\n}\n${tests(rustTest('seen', 'super::log();\n        assert!(super::HOOK.with(|hook| hook.get()));'))}`, hook)),
+    ...['pub(crate) fn log() -> u8 {\n', 'pub fn log() -> u8 {\n    {\n', 'pub fn r#log() -> u8 {\n', 'pub fn log() -> u8 {\n    renamed()\n}\nfn renamed() -> u8 {\n'].map((is, index) => refused(`hook in a changed block ${index}`,
+      `pub fn log() -> u8 {\n    ${index === 3 ? 'inner()\n}\nfn inner() -> u8 {\n    ' : ''}1\n}\n`, `${is}    #[cfg(test)]\n    HOOK.with(|hook| hook.set(true));\n${index === 1 ? '    }\n' : ''}    1\n}\n#[cfg(test)]\nthread_local! {\n    static HOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };\n}\n${tests(rustTest('seen', 'super::log();\n        assert!(super::HOOK.with(|hook| hook.get()));'))}`, hook)),
     refused('hook for a line', 'pub fn log() -> u8 {\n    let mut n = 1;\n    n += 1;\n    n\n}\n', `pub fn log() -> u8 {\n    let mut n = 1;\n    #[cfg(test)]\n    n.clone_from(&5);\n    n\n}\n${tests(rustTest('five', 'assert_eq!(super::log(), 5);'))}`, hook),
   ];
   // Macros inside functions and modules, and a hook with the changed lines on one side, are in nobody's way.
