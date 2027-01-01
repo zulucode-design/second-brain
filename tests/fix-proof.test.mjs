@@ -592,7 +592,9 @@ test('a Rust fix is taken out from under the tests in its own file', (t) => {
   // The test uses a constant the fix added, and the code around it is the old code.
   commit('fix: constant', crate(`${added.replace('a + b', '(a - b).min(LIMIT)')}\nuse std::time::{Duration as Wait, Instant};\n#[derive(Clone)]\nstruct Clock(Instant, Wait);\nimpl Drop for Clock {\n    fn drop(&mut self) {}\n}\nconst LIMIT: i32 = 7;\n`, rustTest('limit', 'assert_eq!(add(20, 1), LIMIT);')));
   commit('fix: panic', crate('pub fn add(a: i32, b: i32) -> i32 {\n    a.saturating_add(b)\n}\n', rustTest('ten', 'add(i32::MIN, 1);')));
-  commit('fix: signature', crate(added.replace('b: i32)', 'b: i32, c: i32)').replace('a + b', 'a + b + c'), rustTest('three', 'assert_eq!(add(1, 1, 1), 3);')));
+  const plain = added.replace(/ {4}#\[cfg\(test\)\]\n.*\n/, '');
+  commit('feat: no hook', crate(plain, zero));
+  commit('fix: signature', crate(plain.replace('b: i32)', 'b: i32, c: i32)').replace('a + b', 'a + b + c'), rustTest('three', 'assert_eq!(add(1, 1, 1), 3);')));
   // Its changed signature stops one test from building, and the other still shows the fix.
   const half = (body) => `pub fn half(a: i32) -> i32 {\n    ${body}\n}\n`;
   commit('feat: half', crate(added + half('a'), rustTest('three', 'assert_eq!(add(1, 2), 3);')));
@@ -813,6 +815,8 @@ test('a fix is not taken out where a Rust test could fail only because code move
     ...['3', '9'].map((last) => refused(`hook before ${last}`,
       'pub fn log() -> Vec<u8> {\n    let mut log = vec![];\n    log.push(1);\n    log.push(4);\n    log\n}\n',
       `pub fn log() -> Vec<u8> {\n    let mut log = vec![];\n    log.push(2);\n    #[cfg(test)]\n    log.push(9);\n    log.push(${last});\n    log\n}\n${tests(rustTest('second', 'assert_eq!(super::log()[1], 9);'))}`, hook)),
+    ...[['pub fn log() -> u8 {\n', 'pub(crate) fn log() -> u8 {\n'], ['pub fn log() -> u8 {\n', 'pub fn log() -> u8 {\n    {\n    }\n']].map(([was, is], index) => refused(`hook in a changed block ${index}`,
+      `${was}    1\n}\n`, `${is.replace('    }\n', '')}    #[cfg(test)]\n    HOOK.with(|hook| hook.set(true));\n${index ? '    }\n' : ''}    1\n}\n#[cfg(test)]\nthread_local! {\n    static HOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };\n}\n${tests(rustTest('seen', 'super::log();\n        assert!(super::HOOK.with(|hook| hook.get()));'))}`, hook)),
     refused('hook for a line', 'pub fn log() -> u8 {\n    let mut n = 1;\n    n += 1;\n    n\n}\n', `pub fn log() -> u8 {\n    let mut n = 1;\n    #[cfg(test)]\n    n.clone_from(&5);\n    n\n}\n${tests(rustTest('five', 'assert_eq!(super::log(), 5);'))}`, hook),
   ];
   // Macros inside functions and modules, and a hook with the changed lines on one side, are in nobody's way.
