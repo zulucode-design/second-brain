@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { changedTests, CRATE, readResults, sharingTests, withoutBroken } from '../scripts/fix-proof/rust.mjs';
-import { missingImport, withoutImport } from '../scripts/fix-proof/script.mjs';
+import { mentions, missingImport, withoutImport } from '../scripts/fix-proof/script.mjs';
 
 const script = fileURLToPath(new URL('../scripts/fix-proof.mjs', import.meta.url));
 
@@ -756,8 +756,10 @@ test('the Rust tests that may use changed test code are those of its file, or al
 test('only the import of the very module that lacks something is taken out of a test', () => {
   const tree = join(tmpdir(), 'tree');
   // Each name that went stands in front here.
-  const without = (text, errors) => withoutImport(text, missingImport(errors), join(tree, 'tests/a.test.mjs'), tree)
-    .replace(/Object\.defineProperty\(globalThis, '([\w$]+)', \{ get\(\) \{ throw new ReferenceError\('\1 is missing'\); \} \}\); /g, '<$1>');
+  const without = (text, errors) => {
+    const { text: kept, names } = withoutImport(text, missingImport(errors), join(tree, 'tests/a.test.mjs'), tree);
+    return names.map((name) => `<${name}>`).join('') + kept;
+  };
   const exported = "SyntaxError: The requested module '../src/a.mjs' does not provide an export named 'sum'";
   const extra = "import { sum as stable } from '../src/a.mjs-extra.mjs';\n";
   assert.equal(without(`import { add, sum } from '../src/a.mjs';\n${extra}`, exported).replace(/ +/g, ' '), `<sum>import { add, } from '../src/a.mjs';\n${extra}`);
@@ -785,6 +787,18 @@ test('only the import of the very module that lacks something is taken out of a 
   assert.equal(without(inner, file), inner);
 });
 
+test('a test that could tell that a name went from its file is known by its text and by the code it may share', () => {
+  const at = (text, line, column = 1) => mentions('tests/a.test.mjs', text, ['sum', '$x'], line, column);
+  const own = "test('one', () => {\n  one();\n});\n";
+  assert.equal(at(`import { a } from 'a';\n${own}test('two', () => sum());\nawait test('three', () => {\n  const $x = 1;\n});\n`, 2), false);
+  assert.equal(at("test('the sum', () => one());\n", 1), false);
+  assert.equal(at('test(`the ${sum}`, () => one());\n', 1), true);
+  assert.equal(at(`const summary = 1, assum = x$x;\n${own}`, 2), false);
+  for (const use of ['sum()', "delete globalThis['sum']", '`${$x}`']) assert.equal(at(`test('one', () => {\n  ${use};\n});\n`, 1), true, use);
+  for (const shared of ['const helper = () => sum;\n', 'function helper() {\n  return $x;\n}\n', "for (const name of ['sum']) test(name, () => {});\n"]) assert.equal(at(shared + own, shared.split('\n').length), true, shared);
+  assert.equal(at("describe('all', () => {\n  test('one', () => one());\n  test('two', () => sum());\n});\n", 2, 3), true);
+});
+
 test('a text in the code that looks like an import or a module is not changed, so it fails no test', (t) => {
   const { commit, prove } = makeRepo(t);
   const sample = "\nimport { add, sum } from '../src/add.mjs';\n";
@@ -802,8 +816,10 @@ test('a text in the code that looks like an import or a module is not changed, s
   commit('fix: global', { 'src/add.mjs': `${RIGHT}export const sum = 42;\nglobalThis.sum = 42;\n`, 'tests/add.test.mjs': `${testOf('add(3, 0)', 3).replace('{ add }', '{ add, sum }')}test('global', () => assert.equal(typeof sum, 'number'));\n` });
   commit('feat: oldest', { 'src/add.mjs': `${WRONG}export const right = false;\n` });
   commit('fix: fallback', { 'src/add.mjs': `${RIGHT}export const right = true;\nexport const sum = true;\n`, 'tests/add.test.mjs': `${testOf('add(3, 0)', 3).replace('{ add }', '{ add, right, sum }')}test('fallback', () => assert.equal((typeof sum === 'string' && sum) || right, true));\n` });
+  commit('feat: eldest', { 'src/add.mjs': WRONG });
+  commit('fix: cleanup', { 'src/add.mjs': `${RIGHT}export const sum = 42;\nglobalThis.sum = 42;\n`, 'tests/add.test.mjs': `${testOf('add(3, 0)', 3).replace('{ add }', '{ add, sum }')}test('cleanup', () => assert.equal(Reflect.deleteProperty(globalThis, 'sum'), true));\ntest('exists', () => assert.ok('sum' in globalThis));\ntest('sum', () => assert.equal(sum, 42));\n` });
   const { report, verdicts } = prove();
-  assert.deepEqual(verdicts, ['import', 'passes', 'import', 'import', 'import'], JSON.stringify(report.commits, null, 1));
+  assert.deepEqual(verdicts, ['import', 'passes', 'import', 'import', 'import', 'import'], JSON.stringify(report.commits, null, 1));
 });
 
 test('a brace in the type a Rust helper returns is not taken for its body', () => {

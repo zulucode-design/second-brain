@@ -50,7 +50,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { Checkout, HOME_FOLDERS, run, wasInterrupted } from './fix-proof/checkout.mjs';
 import { asksForLine, bodyOf, buildErrors, changedTests, CRATE, isTestFile, markTestModules, oldBody, readResults, sharingTests, takesByPath, testFunctions, withTests, withoutBroken } from './fix-proof/rust.mjs';
-import { missingImport, withoutImport } from './fix-proof/script.mjs';
+import { mentions, missingImport, withoutImport } from './fix-proof/script.mjs';
 import { commit, git } from './guard/tree.mjs';
 
 const MINUTE = 60_000;
@@ -290,15 +290,23 @@ async function runFiles(checkout, files, env) {
   return { ...(!results.length && broken ? { stopped: 'import' } : { results }), broken, detail, errors };
 }
 
-/** Takes an import out of the test files of the checkout, and tells whether any had it. */
+/** Takes an import out of the test files of the checkout. Returns the names that went, for each file that had it. */
 function dropImports(checkout, files, missing) {
-  return missing && files.map((path) => {
+  return (missing ? files : []).flatMap((path) => {
     const target = join(checkout.tree, path);
     const text = readFileSync(target, 'utf8');
     const kept = withoutImport(text, missing, target, checkout.tree);
-    writeFileSync(target, kept);
-    return kept !== text;
-  }).some(Boolean);
+    writeFileSync(target, kept.text);
+    return kept.text === text ? [] : [{ target, names: kept.names }];
+  });
+}
+
+/** Whether a test could tell that an import went from its file. One that a helper made is in no known place. */
+function knows(checkout, files, dropped, key) {
+  const [file, line, column] = JSON.parse(key);
+  if (!files.some((path) => join(checkout.tree, path) === file)) return true;
+  const names = dropped.filter(({ target }) => target === file).flatMap(({ names: gone }) => gone);
+  return names.length > 0 && mentions(file, readFileSync(file, 'utf8'), names, line, column);
 }
 
 // Both runners return { results } with one entry for each test, or { stopped, detail } when no test could run.
@@ -314,17 +322,20 @@ const runners = {
       for (const name of gone) dropImports(checkout, files, name);
       let result = await runFiles(checkout, files, first);
       let hidden;
+      let dropped;
       const missing = [];
       for (let round = 0; narrow && result.broken && round < 5; round += 1) {
         missing.push(missingImport(result.errors));
         const env = start();
-        if (!missing.map((name) => dropImports(checkout, files, name)).at(-1)) break;
+        const went = missing.map((name) => dropImports(checkout, files, name));
+        if (!went.at(-1).length) break;
+        dropped = went.flat();
         hidden ??= result.detail;
         result = await runFiles(checkout, files, env);
       }
       if (!hidden) return result;
       if (result.stopped) return { ...result, detail: hidden };
-      return { hidden, kind: 'import', results: result.results, missing };
+      return { hidden, kind: 'import', results: result.results.map((each) => ({ ...each, assertion: each.assertion && !knows(checkout, files, dropped, each.key) })), missing };
     },
   },
   rust: {
@@ -490,7 +501,7 @@ async function prove(checkout, sha, prover) {
       };
       const ran = await runTests(checkout, tests, without, Boolean(keep));
       let result = judge(ran, passed, keep);
-      // Taking an import out can itself make a test fail. Such a test fails with the fix in place as well.
+      // What a module did when it loaded went with its import. A test that fails for that fails with the fix in place as well.
       if (result.proven && ran.missing) result = judge(ran, passed.intersection(passing(await runTests(checkout, tests, start, false, ran.missing))), keep);
       if (result.proven && (keep || !addsFiles)) return result;
       if (result.proven) continue;
