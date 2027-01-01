@@ -758,24 +758,27 @@ test('only the import of the very module that lacks something is taken out of a 
   const without = (text, errors) => withoutImport(text, missingImport(errors), join(tree, 'tests/a.test.mjs'), tree);
   const exported = "SyntaxError: The requested module '../src/a.mjs' does not provide an export named 'sum'";
   const extra = "import { sum as stable } from '../src/a.mjs-extra.mjs';\n";
-  assert.equal(without(`import { add, sum } from '../src/a.mjs';\n${extra}`, exported).replace(/ +/g, ' '), `import { add, } from '../src/a.mjs';\n${extra}`);
+  assert.equal(without(`import { add, sum } from '../src/a.mjs';\n${extra}`, exported).replace(/ +/g, ' '), `import { add, } from '../src/a.mjs';\n${extra}\nlet sum;`);
   const file = `Error [ERR_MODULE_NOT_FOUND]: Cannot find module '${join(tree, 'src/a.mjs')}' imported from x`;
   const others = "import { b } from '../src/more/a.mjs';\nconst text = readFileSync('src/a.mjs-extra.mjs');\n";
   const gone = "import { c } from '../src/a.mjs';\nconst own = readFileSync('src/a.mjs');\n";
-  assert.equal(without(gone + others, file).trim(), others.trim());
+  assert.equal(without(gone + others, file).trim(), `${others}\nlet c;\nlet own;`);
   // Text that looks like an import is no import.
   const samples = "const samples = [`\nimport { sum, add } from '../src/a.mjs';\nconst own = readFileSync('src/a.mjs');\n`];\n/*\nimport { sum } from '../src/a.mjs';\n*/\n";
   for (const errors of [exported, file]) assert.equal(without(samples, errors), samples);
   // Where a statement without a semicolon ends, and what else a declaration brings, is not guessed.
   const open = "import { add } from '../src/a.mjs'\nconst { sum } = { sum: 42 };\n";
-  assert.equal(without(`${open}import { one as sum, sum as added } from '../src/a.mjs'\n`, exported).replace(/ +/g, ' '), `${open}import { one as sum, } from '../src/a.mjs'\n`);
-  assert.equal(without("import { add } from '../src/a.mjs'\nconst own = 1;\n", file).trim(), 'const own = 1;');
+  assert.equal(without(`${open}import { one as sum, sum as added } from '../src/a.mjs'\n`, exported).replace(/ +/g, ' '), `${open}import { one as sum, } from '../src/a.mjs'\n\nlet added;`);
+  assert.equal(without("import { add } from '../src/a.mjs'\nconst own = 1;\n", file).trim(), 'const own = 1;\n\nlet add;');
   for (const kept of ["const size = 1\nconst own = readFileSync('src/a.mjs');\n", "const size = 1, own = readFileSync('src/a.mjs');\n", "const size = () => {\n  one();\n}\nconst own = readFileSync('src/a.mjs');\n"]) {
     assert.match(without(kept, file), /^const size = (?:1|\(\) => \{\n  one\(\);\n\})/, kept);
   }
   assert.equal(without("const size = 1, own = readFileSync('src/a.mjs');\n", file), "const size = 1, own = readFileSync('src/a.mjs');\n");
   assert.equal(without("const files = ['src/a.mjs'];\n", file), "const files = ['src/a.mjs'];\n");
-  assert.equal(without("const { a, b } = await import(\n  '../src/a.mjs',\n)\n  .then((all) => all);\n", file).trim(), '');
+  assert.equal(without("const { a, b: c } = await import(\n  '../src/a.mjs',\n)\n  .then((all) => all);\n", file).trim(), 'let a;\nlet c;');
+  assert.equal(without("import one, { two as three } from '../src/a.mjs';\nimport * as all from '../src/a.mjs';\nimport '../src/a.mjs';\n", file).trim(), 'let one;\nlet three;\nlet all;');
+  const filled = "const { a = 1 } = await import('../src/a.mjs');\n";
+  assert.equal(without(filled, file), filled);
 });
 
 test('a text in the code that looks like an import or a module is not changed, so it fails no test', (t) => {
@@ -790,8 +793,11 @@ test('a text in the code that looks like an import or a module is not changed, s
   // Without a semicolon the import seems to go on into the next statement, which brings a name of the test itself.
   commit('feat: old', { 'src/add.mjs': WRONG });
   commit('fix: binding', { 'src/add.mjs': `${RIGHT}export const sum = add;\nglobalThis.sum = 42;\n`, 'tests/add.test.mjs': `${testOf('add(3, 0)', 3).replace("add.mjs';", "add.mjs'\nconst { sum } = { sum: 42 };\nimport { sum as added } from '../src/add.mjs';")}test('binding', () => assert.equal(typeof sum, 'number'));\ntest('sum', () => assert.equal(added(1, 2), 3));\n` });
+  // The name that went stays declared, so nothing else of that name stands in for it.
+  commit('feat: older', { 'src/add.mjs': WRONG });
+  commit('fix: global', { 'src/add.mjs': `${RIGHT}export const sum = 42;\nglobalThis.sum = 42;\n`, 'tests/add.test.mjs': `${testOf('add(3, 0)', 3).replace('{ add }', '{ add, sum }')}test('global', () => assert.equal(typeof sum, 'number'));\n` });
   const { report, verdicts } = prove();
-  assert.deepEqual(verdicts, ['import', 'passes', 'import'], JSON.stringify(report.commits, null, 1));
+  assert.deepEqual(verdicts, ['import', 'passes', 'import', 'import'], JSON.stringify(report.commits, null, 1));
 });
 
 test('a brace in the type a Rust helper returns is not taken for its body', () => {
